@@ -1,5 +1,7 @@
 # home-notify-bot
 
+[![CI](https://github.com/tutelarix/home-notify-bot/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/tutelarix/home-notify-bot/actions/workflows/ci.yml)
+
 A personal Telegram bot project for home notifications.
 
 ## Current status
@@ -47,6 +49,14 @@ Root files contain project metadata, tool configuration, and contributor rules.
 The virtual environment is local to `.venv`; each platform creates its own.
 Source code, documentation, and operational text are in English. Bot-facing
 messages default to Ukrainian.
+
+## Verification
+
+Run the same checks locally and in CI:
+
+```sh
+uv run --locked poe verify
+```
 
 ## Verification status
 

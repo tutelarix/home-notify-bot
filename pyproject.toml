@@ -7,7 +7,13 @@ requires-python = ">=3.14,<3.15"
 dependencies = ["python-telegram-bot"]
 
 [dependency-groups]
-dev = ["ruff", "mypy", "pytest", "pytest-asyncio"]
+dev = [
+    "ruff",
+    "mypy",
+    "pytest",
+    "pytest-asyncio",
+    "poethepoet>=0.49.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.11.28,<0.12"]
@@ -19,6 +25,14 @@ module-root = ""
 
 [tool.ruff]
 target-version = "py314"
+
+[tool.poe.tasks]
+lint = "ruff check ."
+format-check = "ruff format --check ."
+types = "mypy app tests"
+test = "pytest"
+build = "uv build"
+verify = ["lint", "format-check", "types", "test", "build"]
 
 [tool.ruff.lint]
 extend-select = ["I"]

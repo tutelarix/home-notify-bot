@@ -15,7 +15,7 @@ for platform-specific examples and detailed configuration.
 ## Stack and layout
 
 Use Python 3.14 and uv. Runtime dependencies include python-telegram-bot;
-development tools are Ruff, strict mypy, pytest, and pytest-asyncio.
+development tools are Ruff, strict mypy, pytest, pytest-asyncio, and Poe the Poet.
 `pyproject.toml` contains project/tool settings; `uv.lock` records exact versions.
 
 - `app/__main__.py`: CLI entry point.
@@ -24,6 +24,7 @@ development tools are Ruff, strict mypy, pytest, and pytest-asyncio.
 - `app/i18n/messages.py`: translation lookup.
 - `app/i18n/locales/`: packaged JSON translation catalogs.
 - `tests/app/`: tests mirroring the application package layout.
+- `[tool.poe.tasks]` in `pyproject.toml`: shared local and CI verification targets.
 - `docs/`: detailed technical instructions.
 - `logs/`: generated local logs, excluded from Git.
 
@@ -54,14 +55,24 @@ Configuration errors go to stderr with exit code 1.
 
 ## Tests and code checks
 
-Run all checks:
+Run all checks (lint, formatting, types, tests, and build):
 
 ```text
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy app tests
-uv run pytest
+uv run --locked poe verify
 ```
+
+Run a single verification target:
+
+```text
+uv run --locked poe lint
+uv run --locked poe format-check
+uv run --locked poe types
+uv run --locked poe test
+uv run --locked poe build
+```
+
+Poe tasks are defined in `pyproject.toml`. The `verify` sequence runs all targets
+in order and stops at the first failure.
 
 Run tests for a source directory or a single module:
 
@@ -132,3 +143,20 @@ Local `.env` variants, `.venv`, logs, caches, and build outputs are ignored;
   in staging.
 - Amend or rewrite an earlier commit only when explicitly requested by the user.
 - The user performs all pushes. Do not run `git push`.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs CI on Ubuntu and Windows with Python from
+`.python-version` and the latest stable uv. It runs on pushes to main, pull
+requests targeting main, and manual dispatches. Each platform runs
+`uv run --locked poe verify`: uv prepares the environment and
+locked dependencies, and Poe runs Ruff, formatting checks, strict mypy
+for application and tests, pytest, and distribution builds. It stops at the first failure.
+Actions use stable release tags; updating an Action tag is a separate change.
+Only the uv dependency cache is persisted; each runner creates its own local
+`.venv`.
+
+The README badge links to the workflow and reports push runs on main.
+Local checks do not establish Windows or GitHub Actions success: confirm
+both platform jobs after the user pushes the workflow. No Telegram secrets,
+release publication, or deployment are involved.

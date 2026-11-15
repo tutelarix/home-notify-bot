@@ -115,13 +115,15 @@ Run from the repository root on macOS or Windows PowerShell:
 
 ```text
 uv sync --locked
-uv run ruff check .
-uv run ruff format --check .
-uv run mypy app tests
-uv run pytest
+uv run --locked poe verify
 uv run python -c "import sys; print(sys.prefix)"
 git check-ignore .venv/pyvenv.cfg
 ```
+
+For individual checks, use `uv run --locked poe lint`, `poe format-check`,
+`poe types`, `poe test`, or `poe build`, always with the `uv run --locked` prefix.
+Targets live in `[tool.poe.tasks]` in `pyproject.toml`; `verify` runs them in order
+and stops at the first failure. Poe is installed with the development dependencies.
 
 `sys.prefix` must point to this checkout's `.venv`. The ignore check should print
 `.venv/pyvenv.cfg`. `.env.example` must remain eligible for Git tracking.
