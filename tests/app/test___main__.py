@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.parametrize("valid", [False])
 def test_main_validates_configuration(valid: bool, tmp_path: Path) -> None:
     env = os.environ.copy()
     env.update(
@@ -35,3 +35,22 @@ def test_main_validates_configuration(valid: bool, tmp_path: Path) -> None:
     records = [json.loads(line) for line in content.splitlines()]
     assert [record["level"] for record in records] == ["INFO" if valid else "ERROR"]
     assert "FAKE_CLI_TOKEN" not in result.stdout + result.stderr + content
+
+
+def test_main_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from app.__main__ import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:FICTIONAL_SECRET")
+    monkeypatch.setenv("ALLOWED_TELEGRAM_USER_IDS", "123")
+    runtime = Mock()
+    monkeypatch.setattr("app.__main__.run_bot", runtime)
+    assert main() == 0
+    runtime.assert_called_once()
+    runtime.side_effect = RuntimeError("123456:FICTIONAL_SECRET")
+    assert main() == 1
+    assert (
+        "FICTIONAL_SECRET" not in (tmp_path / "logs/home-notify-bot.jsonl").read_text()
+    )

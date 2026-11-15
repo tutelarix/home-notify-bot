@@ -1,16 +1,17 @@
 """
-Validate configuration without starting a Telegram client.
+Run the private Telegram bot.
 """
 
 import logging
 
+from app.bot.application import run_bot
 from app.core.config import ConfigError, load_config
 from app.utils.logging import LOGGER_NAME, configure_logging
 
 
 def main() -> int:
     """
-    Initialize logging and validate application configuration.
+    Initialize logging, validate configuration, and run polling.
 
     :return: Zero on success, or one on a logging or configuration error.
     """
@@ -20,11 +21,15 @@ def main() -> int:
         logging.getLogger(LOGGER_NAME).error("Unable to initialize file logging.")
         return 1
     try:
-        load_config()
+        config = load_config()
     except ConfigError as error:
         logger.error("Configuration error: %s", error)
         return 1
-    logger.info("Configuration verified.")
+    try:
+        run_bot(config)
+    except Exception:  # noqa: BLE001 - prevent unsafe library exception output
+        logger.error("Telegram startup or runtime failed.")
+        return 1
     return 0
 
 
