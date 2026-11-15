@@ -14,7 +14,7 @@ unset UV_PROJECT_ENVIRONMENT
 uv sync --locked
 ```
 
-Windows PowerShell (not yet tested):
+Windows PowerShell:
 
 ```powershell
 Remove-Item Env:UV_PROJECT_ENVIRONMENT -ErrorAction SilentlyContinue
@@ -23,7 +23,7 @@ uv sync --locked
 
 These environment changes affect the current shell only. uv may download Python
 3.14 if it cannot find a compatible local installation. Installing dependencies
-may use the network; the application and tests do not make network requests.
+may use the network; the application contacts Telegram; tests mock transport and remain offline.
 
 ## Configuration
 
@@ -44,7 +44,7 @@ export ALLOWED_TELEGRAM_USER_IDS='111111111,222222222'
 uv run python -m app
 ```
 
-Windows PowerShell (fictional values; not yet tested):
+Windows PowerShell (fictional values):
 
 ```powershell
 $env:TELEGRAM_BOT_TOKEN = 'EXAMPLE_NOT_A_REAL_TOKEN'
@@ -52,9 +52,34 @@ $env:ALLOWED_TELEGRAM_USER_IDS = '111111111,222222222'
 uv run python -m app
 ```
 
-Success produces `INFO: Configuration verified.` on stdout and exit code 0.
-Invalid configuration produces an English error on stderr and exit code 1.
-This checks configuration only; it does not start a Telegram bot.
+A valid configuration starts long polling. Stop with Ctrl+C. Invalid configuration
+or a fatal startup error produces safe English diagnostics and exit code 1.
+The runtime checks the token with Telegram; environment validation alone does not.
+
+## Commands and access
+
+Each intended recipient must first open a private chat with the bot and send
+`/start`. Only configured user IDs in their own private chats can run commands.
+Groups, edited messages, business updates, callbacks, and inline updates are rejected.
+
+- `/start`: help for the caller.
+- `/status`: confirmation that the bot is processing commands.
+- `/test`: one test notification attempt per configured recipient, including the caller, followed by API-confirmed and unconfirmed/error counts. Arguments cannot add recipients.
+
+A timeout is unconfirmed and does not prove non-delivery. Errors do not stop
+remaining recipients. Failed summaries do not repeat broadcasts. There are no
+custom retries, durable queues, or exactly-once guarantees.
+
+Unknown private senders receive no reply. Their commands (including unknown
+commands) trigger an alert with sender ID and optional username to configured
+recipients. Ordinary text and other rejected update types do not trigger alerts.
+The global alert cooldown is 300 seconds, measured before attempting delivery;
+failed delivery still consumes the cooldown. It is held in memory and resets on
+restart. Each recipient is attempted once. An alert reports rejected access,
+not proof of a successful intrusion.
+
+Polling discards pending updates at startup and subscribes only to ordinary
+messages; local authorization still applies. No startup notifications are sent.
 
 ## Operational logs
 
@@ -63,7 +88,7 @@ Logging setup lives in `app/utils/logging.py`, with its tests in
 
 The standard Python `logging` module writes INFO records to stdout and
 WARNING/ERROR records to stderr. All operational messages are in English.
-The application logger is `home_notify_bot`; third-party loggers are not enabled.
+The application logger is `home_notify_bot`; raw Telegram/HTTP logs are suppressed; application errors use fixed descriptions and safe categories.
 
 Each run appends to `logs/home-notify-bot.jsonl`, relative to the working directory.
 Run from the repository root to keep logs in the intended location. The directory
@@ -90,7 +115,7 @@ secrets out of messages. If file logging cannot be initialized, the CLI reports
 
 Service diagnostics and bot-facing text are separate. The current CLI uses
 English operational logs. The Ukrainian catalog is prepared for bot-facing
-messages; Telegram delivery is not implemented.
+messages; Telegram commands use the Ukrainian catalog.
 
 ```python
 from app.i18n.messages import translate
@@ -133,16 +158,14 @@ is prefixed with `test_`: for example, `core/config.py` has `core/test_config.py
 and `__main__.py` has `test___main__.py`.
 
 Tests exercise the main public behavior of configuration, translation lookup,
-console/file logging, and rotation, with representative error cases. CLI tests
-check success, invalid configuration, and secret-free output/logs through the
-module entry point. Private helpers are not called or patched. All data is
-fictional, logs use temporary directories, and no real credentials, Telegram
-clients, or network calls are used.
+console/file logging, and rotation, with representative error cases. CLI tests mock valid runtime startup and check invalid configuration offline. Private helpers are not called or patched. All data is
+fictional, logs use temporary directories, and no real credentials or network calls are used. Telegram dispatch uses mocked transport.
 
 ## Platform status
 
-Checks have been run on macOS with Python 3.14. Windows PowerShell instructions
-have not been tested on Windows. Telegram and home equipment remain untested.
+Local checks run on macOS with Python 3.14; CI runs checks on Ubuntu and Windows.
+The user has confirmed `/start`, `/status`, and `/test` with Telegram. This manual
+check was performed on macOS; Windows runtime has not been manually verified.
 
 ## References
 

@@ -6,18 +6,13 @@ A personal Telegram bot project for home notifications.
 
 ## Current status
 
-The application currently provides:
+The application runs a private long-polling Telegram bot:
 
-- Environment configuration validation: a non-empty Telegram token and one or
-  more different positive Telegram user IDs. There is no fixed user-count limit.
-- English operational logs in the console and rotating JSON Lines files.
-- A Ukrainian bot-message catalog with key-based lookup and support for adding
-  other language catalogs.
-- Unit and CLI integration tests, linting, formatting checks, and type checking.
-
-The CLI validates configuration, writes a log record, and exits. It does not
-connect to Telegram or send messages. Translation lookup is available locally;
-there are no Telegram conversations at this stage.
+- `/start` explains available commands; `/status` reports application capabilities.
+- `/test` attempts one notification per configured recipient and reports API-confirmed and unconfirmed counts.
+- Access requires an allowed sender in their own private chat.
+- Private commands from other users notify configured recipients, at most once every five minutes globally.
+- Ukrainian messages, English operational logs, and offline behavioral tests.
 
 ## Quick start
 
@@ -32,6 +27,9 @@ Set `TELEGRAM_BOT_TOKEN` and `ALLOWED_TELEGRAM_USER_IDS`, then run:
 ```text
 uv run python -m app
 ```
+
+For first-time BotFather setup, tokens, recipient IDs, and a manual launch, see
+[Telegram bot setup](docs/telegram-setup.md).
 
 See [Setup and usage](docs/usage.md) for macOS and Windows PowerShell commands,
 configuration examples, logs, translation catalogs, and verification commands.
@@ -60,5 +58,5 @@ uv run --locked poe verify
 
 ## Verification status
 
-Checks have been run on macOS. Windows instructions are available but have not
-been tested. Telegram and home equipment have not been tested.
+Automated checks run locally on macOS and in CI on Ubuntu and Windows.
+The user has confirmed that `/start`, `/status`, and `/test` work with Telegram.
