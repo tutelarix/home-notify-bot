@@ -59,6 +59,10 @@ def configure_logging(
     :return: The configured application logger.
     :raises OSError: If the log directory or file cannot be created or opened.
     """
+    for name in ("telegram", "httpx", "httpcore"):
+        library_logger = logging.getLogger(name)
+        library_logger.handlers = [logging.NullHandler()]
+        library_logger.propagate = False
     logger = logging.getLogger(LOGGER_NAME)
     for handler in logger.handlers[:]:
         logger.removeHandler(handler)

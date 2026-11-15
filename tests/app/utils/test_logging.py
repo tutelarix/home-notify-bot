@@ -46,3 +46,23 @@ def test_log_rotation_keeps_bounded_history(tmp_path: Path) -> None:
     ]
     assert any(record["message"].startswith("Event 19:") for record in records)
     assert not any(record["message"].startswith("Event 0:") for record in records)
+
+
+def test_library_diagnostics_are_suppressed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_logging(tmp_path)
+    for name in ("telegram.ext", "httpx", "httpcore.connection"):
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.DEBUG)
+        try:
+            raise RuntimeError("FICTIONAL_SECRET_TOKEN")
+        except RuntimeError:
+            logger.exception("https://example.invalid/FICTIONAL_SECRET_TOKEN")
+    captured = capsys.readouterr()
+    assert (
+        "FICTIONAL_SECRET_TOKEN"
+        not in captured.out
+        + captured.err
+        + (tmp_path / "home-notify-bot.jsonl").read_text()
+    )
