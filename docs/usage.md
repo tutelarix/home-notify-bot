@@ -64,22 +64,55 @@ Groups, edited messages, business updates, callbacks, and inline updates are rej
 
 - `/start`: help for the caller.
 - `/status`: confirmation that the bot is processing commands.
-- `/test`: one test notification attempt per configured recipient, including the caller, followed by API-confirmed and unconfirmed/error counts. Arguments cannot add recipients.
+- `/test`: a test notification per configured recipient, including the caller, followed by API-confirmed and unconfirmed/error counts. Arguments cannot add recipients.
 
-A timeout is unconfirmed and does not prove non-delivery. Errors do not stop
-remaining recipients. Failed summaries do not repeat broadcasts. There are no
-custom retries, durable queues, or exactly-once guarantees.
+### Delivery and failures
+
+Each logical message has a separate budget per recipient: at most three send
+attempts within 30 seconds, including requests and waits. Each request has a
+five-second application timeout. Independent recipients are attempted concurrently;
+one recipient's retry wait does not delay another recipient's initial attempt.
+The expected recipient count is currently up to ten; configuration does not impose
+that as a hard limit.
+
+Temporary network failures retry after two seconds and then five seconds.
+Telegram flood-control responses count as attempts and wait at least the requested
+duration, accepting both integer seconds and timedelta values. If the wait cannot
+fit the remaining budget, delivery stops without retrying early. Known permanent
+rejections and programming errors are not retried; migrated chats are not followed.
+Three attempts are a maximum, not a promise when time runs out.
+
+A timeout is unconfirmed and does not prove non-delivery. A later rejection does
+not remove that uncertainty. Telegram may have accepted an earlier request whose
+response was lost, so retries can produce duplicate messages. A later successful
+API response confirms that recipient once; counts are per recipient, not attempt,
+and are not read receipts. Errors do not stop remaining recipients. The summary
+has its own delivery budget; its failure or retry never repeats the notifications.
+Cancellation stops pending delivery work and propagates to the caller.
 
 Unknown private senders receive no reply. Their commands (including unknown
 commands) trigger an alert with sender ID and optional username to configured
 recipients. Ordinary text and other rejected update types do not trigger alerts.
 The global alert cooldown is 300 seconds, measured before attempting delivery;
 failed delivery still consumes the cooldown. It is held in memory and resets on
-restart. Each recipient is attempted once. An alert reports rejected access,
+restart. Retries use the same alert event and do not reserve another cooldown.
+An alert reports rejected access,
 not proof of a successful intrusion.
 
 Polling discards pending updates at startup and subscribes only to ordinary
 messages; local authorization still applies. No startup notifications are sent.
+
+### Shutdown and restart
+
+Stop with Ctrl+C. Standard graceful shutdown may wait for bounded in-flight work,
+including a notification broadcast followed by its separately budgeted summary;
+it is not instantaneous. There are no detached delivery tasks or custom signal
+handlers. Retry limits apply to outbound messages, not to long polling.
+
+The bot cannot deliver while its process or computer is stopped or offline.
+Outbound work exists only in memory: exhausted attempts are not stored for later,
+and no retries or broadcasts resume after process exit. A new process discards
+pending Telegram updates instead of replaying queued commands.
 
 ## Operational logs
 

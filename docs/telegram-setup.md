@@ -135,12 +135,18 @@ Pending updates are discarded at each startup.
 | --- | --- |
 | `/start` | Ukrainian help sent only to the caller. |
 | `/status` | Confirmation that the bot is processing commands. |
-| `/test` | One test notification attempt per configured recipient, then API-confirmed and unconfirmed/error counts to the caller. |
+| `/test` | A test notification per configured recipient, then API-confirmed and unconfirmed/error counts to the caller. |
 
 With one reachable recipient, a successful `/test` produces a test notification
-and a summary with one confirmed send and zero unconfirmed attempts. An API
+and a summary with one confirmed recipient and zero unconfirmed recipients. An API
 confirmation does not establish that a person read the message. A timeout is
-unconfirmed, not proof of non-delivery. Each recipient is attempted once.
+unconfirmed, not proof of non-delivery. Messages retry temporary failures up to
+three total attempts per recipient, within a 30-second budget. Requests have a
+five-second application timeout. Network retries wait two seconds, then five;
+Telegram flood-control waits are respected; delivery stops if the required wait
+cannot fit the remaining budget. Permanent rejections are not retried. Duplicates remain possible
+if Telegram accepted a request whose response was lost. Summary retries do not
+repeat the notifications. See [Delivery and failures](usage.md#delivery-and-failures).
 
 Commands from an unlisted user in their own private chat receive no reply, but
 trigger alerts to configured recipients. Alerts include sender ID and optional
@@ -149,7 +155,10 @@ the cooldown. It resets on application restart. Ordinary text does not alert.
 Only test this with an account whose owner agrees to participate.
 
 Stop with **Ctrl+C**. The bot runs while this process and the computer remain
-available. Keep the terminal process running while using the bot.
+available. Keep the terminal process running while using the bot. Graceful shutdown
+may wait for bounded in-flight delivery. Exhausted attempts are not stored; no
+outbound work resumes after exit. A stopped or offline computer cannot deliver
+notifications.
 
 ## Troubleshooting
 

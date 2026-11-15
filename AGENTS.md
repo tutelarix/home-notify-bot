@@ -7,6 +7,9 @@ The application validates configuration and runs a private long-polling Telegram
 bot with `/start`, `/status`, and `/test`. Private commands from unauthorized
 senders generate alerts to configured recipients, limited globally to once per
 300 seconds. Other rejected updates produce no replies or alerts.
+Outbound messages use independent per-recipient delivery with up to three attempts
+and a 30-second total budget. See [Delivery and failures](docs/usage.md#delivery-and-failures)
+for retry policy, ambiguous outcomes, and shutdown behavior.
 
 Development runs on macOS; CI runs checks on Ubuntu and Windows. See [Setup and usage](docs/usage.md)
 for platform-specific examples and detailed configuration.
@@ -18,6 +21,7 @@ development tools are Ruff, strict mypy, pytest, pytest-asyncio, and Poe the Poe
 `pyproject.toml` contains project/tool settings; `uv.lock` records exact versions.
 
 - `app/__main__.py`: CLI entry point.
+- `app/bot/delivery.py`: bounded single-message and concurrent recipient delivery.
 - `app/core/config.py`: configuration parsing and validation.
 - `app/utils/logging.py`: console and rotating file logging.
 - `app/i18n/messages.py`: translation lookup.

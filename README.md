@@ -9,7 +9,8 @@ A personal Telegram bot project for home notifications.
 The application runs a private long-polling Telegram bot:
 
 - `/start` explains available commands; `/status` reports application capabilities.
-- `/test` attempts one notification per configured recipient and reports API-confirmed and unconfirmed counts.
+- `/test` sends a notification per configured recipient and reports API-confirmed and unconfirmed counts.
+- Outbound messages retry transient failures, with at most three attempts and a 30-second budget per recipient. Duplicates remain possible.
 - Access requires an allowed sender in their own private chat.
 - Private commands from other users notify configured recipients, at most once every five minutes globally.
 - Ukrainian messages, English operational logs, and offline behavioral tests.
@@ -36,6 +37,7 @@ configuration examples, logs, translation catalogs, and verification commands.
 
 ## Layout
 
+- `app/bot/`: commands, access checks, and bounded message delivery.
 - `app/core/`: configuration.
 - `app/utils/`: shared utilities, including logging.
 - `app/i18n/`: message lookup and translation catalogs.
