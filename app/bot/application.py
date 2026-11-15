@@ -4,6 +4,7 @@ Construct and run the private Telegram application.
 
 import logging
 import time
+from functools import partial
 from typing import Any
 
 from telegram import MessageEntity, Update
@@ -17,6 +18,7 @@ from telegram.ext import (
 )
 
 from app.bot.access import is_allowed
+from app.bot.delivery import deliver_many
 from app.bot.handlers import CommandHandlers
 from app.core.config import Config
 from app.i18n.messages import translate
@@ -66,11 +68,10 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
                 text += "\n" + translate("access.username").format(
                     username=message.from_user.username
                 )
-            for recipient in config.allowed_telegram_user_ids:
-                try:
-                    await context.bot.send_message(recipient, text)
-                except TelegramError:
-                    logging.getLogger(LOGGER_NAME).warning("Access alert unconfirmed.")
+            await deliver_many(
+                config.allowed_telegram_user_ids,
+                partial(context.bot.send_message, text=text),
+            )
         raise ApplicationHandlerStop
 
     application.add_handler(TypeHandler(Update, _guard, block=True), group=-1)

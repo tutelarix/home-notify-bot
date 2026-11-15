@@ -1,5 +1,6 @@
+import asyncio
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from _fixtures import bot_app as _bot_app  # noqa: F401 - register pytest fixture
@@ -9,6 +10,7 @@ from test_handlers import make_update
 
 from app.bot.application import run_bot
 from app.core.config import Config
+from app.i18n.messages import translate
 
 
 @pytest.mark.asyncio
@@ -51,14 +53,15 @@ async def test_access_alert_global_cooldown(bot_app: Any, monkeypatch: Any) -> N
     app, calls, outcomes = bot_app
     clock = Mock(return_value=1000.0)
     monkeypatch.setattr("app.bot.application.time.monotonic", clock)
-    outcomes.append(TimedOut("failed alert"))
+    alert = translate("access.rejected").format(user_id=789)
+    outcomes[123, alert] = [TimedOut("failed alert")] * 3
     await app.process_update(make_update(app, "/unknown", 789))
-    assert len(calls) == 2
-    await app.process_update(make_update(app, "/test", 888))
-    assert len(calls) == 2
-    clock.return_value = 1300.0
+    assert len(calls) == 4
     await app.process_update(make_update(app, "/test", 888))
     assert len(calls) == 4
+    clock.return_value = 1300.0
+    await app.process_update(make_update(app, "/test", 888))
+    assert len(calls) == 6
     assert all(int(call["chat_id"]) in (123, 456) for call in calls)
 
 
@@ -78,9 +81,10 @@ async def test_alert_transport_failure_continues_remaining_recipients(
     bot_app: Any,
 ) -> None:
     app, calls, outcomes = bot_app
-    outcomes.append(ValueError("FICTIONAL_SECRET"))
+    alert = translate("access.rejected").format(user_id=789)
+    outcomes[123, alert] = [ValueError("FICTIONAL_SECRET")] * 3
     await app.process_update(make_update(app, "/test", 789))
-    assert len(calls) == 2
+    assert len(calls) == 4
     assert all(int(call["chat_id"]) in (123, 456) for call in calls)
 
 
@@ -97,3 +101,142 @@ async def test_access_check_unexpected_failure_cannot_run_command(
 
     access_check.assert_called_once_with(update, (123, 456))
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_unexpected_alert_sender_failure_cannot_run_command(
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, calls, _ = bot_app
+    sender = AsyncMock(side_effect=ValueError("FICTIONAL_SECRET"))
+    monkeypatch.setattr(type(app.bot), "send_message", sender)
+    await app.process_update(make_update(app, "/test", 789))
+    assert calls == []
+    assert sender.await_count == 2
+    assert {item.args[0] for item in sender.await_args_list} == {123, 456}
+    assert all("789" in item.kwargs["text"] for item in sender.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_unexpected_alert_component_failure_cannot_run_command(
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, calls, _ = bot_app
+    monkeypatch.setattr(
+        "app.bot.application.deliver_many",
+        AsyncMock(side_effect=ValueError("fictional")),
+    )
+    await app.process_update(make_update(app, "/test", 789))
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_alert_cannot_run_command_and_consumes_cooldown(
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, calls, _ = bot_app
+    started = asyncio.Event()
+    active = 0
+    attempts = 0
+    loop = asyncio.get_running_loop()
+
+    async def send(self: Any, recipient: int, *, text: str) -> None:
+        nonlocal active, attempts
+        attempts += 1
+        active += 1
+        started.set()
+        try:
+            await loop.create_future()
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(type(app.bot), "send_message", send)
+    task = asyncio.create_task(app.process_update(make_update(app, "/test", 789)))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert attempts == 2
+    assert active == 0
+    await app.process_update(make_update(app, "/test", 888))
+    assert attempts == 2
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_application_stop_drains_delivery_and_closes_transport(
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _, _ = bot_app
+    started = asyncio.Event()
+    release = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    sent: list[int] = []
+
+    async def send(self: Any, chat_id: int, *, text: str, **kwargs: Any) -> None:
+        sent.append(chat_id)
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(type(app.bot), "send_message", send)
+    await app.start()
+    stop = None
+    try:
+        await app.update_queue.put(make_update(app, "/test"))
+        await started.wait()
+        stop = asyncio.create_task(app.stop())
+        turn = loop.create_future()
+        loop.call_soon(turn.set_result, None)
+        await turn
+        assert not stop.done()
+    finally:
+        release.set()
+        if stop is not None:
+            await stop
+        elif app.running:
+            await app.stop()
+    assert sent.count(123) == 2  # Notification and summary.
+    assert sent.count(456) == 1
+    assert not app.running
+    from telegram.request import HTTPXRequest
+
+    shutdown = HTTPXRequest.shutdown
+    closed: list[HTTPXRequest] = []
+
+    async def close(request: HTTPXRequest) -> None:
+        await shutdown(request)
+        closed.append(request)
+
+    monkeypatch.setattr(HTTPXRequest, "shutdown", close)
+    await app.shutdown()
+    assert len(closed) == 2
+    assert app.bot.request in closed
+
+
+@pytest.mark.asyncio
+async def test_dispatch_logs_keep_retried_payloads_private(
+    bot_app: Any,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.utils.logging import configure_logging
+
+    app, _, outcomes = bot_app
+    secret = "FICTIONAL_SECRET_PAYLOAD"
+    logger = configure_logging(tmp_path)
+    outcomes[123, translate("commands.test.notification")] = [TimedOut(secret)] * 3
+    try:
+        await app.process_update(make_update(app, "/test " + secret))
+        captured = capsys.readouterr()
+        content = (tmp_path / "home-notify-bot.jsonl").read_text()
+        assert secret not in captured.out + captured.err + content
+        assert "FICTIONAL_TOKEN" not in captured.out + captured.err + content
+        assert "attempts=3" in content
+    finally:
+        for handler in logger.handlers[:]:
+            handler.close()
+            logger.removeHandler(handler)
