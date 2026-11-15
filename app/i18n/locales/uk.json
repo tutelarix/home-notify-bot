@@ -1,4 +1,10 @@
 {
   "configuration.valid": "Конфігурацію перевірено.",
-  "configuration.invalid": "Помилка конфігурації. Зверніться до адміністратора."
+  "configuration.invalid": "Помилка конфігурації. Зверніться до адміністратора.",
+  "commands.start": "Домашній бот. Команди: /start, /status, /test.",
+  "commands.status": "Бот працює та обробляє команди.",
+  "commands.test.notification": "Тестове сповіщення домашнього бота.",
+  "commands.test.summary": "Підтверджено API: {confirmed}. Не підтверджено або помилка: {unconfirmed}.",
+  "access.rejected": "Відхилено спробу доступу до бота. Telegram user ID: {user_id}.",
+  "access.username": "Username: @{username}"
 }
