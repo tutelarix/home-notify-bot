@@ -97,7 +97,6 @@ def format_status(snapshot: StatusSnapshot, *, now: datetime) -> str:
     by_date = {day.day: day for day in snapshot.days if day.day in (today, tomorrow)}
     current = by_date.get(today)
     lines = [
-        translate("status.running"),
         translate("status.location").format(
             group=snapshot.group or translate("status.group_unknown")
         ),
@@ -113,7 +112,6 @@ def format_status(snapshot: StatusSnapshot, *, now: datetime) -> str:
         for day in by_date.values()
     ):
         lines.append(translate("schedule.stale"))
-    lines.append(translate("status.schedule_heading"))
     if snapshot.emergency and (
         current is None
         or current.status

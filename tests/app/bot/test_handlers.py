@@ -207,7 +207,7 @@ async def test_status_reads_monitor_snapshot_without_fetching(
     assert text == calls[1]["text"]
     if mode in ("normal", "failed"):
         assert "Відключення сьогодні, 16.11: 08:00–13:00, 15:00–20:00" in text
-        assert "Відключення завтра, 17.11: графік ще не опублікований" in text
+        assert "Відключення на завтра, 17.11: графік ще не опублікований" in text
         assert "Найближче відновлення електропостачання за графіком: о 13:00" in text
         assert "16.11 о 12:40" in text
     if mode == "failed":
@@ -227,7 +227,7 @@ async def test_status_reads_monitor_snapshot_without_fetching(
         assert "Відключення сьогодні, 16.11: за графіком не заплановані" in text
     if mode == "tomorrow":
         assert "Найближче відключення за графіком: 17.11 о 08:00" in text
-        assert "Відключення завтра, 17.11: 08:00–10:00" in text
+        assert "Відключення на завтра, 17.11: 08:00–10:00" in text
     if mode == "midnight":
         assert "Відключення сьогодні, 17.11:" in text
         assert "08:00–13:00" not in text

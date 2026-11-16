@@ -86,7 +86,7 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
             _IDS,
             "Fictional Street",
             "7",
-            str(Path.cwd() / "history.sqlite"),
+            "",
         )
         assert module.main() == 0
     assert installer.call_count == 4
@@ -108,6 +108,9 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
         "app",
     ]
     assert launch.kwargs["cwd"] == project
+    assert launch.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
+        project / "notification-history.sqlite"
+    )
     assert launch.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == _TOKEN
     assert launch.kwargs["env"]["ALLOWED_TELEGRAM_USER_IDS"] == _IDS
     assert not (project / ".git").exists()

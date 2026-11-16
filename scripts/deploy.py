@@ -74,7 +74,12 @@ def _start(directory: Path, environment: dict[str, str], uv: str) -> int:
     if not recipients:
         raise _DeploymentError("Recipient IDs are required.")
     while True:
-        street = input("Kyiv street in Ukrainian (exact YASNO name): ").strip()
+        street = input(
+            "\nEnter the full street name in Ukrainian, including its prefix, "
+            "exactly as shown by YASNO.\n"
+            "Example: вул. Прикладна\n"
+            "Kyiv street: "
+        ).strip()
         house = input("House number: ").strip()
         if not street or not house:
             _LOGGER.warning("Street and house are required. Enter them again.")
@@ -108,7 +113,10 @@ def _start(directory: Path, environment: dict[str, str], uv: str) -> int:
             raise _DeploymentError(
                 "Address verification cancelled. Bot was not started."
             )
-    history = input("Notification history database (absolute file path): ").strip()
+    default_history = directory / "notification-history.sqlite"
+    history = input(
+        f"Notification history database [{default_history}] (Enter to use default): "
+    ).strip() or str(default_history)
     if not street or not house or not Path(history).is_absolute():
         raise _DeploymentError(
             "Street, house and an absolute history file path are required."

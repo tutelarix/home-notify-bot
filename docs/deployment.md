@@ -57,8 +57,9 @@ computers or set an external `UV_PROJECT_ENVIRONMENT`.
    dependencies using `uv sync --locked --no-dev`.
 5. Enter the token at the hidden prompt and the allowed numeric Telegram user
    IDs separated by commas. Then enter the exact Kyiv street name, house number,
-   and absolute notification-history database path. Its parent directory must
-   exist and be writable. Use a path outside version directories. It starts `uv run --locked --no-dev python -m app`.
+   then press Enter to keep notification history in `notification-history.sqlite`
+   in this project's root. Alternatively, enter your own absolute database path
+   with an existing writable parent directory. It starts `uv run --locked --no-dev python -m app`.
 
 The script always operates in its own project directory, even if launched by
 absolute path from another directory. No `.git` directory is required. It does
@@ -94,8 +95,11 @@ a private chat with the bot and send `/start`.
 2. Obtain the new tagged version in a separate directory using the same archive
    or clone procedure. Keep the old directory for a possible return.
 3. Run the new version's own `scripts/deploy.py` and choose **1) Set up and start**.
-4. Enter the token, recipient IDs and household address again. Reuse the same
-   absolute history database path; check logs, `/status`, and `/test`.
+4. Enter the token, recipient IDs and household address again. To preserve history
+   across separate version directories, either enter the previous database's
+   absolute path or copy it into the new project's root as
+   `notification-history.sqlite` while both bot processes are stopped, then accept
+   the default. Check logs, `/status`, and `/test`.
 
 To return to the previous version, stop the new process and run the script from
 the preserved old directory. It synchronizes that version's dependencies before

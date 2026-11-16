@@ -23,9 +23,12 @@ def test_next_outage_and_no_past_event() -> None:
     span = Interval(_NOW.replace(hour=15), _NOW.replace(hour=20))
     day = DaySchedule(_NOW.date(), ScheduleStatus.APPLIES, (span,))
     snapshot = StatusSnapshot("2.1", (day,), _NOW, _NOW)
-    assert translate("status.next.outage").format(time="15:00") in format_status(
-        snapshot, now=_NOW
-    )
+    text = format_status(snapshot, now=_NOW)
+    lines = text.splitlines()
+    assert lines[0] == translate("status.location").format(group="2.1")
+    assert lines[1] == translate("status.today").format(date="16.11") + "15:00–20:00"
+    assert len(lines) == 5
+    assert translate("status.next.outage").format(time="15:00") in text
     _assert_no_next_event(format_status(snapshot, now=_NOW.replace(hour=21)))
 
 

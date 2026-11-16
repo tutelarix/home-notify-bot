@@ -111,7 +111,7 @@ Optionally use `/setcommands` in BotFather, select the bot, and submit:
 
 ```text
 start - Довідка та доступні команди
-status - Поточні можливості бота
+status - Статус
 test - Тестове сповіщення
 ```
 

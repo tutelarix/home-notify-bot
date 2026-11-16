@@ -316,4 +316,6 @@ async def test_commands_remain_available_with_monitor_and_stop_closes_work(
         assert not client.is_closed
     assert source_calls
     assert len(calls) == 1
-    assert calls[0]["text"].startswith(translate("status.running"))
+    assert calls[0]["text"].startswith(
+        translate("status.location").format(group=translate("status.group_unknown"))
+    )
