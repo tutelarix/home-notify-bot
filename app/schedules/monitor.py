@@ -181,7 +181,13 @@ class Monitor:
                     if key:
                         values[field] = translate(key)
             text = translate(message.key).format(**values)
-            if message.stale:
+            for included in message.included:
+                event_values = dict(included.values)
+                event_values["kind"] = translate(
+                    "schedule.kind." + event_values["kind"]
+                )
+                text += "\n" + translate(included.key).format(**event_values)
+            if message.stale or any(item.stale for item in message.included):
                 text += "\n" + translate("schedule.stale")
             results = await deliver_many(recipients, partial(self._send, text=text))
             for recipient, result in results.items():
@@ -257,7 +263,8 @@ class Monitor:
         if not regressing:
             self._publish_status(snapshot, now, current_valid=current_valid)
         if not current_valid:
-            planner.update(snapshot, now=now)
+            planner.failed(now=now, elapsed=elapsed)
+            self._enqueue(planner.update(snapshot, now=now))
             raise SourceError("invalid_current_date")
         if regressing:
             raise SourceError("regressing_data")

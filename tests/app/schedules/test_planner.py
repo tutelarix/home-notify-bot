@@ -364,3 +364,101 @@ def test_midnight_refresh_keeps_known_restoration_with_short_delay() -> None:
     assert messages[0].key == "schedule.at"
     assert messages[0].values["kind"] == "restoration"
     assert planner.due(now=late) == ()
+
+
+def test_future_change_does_not_hide_current_restoration() -> None:
+    from dataclasses import replace
+    from zoneinfo import ZoneInfo
+
+    clock = datetime(2026, 11, 16, 11, tzinfo=ZoneInfo("Europe/Kyiv"))
+
+    def _day(evening: int) -> DaySchedule:
+        return DaySchedule(
+            clock.date(),
+            ScheduleStatus.APPLIES,
+            (
+                Interval(clock.replace(hour=12), clock.replace(hour=13)),
+                Interval(clock.replace(hour=evening), clock.replace(hour=18)),
+            ),
+        )
+
+    planner = Planner("fictional-household")
+    planner.update(replace(snapshot(), today=_day(16)), now=clock)
+    messages = planner.update(
+        replace(snapshot(), today=_day(17)), now=clock.replace(hour=13)
+    )
+    assert len(messages) == 1
+    assert any(
+        item.key == "schedule.at"
+        and item.values["kind"] == "restoration"
+        and item.values["time"] == "13:00"
+        for item in messages[0].included
+    )
+
+
+@pytest.mark.parametrize(
+    "kind,start,end", [("outage", 13, 14), ("restoration", 12, 13)]
+)
+def test_change_includes_late_warning_without_consuming_at_event(
+    kind: str, start: int, end: int
+) -> None:
+    from dataclasses import replace
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 11, 16, 12, tzinfo=ZoneInfo("Europe/Kyiv"))
+    planner = Planner("fictional-household")
+    planner.update(replace(snapshot(ScheduleStatus.NO_OUTAGES)), now=now)
+    fresh = replace(
+        snapshot(),
+        today=DaySchedule(
+            now.date(),
+            ScheduleStatus.APPLIES,
+            (Interval(now.replace(hour=start), now.replace(hour=end)),),
+        ),
+    )
+    messages = planner.update(fresh, now=now.replace(minute=45))
+    assert len(messages) == 1
+    included = messages[0].included
+    assert len(included) == 1
+    assert included[0].values["kind"] == kind
+    assert included[0].values["minutes"] == "15"
+    assert included[0].values["time"] == "13:00"
+    assert planner.update(fresh, now=now.replace(minute=46)) == ()
+    at_event = planner.due(now=now.replace(hour=13, minute=0))
+    assert len(at_event) == 1
+    assert at_event[0].key == "schedule.at"
+    assert at_event[0].values["kind"] == kind
+    assert at_event[0].values["time"] == "13:00"
+
+
+def test_invalid_today_still_publishes_and_updates_tomorrow() -> None:
+    from dataclasses import replace
+    from zoneinfo import ZoneInfo
+
+    now = datetime(2026, 11, 16, 12, tzinfo=ZoneInfo("Europe/Kyiv"))
+    start = now.replace(day=17, hour=8)
+    planner = Planner("fictional-household", emergency=True)
+    planner.update(replace(snapshot(ScheduleStatus.EMERGENCY)), now=now)
+    fresh = replace(
+        snapshot(),
+        today=None,
+        tomorrow=DaySchedule(
+            start.date(),
+            ScheduleStatus.APPLIES,
+            (Interval(start, start + timedelta(hours=2)),),
+        ),
+        issues=("today",),
+    )
+    assert planner.update(fresh, now=now)[0].key == "schedule.tomorrow"
+    moved = replace(
+        fresh,
+        tomorrow=DaySchedule(
+            start.date(),
+            ScheduleStatus.APPLIES,
+            (Interval(start + timedelta(hours=2), start + timedelta(hours=4)),),
+        ),
+    )
+    assert planner.update(moved, now=now)[0].key == "schedule.changed"
+    assert planner.update(moved, now=now) == ()
+    assert planner.emergency
+    assert planner.due(now=now) == ()

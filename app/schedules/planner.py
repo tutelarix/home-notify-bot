@@ -3,7 +3,7 @@ Decide dated notifications without HTTP, storage or Telegram operations.
 """
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -32,6 +32,7 @@ class Notification:
     values: dict[str, str]
     stale: bool = False
     covers: tuple[str, ...] = ()
+    included: tuple[Notification, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -232,7 +233,10 @@ class Planner:
         current = snapshot.today
         if current is None or current.day != today:
             self.resolve_group(snapshot.group)
-            return ()
+            messages = self._update_tomorrow(
+                snapshot.tomorrow, today=today, now=now, group_changed=False
+            )
+            return self._finish_update(messages, now=now)
         messages = []
         if not snapshot.issues:
             if self._warned:
@@ -269,8 +273,6 @@ class Planner:
         }
         self._days[today] = current
         tomorrow = snapshot.tomorrow
-        if tomorrow is not None and tomorrow.day == today + timedelta(days=1):
-            self._days[tomorrow.day] = tomorrow
         group_changed = self._pending_group_change or (
             old_group is not None and old_group != snapshot.group
         )
@@ -307,60 +309,64 @@ class Planner:
             messages.append(
                 self._summary("schedule.changed", current, now, snapshot.group)
             )
-        if (
-            tomorrow is not None
-            and tomorrow.day == today + timedelta(days=1)
-            and tomorrow.status in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
-        ):
-            if tomorrow.day not in self._tomorrow_seen:
-                self._tomorrow_seen.add(tomorrow.day)
-                if not group_changed:
-                    messages.append(
-                        self._summary(
-                            "schedule.tomorrow", tomorrow, now, snapshot.group
-                        )
-                    )
-            elif (
-                old_signatures.get(tomorrow.day) != _signature(tomorrow, now)
-                and not group_changed
-            ):
-                messages.append(
-                    self._summary("schedule.changed", tomorrow, now, snapshot.group)
-                )
-        self._pending_group_change = False
-        self._rebuild(now=now)
-        if any(
-            item.key
-            in ("schedule.changed", "schedule.group_changed", "schedule.tomorrow")
-            for item in messages
-        ):
-            covered = tuple(
-                item.identity
-                for item in self._reminders
-                if item.when <= now <= item.event
-                and any(
-                    item.event.astimezone(_KYIV).date().isoformat()
-                    in (message.values.get("date"), message.values.get("tomorrow_date"))
-                    for message in messages
-                )
+        messages.extend(
+            self._update_tomorrow(
+                tomorrow, today=today, now=now, group_changed=group_changed
             )
-            messages = [
-                Notification(
-                    item.identity,
-                    item.key,
-                    item.values,
-                    item.stale,
-                    tuple(
-                        reminder.identity
-                        for reminder in self._reminders
-                        if reminder.identity in covered
-                        and reminder.event.astimezone(_KYIV).date().isoformat()
-                        in (item.values.get("date"), item.values.get("tomorrow_date"))
-                    ),
-                )
-                for item in messages
+        )
+        self._pending_group_change = False
+        return self._finish_update(messages, now=now)
+
+    def _update_tomorrow(
+        self,
+        tomorrow: DaySchedule | None,
+        *,
+        today: date,
+        now: datetime,
+        group_changed: bool,
+    ) -> list[Notification]:
+        if tomorrow is None or tomorrow.day != today + timedelta(days=1):
+            return []
+        previous = self._days.get(tomorrow.day)
+        self._days[tomorrow.day] = tomorrow
+        if tomorrow.status not in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES):
+            return []
+        first = tomorrow.day not in self._tomorrow_seen
+        self._tomorrow_seen.add(tomorrow.day)
+        if group_changed:
+            return []
+        if first:
+            return [
+                self._summary("schedule.tomorrow", tomorrow, now, self._group or "")
             ]
-        return tuple(messages)
+        if previous is None or _signature(previous, now) != _signature(tomorrow, now):
+            return [self._summary("schedule.changed", tomorrow, now, self._group or "")]
+        return []
+
+    def _finish_update(
+        self, messages: list[Notification], *, now: datetime
+    ) -> tuple[Notification, ...]:
+        self._rebuild(now=now)
+        due = self._due_messages(now=now)
+        combined = []
+        for message in messages:
+            if message.key in (
+                "schedule.changed",
+                "schedule.group_changed",
+                "schedule.tomorrow",
+            ):
+                dates = (
+                    message.values.get("date"),
+                    message.values.get("tomorrow_date"),
+                )
+                included = tuple(item for item in due if item.values["date"] in dates)
+                message = replace(
+                    message,
+                    covers=tuple(item.identity for item in included),
+                    included=included,
+                )
+            combined.append(message)
+        return tuple(combined)
 
     def _summary(
         self, key: str, day: DaySchedule, now: datetime, group: str
@@ -420,6 +426,17 @@ class Planner:
 
     def due(self, *, now: datetime) -> tuple[Notification, ...]:
         """
+        Consume due reminders while retaining bounded timer-delay tolerance.
+
+        :param now: Aware decision time.
+        :return: Newly eligible reminders, never replaying past startup events.
+        """
+        messages = self._due_messages(now=now)
+        self._emitted.update(message.identity for message in messages)
+        return messages
+
+    def _due_messages(self, *, now: datetime) -> tuple[Notification, ...]:
+        """
         Emit due reminders with bounded tolerance for known event deadlines.
 
         :param now: Aware decision time.
@@ -445,7 +462,6 @@ class Planner:
                     continue
             elif now >= reminder.event:
                 continue
-            self._emitted.add(reminder.identity)
             messages.append(
                 Notification(
                     reminder.identity,
