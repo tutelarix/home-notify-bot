@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 class ConfigError(ValueError):
@@ -18,6 +19,9 @@ class ConfigError(ValueError):
 class Config:
     telegram_bot_token: str = field(repr=False)
     allowed_telegram_user_ids: tuple[int, ...]
+    yasno_street: str = field(default="", repr=False)
+    yasno_house: str = field(default="", repr=False)
+    notification_history_path: Path | None = field(default=None, repr=False)
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> Config:
@@ -52,4 +56,13 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         ids.append(number)
     if len(set(ids)) != len(ids):
         raise ConfigError("ALLOWED_TELEGRAM_USER_IDS: IDs must be different.")
-    return Config(token, tuple(ids))
+    street = env.get("YASNO_STREET", "").strip()
+    house = env.get("YASNO_HOUSE", "").strip()
+    if not street or not house:
+        raise ConfigError("YASNO_STREET and YASNO_HOUSE are required.")
+    history = Path(env.get("NOTIFICATION_HISTORY_PATH", ""))
+    if not history.is_absolute() or not history.name:
+        raise ConfigError(
+            "NOTIFICATION_HISTORY_PATH: an absolute file path is required."
+        )
+    return Config(token, tuple(ids), street, house, history)

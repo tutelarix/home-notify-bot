@@ -45,6 +45,9 @@ def test_main_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:FICTIONAL_SECRET")
     monkeypatch.setenv("ALLOWED_TELEGRAM_USER_IDS", "123")
+    monkeypatch.setenv("YASNO_STREET", "Fictional Street")
+    monkeypatch.setenv("YASNO_HOUSE", "7")
+    monkeypatch.setenv("NOTIFICATION_HISTORY_PATH", str(tmp_path / "history.sqlite"))
     runtime = Mock()
     monkeypatch.setattr("app.__main__.run_bot", runtime)
     assert main() == 0
