@@ -26,6 +26,9 @@ module-root = ""
 [tool.ruff]
 target-version = "py314"
 
+[tool.ruff.per-file-target-version]
+"scripts/deploy.py" = "py310"
+
 [tool.poe.tasks]
 lint = "ruff check ."
 format-check = "ruff format --check ."

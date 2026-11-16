@@ -1,0 +1,194 @@
+"""
+Test setup and startup through the deployment script's public entry point.
+"""
+
+import getpass
+import importlib.util
+import logging
+import shutil
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import Mock
+
+import pytest
+
+_SCRIPT = Path(__file__).resolve().parents[2] / "scripts/deploy.py"
+_TOKEN = "FICTIONAL_DEPLOY_TOKEN"
+_IDS = "111111111,222222222"
+_Deployment = tuple[ModuleType, Path, Mock, Mock, Mock]
+
+
+def _enter(monkeypatch: pytest.MonkeyPatch, *answers: str) -> Mock:
+    reader = Mock(side_effect=answers)
+    monkeypatch.setattr("builtins.input", reader)
+    return reader
+
+
+@pytest.fixture
+def deployment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> Iterator[_Deployment]:
+    """
+    Load an unpacked project with mocked input and external processes.
+
+    :yields: Module, project directory, installer, launcher, and bot process.
+    """
+    project = tmp_path / "Unpacked version with spaces"
+    (project / "scripts").mkdir(parents=True)
+    (project / "app").mkdir()
+    script = project / "scripts/deploy.py"
+    shutil.copyfile(_SCRIPT, script)
+    for filename in ("pyproject.toml", "uv.lock", "app/__main__.py"):
+        (project / filename).write_text("# Fictional project file\n")
+    spec = importlib.util.spec_from_file_location("deployment_under_test", script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    installer = Mock(return_value=subprocess.CompletedProcess([], 0))
+    process = Mock()
+    process.wait.return_value = 0
+    monkeypatch.setattr("subprocess.run", installer)
+    launcher = Mock(return_value=process)
+    monkeypatch.setattr("subprocess.Popen", launcher)
+    monkeypatch.setattr("shutil.which", lambda name: "uv" if name == "uv" else None)
+    monkeypatch.setattr("getpass.getpass", Mock(return_value=_TOKEN))
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/fictional/external/environment")
+    monkeypatch.setenv("VIRTUAL_ENV", "/fictional/active/environment")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "INHERITED_MUST_NOT_BE_USED")
+    monkeypatch.chdir(tmp_path)
+
+    logger = logging.getLogger("home_notify_bot.deployment")
+    logger.addHandler(caplog.handler)
+    caplog.set_level(logging.INFO, logger=logger.name)
+    try:
+        yield module, project, installer, launcher, process
+    finally:
+        logger.removeHandler(caplog.handler)
+
+
+def test_setup_and_repeated_start_from_another_directory_without_git(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, project, installer, launcher, process = deployment
+    local = project / ".env.local"
+    local.write_text("fictional local configuration\n")
+    before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
+    for _ in range(2):
+        _enter(monkeypatch, "1", _IDS)
+        assert module.main() == 0
+    assert installer.call_count == process.wait.call_count == 2
+    assert installer.call_args.args[0] == ["uv", "sync", "--locked", "--no-dev"]
+    assert installer.call_args.kwargs["cwd"] == project
+    environment = installer.call_args.kwargs["env"]
+    assert "TELEGRAM_BOT_TOKEN" not in environment
+    assert "UV_PROJECT_ENVIRONMENT" not in environment
+    assert "VIRTUAL_ENV" not in environment
+    launch = launcher.call_args
+    assert launch.args[0] == [
+        "uv",
+        "run",
+        "--locked",
+        "--no-dev",
+        "python",
+        "-m",
+        "app",
+    ]
+    assert launch.kwargs["cwd"] == project
+    assert launch.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == _TOKEN
+    assert launch.kwargs["env"]["ALLOWED_TELEGRAM_USER_IDS"] == _IDS
+    assert not (project / ".git").exists()
+    assert before == {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
+    assert _TOKEN not in caplog.text
+
+
+def test_failed_sync_never_starts_and_can_be_retried(
+    deployment: _Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module, _, installer, _, process = deployment
+    installer.side_effect = subprocess.CalledProcessError(2, ["uv", "sync"])
+    _enter(monkeypatch, "1")
+    assert module.main() == 1
+    process.wait.assert_not_called()
+    installer.side_effect = None
+    _enter(monkeypatch, "1", _IDS)
+    assert module.main() == 0
+    assert installer.call_count == 2
+    process.wait.assert_called_once()
+
+
+def test_missing_project_files_stops_before_sync(
+    deployment: _Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module, project, installer, _, _ = deployment
+    (project / "uv.lock").unlink()
+    _enter(monkeypatch, "1")
+    assert module.main() == 1
+    installer.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupted,exit_code", [(False, 7), (True, 0)])
+def test_bot_exit_and_graceful_interrupt_are_propagated(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupted: bool,
+    exit_code: int,
+) -> None:
+    module, _, _, _, process = deployment
+    process.wait.side_effect = (
+        [KeyboardInterrupt(), exit_code] if interrupted else [exit_code]
+    )
+    _enter(monkeypatch, "1", _IDS)
+    assert module.main() == exit_code
+    assert process.wait.call_count == (2 if interrupted else 1)
+
+
+@pytest.mark.parametrize(
+    "failure,exit_code", [(getpass.GetPassWarning, 1), (KeyboardInterrupt, 130)]
+)
+def test_hidden_input_failure_never_starts_and_can_be_retried(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: type[BaseException],
+    exit_code: int,
+) -> None:
+    module, _, _, _, process = deployment
+    monkeypatch.setattr("getpass.getpass", Mock(side_effect=failure))
+    _enter(monkeypatch, "1")
+    assert module.main() == exit_code
+    process.wait.assert_not_called()
+    monkeypatch.setattr("getpass.getpass", Mock(return_value=_TOKEN))
+    _enter(monkeypatch, "1", _IDS)
+    assert module.main() == 0
+
+
+def test_exit_leaves_project_untouched(
+    deployment: _Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module, _, installer, _, process = deployment
+    reader = _enter(monkeypatch, "0")
+    assert module.main() == 0
+    menu = reader.call_args.args[0]
+    assert "\n1) Set up and start\n" in menu
+    assert "\n0) Exit\n" in menu
+    installer.assert_not_called()
+    process.wait.assert_not_called()
+
+
+def test_entry_point_runs_on_minimum_python() -> None:
+    interpreter = shutil.which("python3.10")
+    if interpreter is None:
+        pytest.skip("Python 3.10 is not installed")
+    result = subprocess.run(
+        [interpreter, str(_SCRIPT)],
+        input="0\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "0) Exit" in result.stdout

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -8,9 +9,10 @@ from telegram import Update
 from telegram.error import TimedOut
 from test_handlers import make_update
 
-from app.bot.application import run_bot
+from app.bot.application import build_application, run_bot
 from app.core.config import Config
 from app.i18n.messages import translate
+from app.utils.logging import LOGGER_NAME
 
 
 @pytest.mark.asyncio
@@ -240,3 +242,42 @@ async def test_dispatch_logs_keep_retried_payloads_private(
         for handler in logger.handlers[:]:
             handler.close()
             logger.removeHandler(handler)
+
+
+@pytest.mark.asyncio
+async def test_ready_message_follows_successful_start(
+    bot_app: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    app, _, _ = bot_app
+    logger = logging.getLogger(LOGGER_NAME)
+    logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+            assert "Bot is ready" not in caplog.text
+            await app.start()
+            try:
+                assert app.running
+                assert (
+                    "Bot is ready. Waiting for commands. Stop with Ctrl+C."
+                    in caplog.text
+                )
+            finally:
+                await app.stop()
+    finally:
+        logger.removeHandler(caplog.handler)
+
+
+@pytest.mark.asyncio
+async def test_failed_start_does_not_report_ready(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = build_application(Config("123456:FICTIONAL_TOKEN", (123,)))
+    logger = logging.getLogger(LOGGER_NAME)
+    logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.INFO, logger=LOGGER_NAME):
+            with pytest.raises(RuntimeError):
+                await app.start()
+            assert "Bot is ready" not in caplog.text
+    finally:
+        logger.removeHandler(caplog.handler)

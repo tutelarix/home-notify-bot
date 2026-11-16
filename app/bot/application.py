@@ -27,6 +27,19 @@ from app.utils.logging import LOGGER_NAME
 _ACCESS_ALERT_COOLDOWN_SECONDS = 300
 
 
+class _Application(Application[Any, Any, Any, Any, Any, Any]):
+    async def start(self) -> None:
+        """
+        Start processing updates and report successful startup.
+
+        :raises RuntimeError: If the application cannot be started.
+        """
+        await super().start()
+        logging.getLogger(LOGGER_NAME).info(
+            "Bot is ready. Waiting for commands. Stop with Ctrl+C."
+        )
+
+
 async def _error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     category = "telegram" if isinstance(context.error, TelegramError) else "unexpected"
     logging.getLogger(LOGGER_NAME).error("Telegram operation failed (%s).", category)
@@ -40,7 +53,12 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
     :param config: Validated configuration.
     :return: Registered Telegram application.
     """
-    application = Application.builder().token(config.telegram_bot_token).build()
+    application = (
+        Application.builder()
+        .application_class(_Application)
+        .token(config.telegram_bot_token)
+        .build()
+    )
     handlers = CommandHandlers(config)
     next_alert = 0.0
 
@@ -88,6 +106,7 @@ def run_bot(config: Config) -> None:
     :param config: Validated configuration.
     :raises Exception: If construction or polling fails.
     """
+    logging.getLogger(LOGGER_NAME).info("Connecting to Telegram...")
     build_application(config).run_polling(
         drop_pending_updates=True, allowed_updates=["message"], bootstrap_retries=0
     )

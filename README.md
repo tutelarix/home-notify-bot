@@ -35,6 +35,9 @@ For first-time BotFather setup, tokens, recipient IDs, and a manual launch, see
 See [Setup and usage](docs/usage.md) for macOS and Windows PowerShell commands,
 configuration examples, logs, translation catalogs, and verification commands.
 
+For setup from a tagged checkout or source archive and manual version updates, see
+[Manual deployment](docs/deployment.md).
+
 ## Layout
 
 - `app/bot/`: commands, access checks, and bounded message delivery.

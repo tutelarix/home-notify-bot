@@ -25,6 +25,9 @@ These environment changes affect the current shell only. uv may download Python
 3.14 if it cannot find a compatible local installation. Installing dependencies
 may use the network; the application contacts Telegram; tests mock transport and remain offline.
 
+For runtime setup from a tagged checkout or source archive and manual version
+updates, see [Manual deployment](deployment.md).
+
 ## Configuration
 
 - `TELEGRAM_BOT_TOKEN`: required, non-empty; whitespace-only values are invalid.
