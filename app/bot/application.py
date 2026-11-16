@@ -22,6 +22,7 @@ from app.bot.delivery import deliver_many
 from app.bot.handlers import CommandHandlers
 from app.core.config import Config
 from app.i18n.messages import translate
+from app.schedules.monitor import Monitor
 from app.utils.logging import LOGGER_NAME
 
 _ACCESS_ALERT_COOLDOWN_SECONDS = 300
@@ -35,9 +36,23 @@ class _Application(Application[Any, Any, Any, Any, Any, Any]):
         :raises RuntimeError: If the application cannot be started.
         """
         await super().start()
+        monitor = self.bot_data.get("schedule_monitor")
+        if isinstance(monitor, Monitor):
+            monitor.start()
         logging.getLogger(LOGGER_NAME).info(
             "Bot is ready. Waiting for commands. Stop with Ctrl+C."
         )
+
+    async def stop(self) -> None:
+        """
+        Stop schedule work before draining Telegram operations.
+
+        :raises RuntimeError: If the application is not running.
+        """
+        monitor = self.bot_data.get("schedule_monitor")
+        if isinstance(monitor, Monitor):
+            await monitor.stop()
+        await super().stop()
 
 
 async def _error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -59,6 +74,10 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
         .token(config.telegram_bot_token)
         .build()
     )
+    if config.notification_history_path is not None:
+        application.bot_data["schedule_monitor"] = Monitor(
+            config, application.bot.send_message
+        )
     handlers = CommandHandlers(config)
     next_alert = 0.0
 

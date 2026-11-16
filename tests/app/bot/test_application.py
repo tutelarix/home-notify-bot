@@ -14,6 +14,8 @@ from app.core.config import Config
 from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
+_REAL_SLEEP = asyncio.sleep
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -281,3 +283,37 @@ async def test_failed_start_does_not_report_ready(
             assert "Bot is ready" not in caplog.text
     finally:
         logger.removeHandler(caplog.handler)
+
+
+@pytest.mark.asyncio
+async def test_commands_remain_available_with_monitor_and_stop_closes_work(
+    bot_app: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from app.schedules.monitor import Monitor
+
+    app, calls, _ = bot_app
+    monkeypatch.setattr(asyncio, "sleep", _REAL_SLEEP)
+    source_calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        source_calls.append(request.url.path)
+        return httpx.Response(503)
+
+    config = Config(
+        "123456:FICTIONAL", (123,), "Fictional Street", "7", tmp_path / "history.sqlite"
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        app.bot_data["schedule_monitor"] = Monitor(
+            config, app.bot.send_message, client=client
+        )
+        await app.start()
+        await app.process_update(make_update(app, "/status"))
+        await _REAL_SLEEP(0)
+        await _REAL_SLEEP(0)
+        await app.stop()
+        assert not client.is_closed
+    assert source_calls
+    assert len(calls) == 1
+    assert calls[0]["text"].startswith(translate("status.running"))
