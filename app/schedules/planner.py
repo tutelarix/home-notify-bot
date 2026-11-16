@@ -1,0 +1,435 @@
+"""
+Decide dated notifications without HTTP, storage or Telegram operations.
+"""
+
+import hashlib
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from app.schedules.yasno import Snapshot
+from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+_REFRESH_SECONDS = 600
+_FAILURE_SECONDS = 1200
+_REMINDER_MINUTES = 30
+_KYIV = ZoneInfo("Europe/Kyiv")
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Notification:
+    """
+    Describe a logical localized message independent of delivery.
+    """
+
+    identity: str
+    key: str
+    values: dict[str, str]
+    stale: bool = False
+    covers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Reminder:
+    identity: str
+    when: datetime
+    event: datetime
+    kind: str
+    group: str
+
+
+def _midnight(day: date) -> datetime:
+    return datetime.combine(day, time(), _KYIV)
+
+
+def _signature(day: DaySchedule, now: datetime) -> str:
+    return repr(
+        (
+            day.day,
+            day.status.value,
+            tuple(
+                (span.start.isoformat(), span.end.isoformat())
+                for span in day.outages
+                if span.end > now
+            ),
+        )
+    )
+
+
+class Planner:
+    """
+    Keep only current-session schedule evidence and deterministic decisions.
+    """
+
+    def __init__(self, namespace: str, *, emergency: bool = False) -> None:
+        """
+        Initialize without restoring a schedule.
+
+        :param namespace: Stable household namespace without raw address text.
+        :param emergency: Last known emergency latch from transition metadata.
+        """
+        self._namespace = namespace
+        self._emergency = emergency
+        self._group: str | None = None
+        self._pending_group_change = False
+        self._days: dict[date, DaySchedule] = {}
+        self._reminders: tuple[_Reminder, ...] = ()
+        self._emitted: set[str] = set()
+        self._stale = False
+        self._failure_start: float | None = None
+        self._failure_identity = ""
+        self._warned = False
+        self._updated: datetime | None = None
+        self._tomorrow_seen: set[date] = set()
+
+    @property
+    def emergency(self) -> bool:
+        """
+        Report the emergency latch for durable transition metadata.
+
+        :return: Whether positive evidence is required before reminders resume.
+        """
+        return self._emergency
+
+    @property
+    def next_refresh_seconds(self) -> int:
+        """
+        Return the normal source refresh interval.
+
+        :return: Refresh interval in seconds, excluding rate-limit backoff.
+        """
+        return _REFRESH_SECONDS
+
+    def _notification(
+        self, key: str, discriminator: str, **values: str
+    ) -> Notification:
+        return Notification(
+            _digest(f"{self._namespace}:{key}:{discriminator}"), key, values
+        )
+
+    def resolve_group(self, group: str) -> None:
+        """
+        Invalidate obsolete reminders as soon as a new group is confirmed.
+
+        :param group: Address-resolved group, independent of schedule availability.
+        """
+        if self._group != group:
+            self._pending_group_change = (
+                self._pending_group_change or self._group is not None
+            )
+            self._group = group
+            self._days.clear()
+            self._reminders = ()
+            self._updated = None
+
+    def failed(self, *, now: datetime, elapsed: float) -> None:
+        """
+        Start or continue a source failure without discarding valid dated data.
+
+        :param now: Aware wall time identifying this failure episode.
+        :param elapsed: Monotonic clock reading in seconds.
+        """
+        self._stale = True
+        if self._failure_start is None:
+            self._failure_start = elapsed
+            self._failure_identity = now.isoformat()
+
+    def health(self, *, elapsed: float) -> tuple[Notification, ...]:
+        """
+        Emit one warning after the continuous failure threshold.
+
+        :param elapsed: Monotonic clock reading in seconds.
+        :return: Newly due source warning, if any.
+        """
+        if (
+            self._failure_start is not None
+            and not self._warned
+            and elapsed - self._failure_start >= _FAILURE_SECONDS
+        ):
+            self._warned = True
+            return (
+                self._notification("schedule.source_failed", self._failure_identity),
+            )
+        return ()
+
+    def _events(self) -> list[tuple[datetime, str]]:
+        spans: list[Interval] = []
+        for day in sorted(self._days.values(), key=lambda item: item.day):
+            if day.status is ScheduleStatus.APPLIES:
+                for span in day.outages:
+                    if spans and spans[-1].end == span.start:
+                        spans[-1] = Interval(spans[-1].start, span.end)
+                    else:
+                        spans.append(span)
+        events = []
+        for span in spans:
+            start_day = span.start.astimezone(_KYIV).date()
+            end_day = span.end.astimezone(_KYIV).date()
+            previous = self._days.get(start_day - timedelta(days=1))
+            following = self._days.get(end_day)
+            if span.start != _midnight(start_day) or (
+                previous
+                and previous.status
+                in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
+            ):
+                events.append((span.start, "outage"))
+            if span.end != _midnight(end_day) or (
+                following
+                and following.status
+                in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
+            ):
+                events.append((span.end, "restoration"))
+        return events
+
+    def _rebuild(self) -> None:
+        reminders = []
+        if not self._emergency and self._group:
+            for event, kind in self._events():
+                for phase, when in (
+                    (
+                        "before",
+                        event.astimezone(UTC) - timedelta(minutes=_REMINDER_MINUTES),
+                    ),
+                    ("at", event),
+                ):
+                    identity = _digest(
+                        f"{self._namespace}:{self._group}:{kind}:{event.isoformat()}:{phase}"
+                    )
+                    reminders.append(
+                        _Reminder(identity, when, event, kind, self._group)
+                    )
+        self._reminders = tuple(sorted(reminders, key=lambda item: item.when))
+
+    def update(self, snapshot: Snapshot, *, now: datetime) -> tuple[Notification, ...]:
+        """
+        Apply explicit current evidence and replace obsolete future reminders.
+
+        :param snapshot: Address-resolved source evidence.
+        :param now: Aware decision time.
+        :return: Immediate transition/change/publication notifications.
+        """
+        today = now.astimezone(_KYIV).date()
+        if (
+            self._group == snapshot.group
+            and self._updated is not None
+            and snapshot.updated_at < self._updated
+        ):
+            return ()
+        current = snapshot.today
+        if current is None or current.day != today:
+            self.resolve_group(snapshot.group)
+            return ()
+        messages = []
+        if not snapshot.issues:
+            if self._warned:
+                messages.append(
+                    self._notification(
+                        "schedule.source_recovered", self._failure_identity
+                    )
+                )
+            self._failure_start = None
+            self._warned = False
+            self._stale = False
+        old_group = self._group
+        old_day = self._days.get(today)
+        old_signatures = {
+            day: _signature(value, now) for day, value in self._days.items()
+        }
+        if old_group != snapshot.group:
+            self._days.clear()
+        self._group = snapshot.group
+        self._updated = snapshot.updated_at
+        self._days = {
+            day: value
+            for day, value in self._days.items()
+            if day >= today
+            or (
+                day == today - timedelta(days=1)
+                and any(span.end == now for span in value.outages)
+            )
+        }
+        self._days[today] = current
+        tomorrow = snapshot.tomorrow
+        if tomorrow is not None and tomorrow.day == today + timedelta(days=1):
+            self._days[tomorrow.day] = tomorrow
+        transition: str | None = None
+        if current.status is ScheduleStatus.EMERGENCY:
+            if not self._emergency or old_group != snapshot.group:
+                transition = "schedule.emergency"
+            self._emergency = True
+        elif self._emergency and current.status in (
+            ScheduleStatus.APPLIES,
+            ScheduleStatus.NO_OUTAGES,
+        ):
+            self._emergency = False
+            transition = (
+                "schedule.resumed"
+                if current.status is ScheduleStatus.APPLIES
+                else "schedule.no_outages"
+            )
+        if transition:
+            messages.append(
+                self._notification(
+                    transition,
+                    f"{snapshot.group}:{today}:{snapshot.updated_at.isoformat()}",
+                    group=snapshot.group,
+                )
+            )
+        elif self._pending_group_change or (
+            old_group is not None and old_group != snapshot.group
+        ):
+            messages.append(
+                self._summary("schedule.group_changed", current, now, snapshot.group)
+            )
+        elif (
+            old_day is not None
+            and old_signatures.get(today) != _signature(current, now)
+            and current.status in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
+        ):
+            messages.append(
+                self._summary("schedule.changed", current, now, snapshot.group)
+            )
+        if (
+            tomorrow is not None
+            and tomorrow.day == today + timedelta(days=1)
+            and tomorrow.status in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
+        ):
+            if tomorrow.day not in self._tomorrow_seen:
+                self._tomorrow_seen.add(tomorrow.day)
+                if old_group is None or old_group == snapshot.group:
+                    messages.append(
+                        self._summary(
+                            "schedule.tomorrow", tomorrow, now, snapshot.group
+                        )
+                    )
+            elif (
+                old_signatures.get(tomorrow.day) != _signature(tomorrow, now)
+                and old_group == snapshot.group
+            ):
+                messages.append(
+                    self._summary("schedule.changed", tomorrow, now, snapshot.group)
+                )
+        self._pending_group_change = False
+        self._rebuild()
+        if any(
+            item.key
+            in ("schedule.changed", "schedule.group_changed", "schedule.tomorrow")
+            for item in messages
+        ):
+            covered = tuple(
+                item.identity
+                for item in self._reminders
+                if item.when <= now <= item.event
+                and any(
+                    message.values.get("date")
+                    == item.event.astimezone(_KYIV).date().isoformat()
+                    for message in messages
+                )
+            )
+            messages = [
+                Notification(
+                    item.identity,
+                    item.key,
+                    item.values,
+                    item.stale,
+                    tuple(
+                        reminder.identity
+                        for reminder in self._reminders
+                        if reminder.identity in covered
+                        and item.values.get("date")
+                        == reminder.event.astimezone(_KYIV).date().isoformat()
+                    ),
+                )
+                for item in messages
+            ]
+        return tuple(messages)
+
+    def _summary(
+        self, key: str, day: DaySchedule, now: datetime, group: str
+    ) -> Notification:
+        intervals = (
+            ", ".join(
+                f"{span.start:%H:%M}–{span.end:%H:%M}"
+                for span in day.outages
+                if span.end > now
+            )
+            or "—"
+        )
+        return self._notification(
+            key,
+            f"{group}:{_signature(day, now)}",
+            group=group,
+            date=day.day.isoformat(),
+            intervals=intervals,
+        )
+
+    def due(self, *, now: datetime) -> tuple[Notification, ...]:
+        """
+        Emit current or late-before reminders, never accumulated past events.
+
+        :param now: Aware decision time.
+        :return: Newly eligible reminders with current-session staleness labels.
+        """
+        if self._emergency:
+            return ()
+        messages = []
+        for reminder in self._reminders:
+            if (
+                reminder.identity in self._emitted
+                or reminder.when > now
+                or reminder.event < now
+            ):
+                continue
+            if reminder.when != reminder.event and now >= reminder.event:
+                continue
+            if reminder.when == reminder.event and reminder.event != now:
+                continue
+            self._emitted.add(reminder.identity)
+            messages.append(
+                Notification(
+                    reminder.identity,
+                    "schedule.at"
+                    if reminder.when == reminder.event
+                    else "schedule.before",
+                    {
+                        "group": reminder.group,
+                        "date": reminder.event.astimezone(_KYIV).date().isoformat(),
+                        "time": reminder.event.astimezone(_KYIV).strftime("%H:%M"),
+                        "kind": reminder.kind,
+                        "minutes": str(
+                            max(
+                                0,
+                                int(
+                                    (
+                                        reminder.event.astimezone(UTC)
+                                        - now.astimezone(UTC)
+                                    ).total_seconds()
+                                    // 60
+                                ),
+                            )
+                        ),
+                    },
+                    self._stale,
+                )
+            )
+        return tuple(messages)
+
+    def next_due(self, *, now: datetime) -> datetime | None:
+        """
+        Find the next reminder deadline without driving a polling loop.
+
+        :param now: Aware decision time.
+        :return: Next future reminder time, if available.
+        """
+        return min(
+            (
+                item.when
+                for item in self._reminders
+                if item.identity not in self._emitted and item.when > now
+            ),
+            default=None,
+        )
