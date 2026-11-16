@@ -1,4 +1,5 @@
 from collections import Counter
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -7,6 +8,7 @@ from telegram import Update
 from telegram.error import TimedOut
 
 from app.i18n.messages import translate
+from app.schedules.status import StatusSnapshot, format_status
 
 
 def make_update(
@@ -54,7 +56,12 @@ async def test_commands(
         [*recipients, user_id] if command == "test" else [user_id]
     )
     if command != "test":
-        assert calls[0]["text"] == translate("commands." + command)
+        expected = (
+            format_status(StatusSnapshot(), now=datetime.now(UTC))
+            if command == "status"
+            else translate("commands." + command)
+        )
+        assert calls[0]["text"] == expected
 
 
 @pytest.mark.asyncio
@@ -88,7 +95,11 @@ async def test_reply_retries_through_registered_dispatch(
     bot_app: Any, command: str
 ) -> None:
     app, calls, outcomes = bot_app
-    text = translate("commands." + command)
+    text = (
+        format_status(StatusSnapshot(), now=datetime.now(UTC))
+        if command == "status"
+        else translate("commands." + command)
+    )
     outcomes[123, text] = [TimedOut("fictional"), None]
     await app.process_update(make_update(app, "/" + command))
     assert [(int(item["chat_id"]), item["text"]) for item in calls] == [(123, text)] * 2
@@ -108,3 +119,116 @@ async def test_ten_recipients_have_independent_results(bot_app: Any) -> None:
     assert calls[-1]["text"] == translate("commands.test.summary").format(
         confirmed=9, unconfirmed=1
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "normal",
+        "emergency",
+        "no_outages",
+        "waiting",
+        "failed",
+        "startup",
+        "empty",
+        "tomorrow",
+        "midnight",
+    ],
+)
+async def test_status_reads_monitor_snapshot_without_fetching(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from dataclasses import replace
+    from datetime import date, timedelta
+    from unittest.mock import Mock, PropertyMock
+    from zoneinfo import ZoneInfo
+
+    from app.schedules.monitor import Monitor
+    from app.schedules.yasno import YasnoClient
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    app, calls, _ = bot_app
+    kyiv = ZoneInfo("Europe/Kyiv")
+    now = datetime(2026, 11, 16, 12, 40, tzinfo=kyiv)
+    today = DaySchedule(
+        date(2026, 11, 16),
+        ScheduleStatus.APPLIES,
+        (
+            Interval(now.replace(hour=8, minute=0), now.replace(hour=13, minute=0)),
+            Interval(now.replace(hour=15, minute=0), now.replace(hour=20, minute=0)),
+        ),
+    )
+    tomorrow = DaySchedule(date(2026, 11, 17), ScheduleStatus.WAITING, ())
+    view = StatusSnapshot("2.1", (today, tomorrow), now, now)
+    if mode in ("emergency", "no_outages", "waiting", "empty"):
+        status = {
+            "emergency": ScheduleStatus.EMERGENCY,
+            "no_outages": ScheduleStatus.NO_OUTAGES,
+            "waiting": ScheduleStatus.WAITING,
+            "empty": ScheduleStatus.APPLIES,
+        }[mode]
+        today = DaySchedule(today.day, status, ())
+        view = replace(view, days=(today, tomorrow), emergency=mode == "emergency")
+    if mode == "failed":
+        view = replace(view, failed=True)
+    if mode == "startup":
+        view = StatusSnapshot()
+    if mode == "tomorrow":
+        now = now.replace(hour=21)
+        tomorrow = DaySchedule(
+            tomorrow.day,
+            ScheduleStatus.APPLIES,
+            (
+                Interval(
+                    (now + timedelta(days=1)).replace(hour=8, minute=0),
+                    (now + timedelta(days=1)).replace(hour=10, minute=0),
+                ),
+            ),
+        )
+        view = replace(view, days=(today, tomorrow))
+    if mode == "midnight":
+        now += timedelta(days=1)
+    clock = Mock()
+    clock.now.return_value = now
+    monkeypatch.setattr("app.bot.handlers.datetime", clock)
+    fetch = Mock(side_effect=AssertionError("Status must not fetch"))
+    monkeypatch.setattr(YasnoClient, "fetch", fetch)
+    monitor = Mock(spec=Monitor)
+    type(monitor).status = PropertyMock(return_value=view)
+    app.bot_data["schedule_monitor"] = monitor
+    for _ in range(2):
+        await app.process_update(make_update(app, "/status"))
+    fetch.assert_not_called()
+    monitor.start.assert_not_called()
+    assert len(calls) == 2
+    assert all(int(item["chat_id"]) == 123 for item in calls)
+    text = calls[0]["text"]
+    assert text == calls[1]["text"]
+    if mode in ("normal", "failed"):
+        assert "Відключення сьогодні, 16.11: 08:00–13:00, 15:00–20:00" in text
+        assert "Відключення завтра, 17.11: графік ще не опублікований" in text
+        assert "Найближче відновлення електропостачання за графіком: о 13:00" in text
+        assert "16.11 о 12:40" in text
+    if mode == "failed":
+        assert "Остання перевірка YASNO не вдалася" in text
+        assert "актуальність зараз не підтверджена" in text
+    if mode == "emergency":
+        assert "Графік не діє" in text
+        assert "08:00" not in text and "Найближче" not in text
+    if mode == "no_outages":
+        assert "заплановані відключення не застосовуються" in text
+    if mode == "waiting":
+        assert "Очікуємо оновлення графіка YASNO" in text
+    if mode == "startup":
+        assert "Очікуємо свіжі дані YASNO" in text
+        assert "група невідома" in text
+    if mode == "empty":
+        assert "Відключення сьогодні, 16.11: за графіком не заплановані" in text
+    if mode == "tomorrow":
+        assert "Найближче відключення за графіком: 17.11 о 08:00" in text
+        assert "Відключення завтра, 17.11: 08:00–10:00" in text
+    if mode == "midnight":
+        assert "Відключення сьогодні, 17.11:" in text
+        assert "08:00–13:00" not in text
+        assert "Найближче" not in text
