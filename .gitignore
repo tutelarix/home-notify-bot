@@ -15,3 +15,7 @@ dist/
 .idea/
 /TASK.md
 /logs/
+
+# Local notification history (including SQLite journal files).
+*.sqlite
+*.sqlite-*
