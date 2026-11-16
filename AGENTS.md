@@ -101,6 +101,15 @@ and verify that translation lookup works from the built package.
 - Prefix private/protected functions, methods, attributes, constants, and helper
   classes with `_`. Keep public interfaces and framework-required names intact,
   including logging's `filter` and `format` methods.
+- Store internal instance state in attributes prefixed with `_`, even when other
+  modules need to read it. Expose read access through public `@property` methods
+  without setters unless mutation is explicitly required. For example,
+  `SourceError` stores `_category` and exposes `category`. Reading a value from
+  another module does not by itself justify a directly writable public attribute.
+  Public fields in explicit data models (such as frozen dataclasses), enum
+  members, and framework-required attributes are intentional exceptions.
+  During review, inspect assignments to `self.<name>` as well as function names;
+  document intentional public attributes rather than assuming they are internal.
 - Document public application functions and methods with English Sphinx-style
   docstrings: `:param name:`, `:return:`, and `:raises ExceptionType:` as applicable.
   Keep types in annotations.
