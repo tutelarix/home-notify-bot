@@ -56,7 +56,9 @@ computers or set an external `UV_PROJECT_ENVIRONMENT`.
 4. Select **1) Set up and start** (or **0) Exit**). The script installs runtime
    dependencies using `uv sync --locked --no-dev`.
 5. Enter the token at the hidden prompt and the allowed numeric Telegram user
-   IDs separated by commas. It starts `uv run --locked --no-dev python -m app`.
+   IDs separated by commas. Then enter the exact Kyiv street name, house number,
+   and absolute notification-history database path. Its parent directory must
+   exist and be writable. Use a path outside version directories. It starts `uv run --locked --no-dev python -m app`.
 
 The script always operates in its own project directory, even if launched by
 absolute path from another directory. No `.git` directory is required. It does
@@ -92,7 +94,8 @@ a private chat with the bot and send `/start`.
 2. Obtain the new tagged version in a separate directory using the same archive
    or clone procedure. Keep the old directory for a possible return.
 3. Run the new version's own `scripts/deploy.py` and choose **1) Set up and start**.
-4. Enter the token and recipient IDs again; check logs, `/status`, and `/test`.
+4. Enter the token, recipient IDs and household address again. Reuse the same
+   absolute history database path; check logs, `/status`, and `/test`.
 
 To return to the previous version, stop the new process and run the script from
 the preserved old directory. It synchronizes that version's dependencies before
@@ -102,3 +105,35 @@ no files, environments, or secrets are automatically copied between versions.
 The script runs the bot in the foreground and does not configure autostart.
 CI checks code, not home-PC deployment or Telegram delivery; verify those on the
 target computer. Development checks are separate; see [Verification](usage.md#verification).
+
+## Schedule acceptance check
+
+1. Start one instance and check logs for source failures or history errors.
+2. Confirm that bot commands remain responsive while schedules are monitored.
+3. Compare the selected address on YASNO with received dated schedule messages.
+4. Confirm schedule reminders on the target macOS/Windows machine; bot messages
+   describe planned times, not measured power changes.
+5. Stop and restart using the same history path. Fresh acquisition is required;
+   already reserved notifications must not be repeated.
+
+See [YASNO schedules](usage.md#yasno-schedules) for failure notifications,
+history semantics, and preservation across version updates.
+
+## Exact YASNO address input
+
+For the requested Kyiv address, use the Ukrainian name rather than a Latin
+transliteration:
+
+```dotenv
+YASNO_STREET=вул. Прикладна
+YASNO_HOUSE=1
+```
+
+Enter the full street name, including `вул.`, exactly as YASNO names it.
+Deployment verifies street, house and current group with the shared YASNO client
+before starting the bot. It does not require a published schedule for this check.
+Missing or ambiguous addresses allow another entry or cancellation. Network and
+source errors are reported separately; they do not prove an address is absent.
+Rate limiting stops verification; retry deployment later. The check receives no
+bot token or recipient IDs and does not send Telegram messages. Group IDs are
+resolved again during normal monitoring and are not saved as configuration.

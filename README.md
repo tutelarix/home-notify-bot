@@ -23,7 +23,9 @@ Install uv and Python 3.14, then run from the repository root:
 uv sync --locked
 ```
 
-Set `TELEGRAM_BOT_TOKEN` and `ALLOWED_TELEGRAM_USER_IDS`, then run:
+Set `TELEGRAM_BOT_TOKEN`, `ALLOWED_TELEGRAM_USER_IDS`, `YASNO_STREET`,
+`YASNO_HOUSE` and `NOTIFICATION_HISTORY_PATH` as shown in the
+[configuration guide](docs/usage.md#configuration), then run:
 
 ```text
 uv run python -m app
@@ -42,6 +44,7 @@ For setup from a tagged checkout or source archive and manual version updates, s
 
 - `app/bot/`: commands, access checks, and bounded message delivery.
 - `app/core/`: configuration.
+- `app/schedules/`: YASNO acquisition, schedule decisions, history and monitoring.
 - `app/utils/`: shared utilities, including logging.
 - `app/i18n/`: message lookup and translation catalogs.
 - `tests/app/`: tests mirroring the application package layout.
@@ -65,3 +68,11 @@ uv run --locked poe verify
 
 Automated checks run locally on macOS and in CI on Ubuntu and Windows.
 The user has confirmed that `/start`, `/status`, and `/test` work with Telegram.
+
+## Outage notifications
+
+The bot monitors YASNO schedules for one address in Kyiv city. It sends planned
+outage/restoration reminders, schedule and group changes, tomorrow's schedule,
+and explicit emergency/schedule-return messages for the household group.
+Notification history is stored separately to preserve deduplication on restart.
+See [YASNO setup and behavior](docs/usage.md#yasno-schedules).

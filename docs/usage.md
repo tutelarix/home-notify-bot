@@ -23,7 +23,7 @@ uv sync --locked
 
 These environment changes affect the current shell only. uv may download Python
 3.14 if it cannot find a compatible local installation. Installing dependencies
-may use the network; the application contacts Telegram; tests mock transport and remain offline.
+may use the network; the application contacts Telegram and YASNO; tests mock transport and remain offline.
 
 For runtime setup from a tagged checkout or source archive and manual version
 updates, see [Manual deployment](deployment.md).
@@ -36,7 +36,11 @@ updates, see [Manual deployment](deployment.md).
   separated by commas. Spaces around IDs are allowed. Empty entries and
   duplicate IDs are invalid; there is no fixed user-count limit.
 
-`.env.example` contains fictional examples only. The application does not
+- `YASNO_STREET` and `YASNO_HOUSE`: exact Kyiv street name and house number.
+- `NOTIFICATION_HISTORY_PATH`: absolute SQLite file path with an existing writable parent.
+
+`.env.example` contains example configuration, including the requested address.
+Token and recipient examples are fictional. The application does not
 automatically load `.env`. Never put real credentials or user IDs in Git.
 
 macOS, zsh/bash (fictional values):
@@ -44,6 +48,9 @@ macOS, zsh/bash (fictional values):
 ```sh
 export TELEGRAM_BOT_TOKEN='EXAMPLE_NOT_A_REAL_TOKEN'
 export ALLOWED_TELEGRAM_USER_IDS='111111111,222222222'
+export YASNO_STREET='Fictional Street'
+export YASNO_HOUSE='7'
+export NOTIFICATION_HISTORY_PATH="$HOME/home-notify-history.sqlite"
 uv run python -m app
 ```
 
@@ -52,6 +59,9 @@ Windows PowerShell (fictional values):
 ```powershell
 $env:TELEGRAM_BOT_TOKEN = 'EXAMPLE_NOT_A_REAL_TOKEN'
 $env:ALLOWED_TELEGRAM_USER_IDS = '111111111,222222222'
+$env:YASNO_STREET = 'Fictional Street'
+$env:YASNO_HOUSE = '7'
+$env:NOTIFICATION_HISTORY_PATH = Join-Path $env:USERPROFILE 'home-notify-history.sqlite'
 uv run python -m app
 ```
 
@@ -103,18 +113,18 @@ An alert reports rejected access,
 not proof of a successful intrusion.
 
 Polling discards pending updates at startup and subscribes only to ordinary
-messages; local authorization still applies. No startup notifications are sent.
+messages; local authorization still applies. Source acquisition at startup can produce schedule notifications.
 
 ### Shutdown and restart
 
 Stop with Ctrl+C. Standard graceful shutdown may wait for bounded in-flight work,
 including a notification broadcast followed by its separately budgeted summary;
-it is not instantaneous. There are no detached delivery tasks or custom signal
+it is not instantaneous. Schedule delivery tasks are owned and cancelled by the monitor; there are no custom signal
 handlers. Retry limits apply to outbound messages, not to long polling.
 
 The bot cannot deliver while its process or computer is stopped or offline.
-Outbound work exists only in memory: exhausted attempts are not stored for later,
-and no retries or broadcasts resume after process exit. A new process discards
+Pending sends are not resumed after process exit. Schedule notification claims
+and outcomes remain in the configured history database; schedules do not. A new process discards
 pending Telegram updates instead of replaying queued commands.
 
 ## Operational logs
@@ -210,3 +220,55 @@ Official API references checked on 2026-11-14:
 - [Python logging handlers](https://docs.python.org/3.14/library/logging.handlers.html)
 - [Python package resources](https://docs.python.org/3.14/library/importlib.resources.html)
 - [uv build backend](https://docs.astral.sh/uv/concepts/build-backend/)
+
+## YASNO schedules
+
+Configure one Kyiv-city household with `YASNO_STREET` (the exact YASNO street
+name), `YASNO_HOUSE`, and `NOTIFICATION_HISTORY_PATH` (an absolute SQLite file
+path whose parent directory already exists and is writable). No group ID is
+configured. The bot resolves the group at startup and every 600 seconds.
+
+The bot sends schedule-based outage/restoration reminders 30 minutes before
+and at the event, schedule/group changes, and the first published tomorrow
+schedule. It operates around the clock in Europe/Kyiv. These messages describe
+the schedule, not measured electricity supply. Explicit emergency status for
+the selected group suspends reminders; an explicit applicable current-day
+schedule or NoOutages permits the corresponding return message.
+
+Each failed source check is logged immediately. After 1200 seconds of continuous
+failure the bot attempts one warning, then one recovery message after valid
+complete data returns. Rate limiting postpones requests. A request has a
+10-second timeout and a refresh cycle a 30-second budget; these are distinct
+from the ten-minute polling interval. Last-known applicable schedules in the
+current process carry a staleness label. Every restart requires fresh data.
+
+History reserves each logical notification per recipient before sending.
+Confirmed, rejected, unconfirmed and interrupted cycles are not replayed.
+Existing bounded retries within one cycle remain; duplicates are still possible
+and a crash after reservation may lose a message. History contains no schedule
+cache or bot token. If history is unavailable, schedule monitoring stops and
+commands remain available; consult logs. Telegram failure can prevent warnings.
+
+Keep the database outside version directories and reuse its absolute path when
+updating or returning to a compatible version. Stop the old process before
+starting another version. Keep history private; it contains recipient IDs.
+Deleting history removes deduplication. Do not run multiple instances.
+
+## Exact YASNO address input
+
+For the requested Kyiv address, use the Ukrainian name rather than a Latin
+transliteration:
+
+```dotenv
+YASNO_STREET=вул. Прикладна
+YASNO_HOUSE=1
+```
+
+Enter the full street name, including `вул.`, exactly as YASNO names it.
+Deployment verifies street, house and current group with the shared YASNO client
+before starting the bot. It does not require a published schedule for this check.
+Missing or ambiguous addresses allow another entry or cancellation. Network and
+source errors are reported separately; they do not prove an address is absent.
+Rate limiting stops verification; retry deployment later. The check receives no
+bot token or recipient IDs and does not send Telegram messages. Group IDs are
+resolved again during normal monitoring and are not saved as configuration.

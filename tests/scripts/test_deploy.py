@@ -80,12 +80,20 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
     local.write_text("fictional local configuration\n")
     before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
     for _ in range(2):
-        _enter(monkeypatch, "1", _IDS)
+        _enter(
+            monkeypatch,
+            "1",
+            _IDS,
+            "Fictional Street",
+            "7",
+            str(Path.cwd() / "history.sqlite"),
+        )
         assert module.main() == 0
-    assert installer.call_count == process.wait.call_count == 2
-    assert installer.call_args.args[0] == ["uv", "sync", "--locked", "--no-dev"]
-    assert installer.call_args.kwargs["cwd"] == project
-    environment = installer.call_args.kwargs["env"]
+    assert installer.call_count == 4
+    assert process.wait.call_count == 2
+    assert installer.call_args_list[0].args[0] == ["uv", "sync", "--locked", "--no-dev"]
+    assert installer.call_args_list[0].kwargs["cwd"] == project
+    environment = installer.call_args_list[0].kwargs["env"]
     assert "TELEGRAM_BOT_TOKEN" not in environment
     assert "UV_PROJECT_ENVIRONMENT" not in environment
     assert "VIRTUAL_ENV" not in environment
@@ -116,9 +124,16 @@ def test_failed_sync_never_starts_and_can_be_retried(
     assert module.main() == 1
     process.wait.assert_not_called()
     installer.side_effect = None
-    _enter(monkeypatch, "1", _IDS)
+    _enter(
+        monkeypatch,
+        "1",
+        _IDS,
+        "Fictional Street",
+        "7",
+        str(Path.cwd() / "history.sqlite"),
+    )
     assert module.main() == 0
-    assert installer.call_count == 2
+    assert installer.call_count == 3
     process.wait.assert_called_once()
 
 
@@ -143,7 +158,14 @@ def test_bot_exit_and_graceful_interrupt_are_propagated(
     process.wait.side_effect = (
         [KeyboardInterrupt(), exit_code] if interrupted else [exit_code]
     )
-    _enter(monkeypatch, "1", _IDS)
+    _enter(
+        monkeypatch,
+        "1",
+        _IDS,
+        "Fictional Street",
+        "7",
+        str(Path.cwd() / "history.sqlite"),
+    )
     assert module.main() == exit_code
     assert process.wait.call_count == (2 if interrupted else 1)
 
@@ -163,7 +185,14 @@ def test_hidden_input_failure_never_starts_and_can_be_retried(
     assert module.main() == exit_code
     process.wait.assert_not_called()
     monkeypatch.setattr("getpass.getpass", Mock(return_value=_TOKEN))
-    _enter(monkeypatch, "1", _IDS)
+    _enter(
+        monkeypatch,
+        "1",
+        _IDS,
+        "Fictional Street",
+        "7",
+        str(Path.cwd() / "history.sqlite"),
+    )
     assert module.main() == 0
 
 
@@ -205,10 +234,17 @@ def test_invalid_tokens_are_retried_without_exposure(
     invalid = ["\x16" + _TOKEN, _TOKEN + " ", "FICTIONAL_INVALID_TOKEN", ""]
     reader = Mock(side_effect=[*invalid, _TOKEN])
     monkeypatch.setattr("getpass.getpass", reader)
-    _enter(monkeypatch, "1", _IDS)
+    _enter(
+        monkeypatch,
+        "1",
+        _IDS,
+        "Fictional Street",
+        "7",
+        str(Path.cwd() / "history.sqlite"),
+    )
     assert module.main() == 0
     assert reader.call_count == len(invalid) + 1
-    installer.assert_called_once()
+    assert installer.call_count == 2
     launcher.assert_called_once()
     assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == _TOKEN
     assert "control characters" in caplog.text
@@ -231,7 +267,14 @@ def test_deployment_reports_stages_and_process_exit(
 ) -> None:
     module, _, _, _, process = deployment
     process.wait.return_value = 7
-    _enter(monkeypatch, "1", _IDS)
+    _enter(
+        monkeypatch,
+        "1",
+        _IDS,
+        "Fictional Street",
+        "7",
+        str(Path.cwd() / "history.sqlite"),
+    )
     assert module.main() == 7
     messages = [record.getMessage() for record in caplog.records]
     stages = [
@@ -244,3 +287,52 @@ def test_deployment_reports_stages_and_process_exit(
     ]
     assert messages[: len(stages)] == stages
     assert messages[-1] == "Bot process exited (code=7)."
+
+
+def test_address_retry_does_not_send_credentials_to_checker(
+    deployment: _Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module, _, runner, launcher, _ = deployment
+    runner.side_effect = [
+        subprocess.CompletedProcess([], 0),
+        subprocess.CompletedProcess([], 2),
+        subprocess.CompletedProcess([], 0),
+    ]
+    _enter(
+        monkeypatch,
+        "1",
+        _IDS,
+        "Wrong Fictional Street",
+        "7",
+        "y",
+        "Fictional Street",
+        "8",
+        str(Path.cwd() / "history.sqlite"),
+    )
+    assert module.main() == 0
+    for call in runner.call_args_list[1:]:
+        assert call.args[0][-1] == "app.schedules.check_address"
+        assert "TELEGRAM_BOT_TOKEN" not in call.kwargs["env"]
+        assert "ALLOWED_TELEGRAM_USER_IDS" not in call.kwargs["env"]
+    assert launcher.call_args.kwargs["env"]["YASNO_STREET"] == "Fictional Street"
+    assert launcher.call_args.kwargs["env"]["YASNO_HOUSE"] == "8"
+
+
+@pytest.mark.parametrize("code", [2, 3, 4])
+def test_failed_address_check_does_not_start_bot(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, runner, launcher, _ = deployment
+    runner.side_effect = [
+        subprocess.CompletedProcess([], 0),
+        subprocess.CompletedProcess([], code),
+    ]
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "n")
+    assert module.main() == 1
+    launcher.assert_not_called()
+    if code == 3:
+        assert "does not mean the address is absent" in caplog.text
+    assert _TOKEN not in caplog.text

@@ -15,8 +15,14 @@ import subprocess
 import warnings
 from pathlib import Path
 
+_ADDRESS_ERROR_EXIT_CODE = 2
+_RATE_LIMIT_EXIT_CODE = 4
+
 _LOGGER = logging.getLogger("home_notify_bot.deployment")
 _ENVIRONMENT_KEYS_TO_CLEAR = (
+    "YASNO_STREET",
+    "YASNO_HOUSE",
+    "NOTIFICATION_HISTORY_PATH",
     "TELEGRAM_BOT_TOKEN",
     "ALLOWED_TELEGRAM_USER_IDS",
     "UV_PROJECT_ENVIRONMENT",
@@ -67,8 +73,53 @@ def _start(directory: Path, environment: dict[str, str], uv: str) -> int:
     recipients = input("Allowed numeric Telegram user IDs (comma-separated): ").strip()
     if not recipients:
         raise _DeploymentError("Recipient IDs are required.")
+    while True:
+        street = input("Kyiv street in Ukrainian (exact YASNO name): ").strip()
+        house = input("House number: ").strip()
+        if not street or not house:
+            _LOGGER.warning("Street and house are required. Enter them again.")
+            continue
+        _LOGGER.info("Checking address with YASNO...")
+        checked = subprocess.run(
+            [
+                uv,
+                "run",
+                "--locked",
+                "--no-dev",
+                "python",
+                "-m",
+                "app.schedules.check_address",
+            ],
+            cwd=directory,
+            env=dict(environment, YASNO_STREET=street, YASNO_HOUSE=house),
+            check=False,
+        )
+        if checked.returncode == 0:
+            break
+        if checked.returncode == _RATE_LIMIT_EXIT_CODE:
+            raise _DeploymentError("YASNO rate limit reached. Retry deployment later.")
+        if checked.returncode == _ADDRESS_ERROR_EXIT_CODE:
+            _LOGGER.warning("Address was not found or is ambiguous.")
+        else:
+            _LOGGER.warning(
+                "YASNO address verification failed; this does not mean the address is absent."
+            )
+        if input("Enter the address again? [y/N]: ").strip().lower() != "y":
+            raise _DeploymentError(
+                "Address verification cancelled. Bot was not started."
+            )
+    history = input("Notification history database (absolute file path): ").strip()
+    if not street or not house or not Path(history).is_absolute():
+        raise _DeploymentError(
+            "Street, house and an absolute history file path are required."
+        )
     runtime_environment = dict(
-        environment, TELEGRAM_BOT_TOKEN=token, ALLOWED_TELEGRAM_USER_IDS=recipients
+        environment,
+        TELEGRAM_BOT_TOKEN=token,
+        ALLOWED_TELEGRAM_USER_IDS=recipients,
+        YASNO_STREET=street,
+        YASNO_HOUSE=house,
+        NOTIFICATION_HISTORY_PATH=history,
     )
     _LOGGER.info(
         "Launching bot. Waiting for Telegram startup. Logs: %s", directory / "logs"
