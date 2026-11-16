@@ -1,5 +1,7 @@
 from datetime import UTC, date, datetime, timedelta
 
+import pytest
+
 from app.schedules.planner import Planner
 from app.schedules.yasno import Snapshot
 from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
@@ -260,3 +262,105 @@ def test_midnight_refresh_keeps_due_restoration() -> None:
     assert len(messages) == 1
     assert messages[0].key == "schedule.at"
     assert messages[0].values["kind"] == "restoration"
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_group_change_includes_tomorrow_in_one_message(published: bool) -> None:
+    from dataclasses import replace
+    from zoneinfo import ZoneInfo
+
+    kyiv = ZoneInfo("Europe/Kyiv")
+    start = datetime(2026, 11, 17, 8, tzinfo=kyiv)
+    old = DaySchedule(
+        start.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(start, start + timedelta(hours=2)),),
+    )
+    new = (
+        DaySchedule(
+            start.date(),
+            ScheduleStatus.APPLIES,
+            (Interval(start + timedelta(hours=2), start + timedelta(hours=4)),),
+        )
+        if published
+        else DaySchedule(start.date(), ScheduleStatus.WAITING, ())
+    )
+    planner = Planner("fictional-household")
+    planner.update(replace(snapshot(), tomorrow=old), now=_NOW)
+    fresh = replace(snapshot(group="3.1"), tomorrow=new)
+    messages = planner.update(fresh, now=_NOW)
+    assert len(messages) == 1
+    assert messages[0].key == "schedule.group_changed"
+    assert messages[0].values["tomorrow_date"] == "2026-11-17"
+    assert messages[0].values["tomorrow_status"] == new.status.value
+    if published:
+        assert messages[0].values["tomorrow_intervals"] == "10:00–12:00"
+    assert planner.update(fresh, now=_NOW) == ()
+    due = planner.due(now=_NOW + timedelta(minutes=30))
+    assert due and all(item.values["group"] == "3.1" for item in due)
+
+
+@pytest.mark.parametrize("kind,hours", [("outage", 1), ("restoration", 2)])
+@pytest.mark.parametrize("delay", [1, 5])
+def test_known_event_tolerates_short_timer_delay(
+    kind: str, hours: int, delay: int
+) -> None:
+    planner = Planner("fictional-household")
+    planner.update(snapshot(), now=_NOW)
+    event = _NOW + timedelta(hours=hours)
+    planner.due(now=event - timedelta(minutes=30))
+    messages = planner.due(now=event + timedelta(seconds=delay))
+    assert len(messages) == 1
+    assert messages[0].key == "schedule.at"
+    assert messages[0].values["kind"] == kind
+    assert planner.due(now=event + timedelta(seconds=delay)) == ()
+
+
+def test_restart_does_not_replay_just_past_event() -> None:
+    event = _NOW + timedelta(hours=1)
+    restarted = Planner("fictional-household")
+    restarted.update(snapshot(), now=event + timedelta(seconds=1))
+    assert restarted.due(now=event + timedelta(seconds=1)) == ()
+
+
+def test_long_timer_delay_does_not_replay_event() -> None:
+    planner = Planner("fictional-household")
+    planner.update(snapshot(), now=_NOW)
+    assert planner.due(now=_NOW + timedelta(hours=1, minutes=1)) == ()
+
+
+def test_refresh_preserves_known_event_during_timer_grace() -> None:
+    planner = Planner("fictional-household")
+    planner.update(snapshot(), now=_NOW)
+    late = _NOW + timedelta(hours=1, seconds=1)
+    planner.update(snapshot(), now=late)
+    assert planner.due(now=late)[0].key == "schedule.at"
+
+
+def test_midnight_refresh_keeps_known_restoration_with_short_delay() -> None:
+    from dataclasses import replace
+    from zoneinfo import ZoneInfo
+
+    midnight = datetime(2026, 11, 17, tzinfo=ZoneInfo("Europe/Kyiv"))
+    previous = DaySchedule(
+        date(2026, 11, 16),
+        ScheduleStatus.APPLIES,
+        (Interval(midnight - timedelta(hours=1), midnight),),
+    )
+    current = DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
+    planner = Planner("fictional-household")
+    planner.update(
+        replace(snapshot(), today=previous, tomorrow=current),
+        now=midnight - timedelta(hours=2),
+    )
+    planner.due(now=midnight - timedelta(minutes=30))
+    late = midnight + timedelta(seconds=1)
+    planner.update(
+        replace(snapshot(), today=current, tomorrow=None, issues=("tomorrow",)),
+        now=late,
+    )
+    messages = planner.due(now=late)
+    assert len(messages) == 1
+    assert messages[0].key == "schedule.at"
+    assert messages[0].values["kind"] == "restoration"
+    assert planner.due(now=late) == ()

@@ -148,3 +148,303 @@ async def test_source_failure_and_unexpected_failure_remain_distinct(
     send.assert_not_called()
     assert "FICTIONAL_SECRET" not in caplog.text
     assert ("unexpected failure" if unexpected else "category=network") in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_tomorrow_revision_survives_restart_without_schedule_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: bool,
+) -> None:
+    from unittest.mock import Mock
+
+    from app.i18n.messages import translate
+
+    now = datetime(2026, 11, 16, 12, tzinfo=UTC)
+    clock = Mock()
+    clock.now.return_value = now
+    monkeypatch.setattr("app.schedules.monitor.datetime", clock)
+    calls: list[tuple[int, str]] = []
+    hour = 8
+    revision = 0
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        data: object
+        if path.endswith("/regions"):
+            data = [
+                {"value": "Київ", "id": 25, "hasCities": False, "dsos": [{"id": 902}]}
+            ]
+        elif path.endswith("/streets"):
+            data = [{"value": "Fictional Street", "id": 5}]
+        elif path.endswith("/houses"):
+            data = [{"value": "7", "id": 8}]
+        elif path.endswith("/group"):
+            data = {"group": 2, "subgroup": 1}
+        else:
+            data = {
+                "2.1": {
+                    "updatedOn": f"2026-11-16T0{revision}:00:00+00:00",
+                    "today": {
+                        "date": "2026-11-16T00:00:00+02:00",
+                        "status": "NoOutages",
+                        "slots": [],
+                    },
+                    "tomorrow": {
+                        "date": "2026-11-17T00:00:00+02:00",
+                        "status": "ScheduleApplies",
+                        "slots": [
+                            {"start": 0, "end": hour * 60, "type": "NotPlanned"},
+                            {
+                                "start": hour * 60,
+                                "end": (hour + 2) * 60,
+                                "type": "Definite",
+                            },
+                            {
+                                "start": (hour + 2) * 60,
+                                "end": 1440,
+                                "type": "NotPlanned",
+                            },
+                        ],
+                    },
+                }
+            }
+        return httpx.Response(200, json=data)
+
+    async def _send(recipient: int, *, text: str) -> object:
+        calls.append((recipient, text))
+        return object()
+
+    config = Config(
+        "123456:FICTIONAL",
+        (123, 456),
+        "Fictional Street",
+        "7",
+        tmp_path / "history.sqlite",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_respond)) as client:
+        for revision in range(3):
+            if revision and changed:
+                hour = 10
+            monitor = Monitor(config, _send, client=client)
+            assert monitor.status.days == ()
+            monitor.start()
+            try:
+                async with asyncio.timeout(5):
+                    while monitor.status.successful_at is None:
+                        await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            finally:
+                await monitor.stop()
+            assert len(calls) == 2 * (2 if changed and revision else 1)
+    intervals = "10:00–12:00" if changed else "08:00–10:00"
+    expected = translate("schedule.tomorrow").format(
+        group="2.1", date="2026-11-17", intervals=intervals
+    )
+    assert calls[-1][1] == expected
+    assert {recipient for recipient, _ in calls} == {123, 456}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published", [False, True])
+async def test_group_transition_delivers_one_combined_schedule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    published: bool,
+) -> None:
+    from unittest.mock import Mock, PropertyMock
+
+    from app.i18n.messages import translate
+    from app.schedules.planner import Planner
+
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 11, 16, 12, tzinfo=UTC)
+    monkeypatch.setattr("app.schedules.monitor.datetime", clock)
+    monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
+    cycles = 0
+    calls: list[tuple[int, str]] = []
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        nonlocal cycles
+        path = request.url.path
+        data: object
+        group = 2 if cycles == 0 else 3
+        if path.endswith("/regions"):
+            data = [
+                {"value": "Київ", "id": 25, "hasCities": False, "dsos": [{"id": 902}]}
+            ]
+        elif path.endswith("/streets"):
+            data = [{"value": "Fictional Street", "id": 5}]
+        elif path.endswith("/houses"):
+            data = [{"value": "7", "id": 8}]
+        elif path.endswith("/group"):
+            data = {"group": group, "subgroup": 1}
+        else:
+            start = 480 if group == 2 else 600
+            available = group == 2 or published
+            data = {
+                f"{group}.1": {
+                    "updatedOn": "2026-11-16T00:00:00+00:00",
+                    "today": {
+                        "date": "2026-11-16T00:00:00+02:00",
+                        "status": "NoOutages",
+                        "slots": [],
+                    },
+                    "tomorrow": {
+                        "date": "2026-11-17T00:00:00+02:00",
+                        "status": "ScheduleApplies"
+                        if available
+                        else "WaitingForSchedule",
+                        "slots": [
+                            {"start": 0, "end": start, "type": "NotPlanned"},
+                            {"start": start, "end": start + 120, "type": "Definite"},
+                            {"start": start + 120, "end": 1440, "type": "NotPlanned"},
+                        ]
+                        if available
+                        else [],
+                    },
+                }
+            }
+            cycles += 1
+        return httpx.Response(200, json=data)
+
+    async def _send(recipient: int, *, text: str) -> object:
+        calls.append((recipient, text))
+        return object()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_respond)) as client:
+        monitor = Monitor(
+            Config(
+                "123456:FICTIONAL",
+                (123, 456),
+                "Fictional Street",
+                "7",
+                tmp_path / "history.sqlite",
+            ),
+            _send,
+            client=client,
+        )
+        monitor.start()
+        try:
+            async with asyncio.timeout(10):
+                while cycles < 3:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+        finally:
+            await monitor.stop()
+    assert len(calls) == 4
+    expected = translate("schedule.group_changed").format(
+        group="3.1",
+        date="2026-11-16",
+        intervals=translate("status.no_outages"),
+        tomorrow_date="2026-11-17",
+        tomorrow_intervals="10:00–12:00"
+        if published
+        else translate("status.waiting_tomorrow"),
+    )
+    assert calls[-2:] == [(123, expected), (456, expected)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("normal_status", ["ScheduleApplies", "NoOutages"])
+async def test_group_changes_preserve_new_emergency_notification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    normal_status: str,
+) -> None:
+    from unittest.mock import Mock, PropertyMock
+
+    from app.i18n.messages import translate
+    from app.schedules.planner import Planner
+    from app.schedules.yasno import Snapshot, YasnoClient
+    from app.schedules.yasno_models import DaySchedule, ScheduleStatus
+
+    now = datetime(2026, 11, 16, 12, tzinfo=UTC)
+    clock = Mock()
+    clock.now.return_value = now
+    monkeypatch.setattr("app.schedules.monitor.datetime", clock)
+    monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
+    sequence = [
+        ("2.1", "EmergencyShutdowns"),
+        ("3.1", normal_status),
+        ("2.1", normal_status),
+        ("2.1", "EmergencyShutdowns"),
+        ("2.1", "EmergencyShutdowns"),
+    ]
+    received = 0
+    calls: list[tuple[int, str]] = []
+
+    async def _fetch(address: object, *, now: datetime) -> Snapshot:
+        nonlocal received
+        group, status = sequence[min(received, len(sequence) - 1)]
+        received += 1
+        checked = now + timedelta(minutes=1)
+        clock.now.return_value = checked
+        return Snapshot(
+            group,
+            checked,
+            checked,
+            DaySchedule(checked.date(), ScheduleStatus(status), ()),
+            DaySchedule(checked.date() + timedelta(days=1), ScheduleStatus.WAITING, ()),
+            (),
+        )
+
+    async def _send(recipient: int, *, text: str) -> object:
+        calls.append((recipient, text))
+        return object()
+
+    monkeypatch.setattr(YasnoClient, "fetch", AsyncMock(side_effect=_fetch))
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500))
+    ) as client:
+        monitor = Monitor(
+            Config(
+                "123456:FICTIONAL",
+                (123, 456),
+                "Fictional Street",
+                "7",
+                tmp_path / "history.sqlite",
+            ),
+            _send,
+            client=client,
+        )
+        monitor.start()
+        try:
+            async with asyncio.timeout(15):
+                while monitor.status.checked_at != now + timedelta(minutes=5):
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+        finally:
+            await monitor.stop()
+        restarted = Monitor(
+            Config(
+                "123456:FICTIONAL",
+                (123, 456),
+                "Fictional Street",
+                "7",
+                tmp_path / "history.sqlite",
+            ),
+            _send,
+            client=client,
+        )
+        assert restarted.status.days == ()
+        restarted.start()
+        try:
+            async with asyncio.timeout(5):
+                while restarted.status.successful_at is None:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+        finally:
+            await restarted.stop()
+    emergency = translate("schedule.emergency").format(group="2.1")
+    assert len(calls) == 8
+    for recipient in (123, 456):
+        texts = [text for target, text in calls if target == recipient]
+        assert texts[0] == texts[-1] == emergency
+        assert texts.count(emergency) == 2
+        assert len(texts) == 4

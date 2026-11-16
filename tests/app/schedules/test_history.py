@@ -20,6 +20,7 @@ def test_claim_survives_restart_and_is_per_recipient(tmp_path: Path) -> None:
 
 def test_corrupted_or_unwritable_storage_fails_closed(tmp_path: Path) -> None:
     import sqlite3
+
     import pytest
 
     path = tmp_path / "corrupt.sqlite"

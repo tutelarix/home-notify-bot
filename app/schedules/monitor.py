@@ -110,25 +110,71 @@ class Monitor:
                     scope + ":state",
                     message.key + ":" + message.values.get("group", ""),
                 )
-            elif message.key in ("schedule.changed", "schedule.group_changed"):
+            elif message.key in (
+                "schedule.changed",
+                "schedule.tomorrow",
+                "schedule.group_changed",
+            ):
                 identity = history.notification_identity(
                     scope + ":change:" + message.values.get("date", ""),
-                    message.identity,
+                    message.identity
+                    if message.key == "schedule.group_changed"
+                    else message.values["revision"],
                 )
-            elif message.key == "schedule.tomorrow":
-                identity = hashlib.sha256(
-                    f"{scope}:tomorrow:{message.values['group']}:{message.values['date']}".encode()
-                ).hexdigest()
+            covered = message.covers
+            if message.key == "schedule.group_changed":
+                state_key = {
+                    "EmergencyShutdowns": "schedule.emergency",
+                    "ScheduleApplies": "schedule.resumed",
+                    "NoOutages": "schedule.no_outages",
+                }.get(message.values["today_status"])
+                if state_key is not None:
+                    state_identity = history.notification_identity(
+                        scope + ":state", state_key + ":" + message.values["group"]
+                    )
+                    covered += (state_identity,)
+            if message.key == "schedule.group_changed" and message.values[
+                "tomorrow_status"
+            ] in ("ScheduleApplies", "NoOutages"):
+                tomorrow_identity = history.notification_identity(
+                    scope + ":change:" + message.values["tomorrow_date"],
+                    message.values["tomorrow_revision"],
+                )
+                covered += (tomorrow_identity,)
             recipients = tuple(
                 recipient
                 for recipient in self._config.allowed_telegram_user_ids
-                if history.claim(identity, recipient, covers=message.covers)
+                if history.claim(identity, recipient, covers=covered)
             )
             if not recipients:
                 continue
             values = dict(message.values)
             if "kind" in values:
                 values["kind"] = translate("schedule.kind." + values["kind"])
+            if message.key == "schedule.group_changed":
+                for prefix, field in (
+                    ("today", "intervals"),
+                    ("tomorrow", "tomorrow_intervals"),
+                ):
+                    status = values[prefix + "_status"]
+                    key = {
+                        "WaitingForSchedule": "status.waiting_tomorrow"
+                        if prefix == "tomorrow"
+                        else "status.waiting",
+                        "NoOutages": "status.no_outages",
+                        "EmergencyShutdowns": "status.emergency",
+                    }.get(status)
+                    if status == "ScheduleApplies" and values[field] == "—":
+                        key = "status.empty"
+                    if status not in (
+                        "ScheduleApplies",
+                        "WaitingForSchedule",
+                        "NoOutages",
+                        "EmergencyShutdowns",
+                    ):
+                        key = "status.unknown"
+                    if key:
+                        values[field] = translate(key)
             text = translate(message.key).format(**values)
             if message.stale:
                 text += "\n" + translate("schedule.stale")

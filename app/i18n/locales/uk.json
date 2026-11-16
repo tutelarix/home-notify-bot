@@ -12,7 +12,7 @@
   "schedule.kind.outage": "початок відключення",
   "schedule.kind.restoration": "відновлення електропостачання",
   "schedule.changed": "YASNO змінив графік групи {group} на {date}. Заплановані відключення: {intervals}.",
-  "schedule.group_changed": "Наша група YASNO змінилася на {group}. За графіком на {date}: {intervals}.",
+  "schedule.group_changed": "Наша група YASNO змінилася на {group}.\nВідключення сьогодні, {date}, за графіком YASNO: {intervals}.\nВідключення завтра, {tomorrow_date}, за графіком YASNO: {tomorrow_intervals}.",
   "schedule.tomorrow": "Графік YASNO для групи {group} на {date}. Заплановані відключення: {intervals}.",
   "schedule.emergency": "За даними YASNO, для нашої групи {group} діють екстрені відключення. Графік не діє.",
   "schedule.resumed": "YASNO знову показує чинний графік для нашої групи {group}.",

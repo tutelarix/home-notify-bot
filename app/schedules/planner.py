@@ -13,6 +13,7 @@ from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 _REFRESH_SECONDS = 600
 _FAILURE_SECONDS = 1200
 _REMINDER_MINUTES = 30
+_EVENT_GRACE_SECONDS = 5
 _KYIV = ZoneInfo("Europe/Kyiv")
 
 
@@ -40,6 +41,7 @@ class _Reminder:
     event: datetime
     kind: str
     group: str
+    known_at: datetime
 
 
 def _midnight(day: date) -> datetime:
@@ -185,7 +187,8 @@ class Planner:
                 events.append((span.end, "restoration"))
         return events
 
-    def _rebuild(self) -> None:
+    def _rebuild(self, *, now: datetime) -> None:
+        known_at = {item.identity: item.known_at for item in self._reminders}
         reminders = []
         if not self._emergency and self._group:
             for event, kind in self._events():
@@ -200,7 +203,14 @@ class Planner:
                         f"{self._namespace}:{self._group}:{kind}:{event.isoformat()}:{phase}"
                     )
                     reminders.append(
-                        _Reminder(identity, when, event, kind, self._group)
+                        _Reminder(
+                            identity,
+                            when,
+                            event,
+                            kind,
+                            self._group,
+                            known_at.get(identity, now),
+                        )
                     )
         self._reminders = tuple(sorted(reminders, key=lambda item: item.when))
 
@@ -249,13 +259,21 @@ class Planner:
             if day >= today
             or (
                 day == today - timedelta(days=1)
-                and any(span.end == now for span in value.outages)
+                and any(
+                    0
+                    <= (now.astimezone(UTC) - span.end.astimezone(UTC)).total_seconds()
+                    <= _EVENT_GRACE_SECONDS
+                    for span in value.outages
+                )
             )
         }
         self._days[today] = current
         tomorrow = snapshot.tomorrow
         if tomorrow is not None and tomorrow.day == today + timedelta(days=1):
             self._days[tomorrow.day] = tomorrow
+        group_changed = self._pending_group_change or (
+            old_group is not None and old_group != snapshot.group
+        )
         transition: str | None = None
         if current.status is ScheduleStatus.EMERGENCY:
             if not self._emergency or old_group != snapshot.group:
@@ -271,19 +289,15 @@ class Planner:
                 if current.status is ScheduleStatus.APPLIES
                 else "schedule.no_outages"
             )
-        if transition:
+        if group_changed:
+            messages.append(self._group_summary(current, tomorrow, now, snapshot.group))
+        elif transition:
             messages.append(
                 self._notification(
                     transition,
                     f"{snapshot.group}:{today}:{snapshot.updated_at.isoformat()}",
                     group=snapshot.group,
                 )
-            )
-        elif self._pending_group_change or (
-            old_group is not None and old_group != snapshot.group
-        ):
-            messages.append(
-                self._summary("schedule.group_changed", current, now, snapshot.group)
             )
         elif (
             old_day is not None
@@ -300,7 +314,7 @@ class Planner:
         ):
             if tomorrow.day not in self._tomorrow_seen:
                 self._tomorrow_seen.add(tomorrow.day)
-                if old_group is None or old_group == snapshot.group:
+                if not group_changed:
                     messages.append(
                         self._summary(
                             "schedule.tomorrow", tomorrow, now, snapshot.group
@@ -308,13 +322,13 @@ class Planner:
                     )
             elif (
                 old_signatures.get(tomorrow.day) != _signature(tomorrow, now)
-                and old_group == snapshot.group
+                and not group_changed
             ):
                 messages.append(
                     self._summary("schedule.changed", tomorrow, now, snapshot.group)
                 )
         self._pending_group_change = False
-        self._rebuild()
+        self._rebuild(now=now)
         if any(
             item.key
             in ("schedule.changed", "schedule.group_changed", "schedule.tomorrow")
@@ -325,8 +339,8 @@ class Planner:
                 for item in self._reminders
                 if item.when <= now <= item.event
                 and any(
-                    message.values.get("date")
-                    == item.event.astimezone(_KYIV).date().isoformat()
+                    item.event.astimezone(_KYIV).date().isoformat()
+                    in (message.values.get("date"), message.values.get("tomorrow_date"))
                     for message in messages
                 )
             )
@@ -340,8 +354,8 @@ class Planner:
                         reminder.identity
                         for reminder in self._reminders
                         if reminder.identity in covered
-                        and item.values.get("date")
-                        == reminder.event.astimezone(_KYIV).date().isoformat()
+                        and reminder.event.astimezone(_KYIV).date().isoformat()
+                        in (item.values.get("date"), item.values.get("tomorrow_date"))
                     ),
                 )
                 for item in messages
@@ -365,28 +379,71 @@ class Planner:
             group=group,
             date=day.day.isoformat(),
             intervals=intervals,
+            revision=_digest(f"{group}:{_signature(day, now)}"),
+        )
+
+    def _group_summary(
+        self,
+        current: DaySchedule,
+        tomorrow: DaySchedule | None,
+        now: datetime,
+        group: str,
+    ) -> Notification:
+        today_message = self._summary("schedule.changed", current, now, group)
+        tomorrow_date = current.day + timedelta(days=1)
+        if tomorrow is not None and tomorrow.day != tomorrow_date:
+            tomorrow = None
+        tomorrow_message = (
+            self._summary("schedule.changed", tomorrow, now, group)
+            if tomorrow is not None
+            else None
+        )
+        values = dict(today_message.values)
+        values.update(
+            today_status=current.status.value,
+            tomorrow_date=tomorrow_date.isoformat(),
+            tomorrow_status=tomorrow.status.value
+            if tomorrow is not None
+            else "unknown",
+            tomorrow_intervals=tomorrow_message.values["intervals"]
+            if tomorrow_message
+            else "—",
+            tomorrow_revision=tomorrow_message.values["revision"]
+            if tomorrow_message
+            else "unknown",
+        )
+        return self._notification(
+            "schedule.group_changed",
+            f"{values['revision']}:{values['tomorrow_revision']}",
+            **values,
         )
 
     def due(self, *, now: datetime) -> tuple[Notification, ...]:
         """
-        Emit current or late-before reminders, never accumulated past events.
+        Emit due reminders with bounded tolerance for known event deadlines.
 
         :param now: Aware decision time.
         :return: Newly eligible reminders with current-session staleness labels.
+            At-event reminders tolerate up to five seconds of timer delay only
+            when the event was known by its deadline in this process.
         """
         if self._emergency:
             return ()
         messages = []
         for reminder in self._reminders:
-            if (
-                reminder.identity in self._emitted
-                or reminder.when > now
-                or reminder.event < now
-            ):
+            if reminder.identity in self._emitted or reminder.when > now:
                 continue
-            if reminder.when != reminder.event and now >= reminder.event:
-                continue
-            if reminder.when == reminder.event and reminder.event != now:
+            at_event = reminder.when == reminder.event
+            if at_event:
+                late_seconds = (
+                    now.astimezone(UTC) - reminder.event.astimezone(UTC)
+                ).total_seconds()
+                if (
+                    reminder.known_at.astimezone(UTC) > reminder.event.astimezone(UTC)
+                    or not 0 <= late_seconds <= _EVENT_GRACE_SECONDS
+                ):
+                    continue
+            elif now >= reminder.event:
                 continue
             self._emitted.add(reminder.identity)
             messages.append(
