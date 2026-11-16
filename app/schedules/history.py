@@ -120,17 +120,30 @@ class History:
                 (name, value),
             )
 
-    def notification_identity(self, scope: str, fingerprint: str) -> str:
+    def notification_identity(
+        self,
+        scope: str,
+        fingerprint: str,
+        *,
+        state_marker: tuple[str, str] | None = None,
+    ) -> str:
         """
         Retain a stable identity until a meaningful notification changes.
 
         :param scope: Household-specific transition or change family.
         :param fingerprint: Meaningful notification content without timestamps.
+        :param state_marker: Optional observed-state marker committed atomically
+            with the identity, including when an existing identity is reused.
         :return: Durable identity, renewed for a genuinely new transition.
         :raises sqlite3.Error: If storage cannot be safely read or written.
         """
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
+            if state_marker is not None:
+                self._connection.execute(
+                    "INSERT INTO markers(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                    state_marker,
+                )
             old = self.marker(scope)
             if old is not None:
                 try:

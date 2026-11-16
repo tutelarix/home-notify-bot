@@ -27,6 +27,11 @@ _TICK_SECONDS = 1
 _MIN_WAIT_SECONDS = 0.001
 _SHUTDOWN_SECONDS = 35
 _LOGGER = logging.getLogger(LOGGER_NAME)
+_STATE_NOTIFICATION_KEYS = {
+    "EmergencyShutdowns": "schedule.emergency",
+    "ScheduleApplies": "schedule.resumed",
+    "NoOutages": "schedule.no_outages",
+}
 
 
 class Monitor:
@@ -106,7 +111,9 @@ class Monitor:
                 "schedule.resumed",
                 "schedule.no_outages",
             ):
-                identity = history.notification_identity(
+                identity = message.values.get(
+                    "state_identity"
+                ) or history.notification_identity(
                     scope + ":state",
                     message.key + ":" + message.values.get("group", ""),
                 )
@@ -123,13 +130,11 @@ class Monitor:
                 )
             covered = message.covers
             if message.key == "schedule.group_changed":
-                state_key = {
-                    "EmergencyShutdowns": "schedule.emergency",
-                    "ScheduleApplies": "schedule.resumed",
-                    "NoOutages": "schedule.no_outages",
-                }.get(message.values["today_status"])
+                state_key = _STATE_NOTIFICATION_KEYS.get(message.values["today_status"])
                 if state_key is not None:
-                    state_identity = history.notification_identity(
+                    state_identity = message.values.get(
+                        "state_identity"
+                    ) or history.notification_identity(
                         scope + ":state", state_key + ":" + message.values["group"]
                     )
                     covered += (state_identity,)
@@ -265,7 +270,31 @@ class Monitor:
             )
         messages = planner.update(snapshot, now=now)
         self._status = replace(self._status, emergency=planner.emergency)
-        history.set_marker(marker, "true" if planner.emergency else "false")
+        state_value = "true" if planner.emergency else "false"
+        state_key = _STATE_NOTIFICATION_KEYS.get(
+            snapshot.today.status.value if snapshot.today is not None else ""
+        )
+        if state_key is None:
+            history.set_marker(marker, state_value)
+        else:
+            scope = hashlib.sha256(
+                f"{self._config.yasno_street}:{self._config.yasno_house}".encode()
+            ).hexdigest()
+            # Persist observation and identity before creating delivery tasks.
+            state_identity = history.notification_identity(
+                scope + ":state",
+                state_key + ":" + snapshot.group,
+                state_marker=(marker, state_value),
+            )
+            messages = tuple(
+                replace(
+                    message, values={**message.values, "state_identity": state_identity}
+                )
+                if message.key
+                in (*_STATE_NOTIFICATION_KEYS.values(), "schedule.group_changed")
+                else message
+                for message in messages
+            )
         self._enqueue(messages)
 
     def _source_failed(

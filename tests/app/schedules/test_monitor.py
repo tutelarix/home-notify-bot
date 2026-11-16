@@ -448,3 +448,88 @@ async def test_group_changes_preserve_new_emergency_notification(
         assert texts[0] == texts[-1] == emergency
         assert texts.count(emergency) == 2
         assert len(texts) == 4
+
+
+@pytest.mark.asyncio
+async def test_interrupted_resumption_does_not_suppress_next_emergency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    from unittest.mock import Mock, PropertyMock
+
+    from app.bot.delivery import DeliveryResult, DeliveryStatus
+    from app.i18n.messages import translate
+    from app.schedules.history import History
+    from app.schedules.planner import Planner
+    from app.schedules.yasno import Snapshot, YasnoClient
+    from app.schedules.yasno_models import DaySchedule, ScheduleStatus
+
+    path = tmp_path / "history.sqlite"
+    scope = hashlib.sha256(b"Fictional Street:7").hexdigest()
+    namespace = hashlib.sha256("Київ:Fictional Street:7".encode()).hexdigest()
+    with History(path) as history:
+        old_identity = history.notification_identity(
+            scope + ":state", "schedule.emergency:2.1"
+        )
+        assert history.claim(old_identity, 123)
+        assert history.claim(old_identity, 456)
+        history.finish(old_identity, 123, DeliveryResult(DeliveryStatus.CONFIRMED, 1))
+        history.finish(old_identity, 456, DeliveryResult(DeliveryStatus.UNCONFIRMED, 3))
+        # Simulate the existing crash window before resumption delivery was claimed.
+        history.set_marker(namespace + ":emergency", "false")
+    initial = datetime(2026, 11, 16, 12, tzinfo=UTC)
+    clock = Mock()
+    clock.now.return_value = initial
+    monkeypatch.setattr("app.schedules.monitor.datetime", clock)
+    monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
+    count = 0
+    calls: list[tuple[int, str]] = []
+
+    async def _fetch(address: object, *, now: datetime) -> Snapshot:
+        nonlocal count
+        count += 1
+        checked = initial + timedelta(minutes=count)
+        clock.now.return_value = checked
+        state = ScheduleStatus.NO_OUTAGES if count == 1 else ScheduleStatus.EMERGENCY
+        return Snapshot(
+            "2.1",
+            checked,
+            checked,
+            DaySchedule(checked.date(), state, ()),
+            DaySchedule(checked.date() + timedelta(days=1), ScheduleStatus.WAITING, ()),
+            (),
+        )
+
+    async def _send(recipient: int, *, text: str) -> object:
+        calls.append((recipient, text))
+        return object()
+
+    monkeypatch.setattr(YasnoClient, "fetch", AsyncMock(side_effect=_fetch))
+    config = Config("123456:FICTIONAL", (123, 456), "Fictional Street", "7", path)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500))
+    ) as client:
+        monitor = Monitor(config, _send, client=client)
+        monitor.start()
+        try:
+            async with asyncio.timeout(10):
+                while monitor.status.checked_at != initial + timedelta(minutes=3):
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+        finally:
+            await monitor.stop()
+        restarted = Monitor(config, _send, client=client)
+        assert restarted.status.days == ()
+        restarted.start()
+        try:
+            async with asyncio.timeout(5):
+                while restarted.status.successful_at is None:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+        finally:
+            await restarted.stop()
+    expected = translate("schedule.emergency").format(group="2.1")
+    assert calls == [(123, expected), (456, expected)]

@@ -54,3 +54,41 @@ def test_only_new_summary_cycle_covers_reminders_per_recipient(tmp_path: Path) -
         assert history.claim("late-reminder", 123)
         assert history.claim("tomorrow-summary", 456, covers=("late-reminder",))
         assert not history.claim("late-reminder", 456)
+
+
+def test_state_and_identity_are_persisted_together(tmp_path: Path) -> None:
+    path = tmp_path / "history.sqlite"
+    with History(path) as history:
+        identity = history.notification_identity(
+            "household:state", "emergency", state_marker=("household:emergency", "true")
+        )
+        assert history.claim(identity, 123)
+    with History(path) as history:
+        assert history.marker("household:emergency") == "true"
+        assert (
+            history.notification_identity(
+                "household:state",
+                "emergency",
+                state_marker=("household:emergency", "true"),
+            )
+            == identity
+        )
+        assert not history.claim(identity, 123)
+        assert history.claim(identity, 456)
+
+
+def test_invalid_identity_rolls_back_observed_state(tmp_path: Path) -> None:
+    import sqlite3
+
+    import pytest
+
+    with History(tmp_path / "history.sqlite") as history:
+        history.set_marker("household:state", "invalid JSON")
+        history.set_marker("household:emergency", "false")
+        with pytest.raises(sqlite3.DatabaseError):
+            history.notification_identity(
+                "household:state",
+                "emergency",
+                state_marker=("household:emergency", "true"),
+            )
+        assert history.marker("household:emergency") == "false"
