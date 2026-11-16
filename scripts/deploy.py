@@ -9,6 +9,7 @@ Set up and start the accompanying bot version on macOS, Ubuntu, or Windows.
 import getpass
 import logging
 import os
+import re
 import shutil
 import subprocess
 import warnings
@@ -30,20 +31,39 @@ class _DeploymentError(Exception):
     pass
 
 
+def _read_token() -> str:
+    while True:
+        _LOGGER.info("Waiting for bot token input (hidden).")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                token = getpass.getpass("Bot token (hidden): ")
+            except getpass.GetPassWarning:
+                raise _DeploymentError(
+                    "Hidden token entry needs an interactive terminal."
+                ) from None
+        if any(ord(character) < 32 or ord(character) == 127 for character in token):
+            _LOGGER.warning(
+                "Token contains control characters. Paste again using the terminal's Paste menu."
+            )
+        elif any(character.isspace() for character in token):
+            _LOGGER.warning("Token must not contain whitespace. Enter it again.")
+        elif not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+            _LOGGER.warning(
+                "Invalid token format. Enter the complete BotFather token again."
+            )
+        else:
+            return token
+
+
 def _start(directory: Path, environment: dict[str, str], uv: str) -> int:
+    _LOGGER.info("Installing runtime dependencies...")
     subprocess.run(
         [uv, "sync", "--locked", "--no-dev"], cwd=directory, env=environment, check=True
     )
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        try:
-            token = getpass.getpass("Bot token (hidden): ")
-        except getpass.GetPassWarning:
-            raise _DeploymentError(
-                "Hidden token entry needs an interactive terminal."
-            ) from None
-    if not token.strip():
-        raise _DeploymentError("A bot token is required.")
+    _LOGGER.info("Runtime dependencies are ready.")
+    token = _read_token()
+    _LOGGER.info("Waiting for allowed recipient IDs.")
     recipients = input("Allowed numeric Telegram user IDs (comma-separated): ").strip()
     if not recipients:
         raise _DeploymentError("Recipient IDs are required.")
@@ -61,7 +81,13 @@ def _start(directory: Path, environment: dict[str, str], uv: str) -> int:
     # The terminal delivers Ctrl+C to both processes. Wait for the bot to finish.
     while True:
         try:
-            return process.wait()
+            code = process.wait()
+            _LOGGER.log(
+                logging.INFO if code == 0 else logging.ERROR,
+                "Bot process exited (code=%s).",
+                code,
+            )
+            return code
         except KeyboardInterrupt:
             _LOGGER.info("Waiting for bot shutdown.")
 
@@ -86,6 +112,7 @@ def main() -> int:
             return 0
         if action != "1":
             raise _DeploymentError("Unknown action.")
+        _LOGGER.info("Checking project files and uv...")
         uv = shutil.which("uv")
         if not uv:
             raise _DeploymentError("Install uv before running this script.")
@@ -98,6 +125,7 @@ def main() -> int:
             raise _DeploymentError(
                 "Required project files are missing. Use a complete checkout or archive."
             )
+        _LOGGER.info("Project files and uv are ready.")
         return _start(directory, environment, uv)
     except _DeploymentError as error:
         _LOGGER.error("%s", error)

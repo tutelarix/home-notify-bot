@@ -68,6 +68,18 @@ Tokens and IDs are requested on every launch, without reusing inherited Telegram
 configuration. They are not saved; `.env` is not loaded automatically. The token
 is passed only in the bot process environment, not as a command argument. Hidden
 entry requires an interactive terminal; the script stops if it cannot hide input.
+The script validates token input and reports errors.
+
+On Windows, if Ctrl+V introduces a control character at the hidden prompt, use
+right-click or the terminal's Paste menu instead. Do not paste the token into
+commands or send it in diagnostic output.
+
+Deployment progress appears in the terminal: prerequisite checks, dependency
+installation, input prompts, bot launch, and process exit code. The bot reports
+its own connection and readiness state. Bot failure logs include a safe category,
+known exception types in the cause chain, and a fixed hint where available;
+they exclude exception text, request URLs, tokens, recipient IDs, and tracebacks.
+Unknown exception classes are reported using a generic known base type.
 
 Keep the terminal open. Stop with Ctrl+C and allow in-flight work to finish.
 Logs are in that version's `logs/`; see [Operational logs](usage.md#operational-logs).

@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts/deploy.py"
-_TOKEN = "FICTIONAL_DEPLOY_TOKEN"
+_TOKEN = "123456:FICTIONAL_DEPLOY_TOKEN"
 _IDS = "111111111,222222222"
 _Deployment = tuple[ModuleType, Path, Mock, Mock, Mock]
 
@@ -61,6 +61,7 @@ def deployment(
     monkeypatch.chdir(tmp_path)
 
     logger = logging.getLogger("home_notify_bot.deployment")
+    monkeypatch.setattr(logger, "propagate", False)
     logger.addHandler(caplog.handler)
     caplog.set_level(logging.INFO, logger=logger.name)
     try:
@@ -192,3 +193,54 @@ def test_entry_point_runs_on_minimum_python() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "0) Exit" in result.stdout
+
+
+def test_invalid_tokens_are_retried_without_exposure(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module, project, installer, launcher, _ = deployment
+    invalid = ["\x16" + _TOKEN, _TOKEN + " ", "FICTIONAL_INVALID_TOKEN", ""]
+    reader = Mock(side_effect=[*invalid, _TOKEN])
+    monkeypatch.setattr("getpass.getpass", reader)
+    _enter(monkeypatch, "1", _IDS)
+    assert module.main() == 0
+    assert reader.call_count == len(invalid) + 1
+    installer.assert_called_once()
+    launcher.assert_called_once()
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == _TOKEN
+    assert "control characters" in caplog.text
+    assert "whitespace" in caplog.text
+    assert "Invalid token format" in caplog.text
+    captured = capsys.readouterr()
+    output = caplog.text + captured.out + captured.err
+    assert _TOKEN not in output
+    assert "FICTIONAL_INVALID_TOKEN" not in output
+    assert _IDS not in output
+    assert not any(
+        _TOKEN.encode() in p.read_bytes() for p in project.rglob("*") if p.is_file()
+    )
+
+
+def test_deployment_reports_stages_and_process_exit(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, _, process = deployment
+    process.wait.return_value = 7
+    _enter(monkeypatch, "1", _IDS)
+    assert module.main() == 7
+    messages = [record.getMessage() for record in caplog.records]
+    stages = [
+        "Checking project files and uv...",
+        "Project files and uv are ready.",
+        "Installing runtime dependencies...",
+        "Runtime dependencies are ready.",
+        "Waiting for bot token input (hidden).",
+        "Waiting for allowed recipient IDs.",
+    ]
+    assert messages[: len(stages)] == stages
+    assert messages[-1] == "Bot process exited (code=7)."

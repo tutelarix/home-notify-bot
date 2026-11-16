@@ -6,6 +6,7 @@ import logging
 
 from app.bot.application import run_bot
 from app.core.config import ConfigError, load_config
+from app.utils.diagnostics import log_runtime_error
 from app.utils.logging import LOGGER_NAME, configure_logging
 
 
@@ -27,8 +28,8 @@ def main() -> int:
         return 1
     try:
         run_bot(config)
-    except Exception:  # noqa: BLE001 - prevent unsafe library exception output
-        logger.error("Telegram startup or runtime failed.")
+    except Exception as error:  # noqa: BLE001 - prevent unsafe library exception output
+        log_runtime_error(logger, error)
         return 1
     return 0
 
