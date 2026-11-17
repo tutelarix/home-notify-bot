@@ -14,6 +14,7 @@ dist/
 *.egg-info/
 .idea/
 /TASK.md
+/RESEARCH.md
 /logs/
 
 # Local notification history (including SQLite journal files).
