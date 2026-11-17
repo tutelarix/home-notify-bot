@@ -21,7 +21,13 @@ _Deployment = tuple[ModuleType, Path, Mock, Mock, Mock]
 
 
 def _enter(monkeypatch: pytest.MonkeyPatch, *answers: str) -> Mock:
-    reader = Mock(side_effect=answers)
+    reader = Mock(
+        side_effect=tuple(
+            value
+            for answer in answers
+            for value in ((answer, "y") if answer == _IDS else (answer,))
+        )
+    )
     monkeypatch.setattr("builtins.input", reader)
     return reader
 
@@ -339,3 +345,49 @@ def test_failed_address_check_does_not_start_bot(
     if code == 3:
         assert "does not mean the address is absent" in caplog.text
     assert _TOKEN not in caplog.text
+
+
+def test_setup_without_yasno(
+    deployment: _Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module, _, installer, launcher, _ = deployment
+    monkeypatch.setattr("builtins.input", Mock(side_effect=["1", _IDS, "n"]))
+    assert module.main() == 0
+    assert installer.call_count == 1
+    assert "YASNO_STREET" not in launcher.call_args.kwargs["env"]
+
+
+@pytest.mark.parametrize("answer", ["maybe", "n\u200b", "\u043d"])
+def test_invalid_yasno_choice_repeats_without_address_input(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answer: str,
+) -> None:
+    module, _, installer, launcher, _ = deployment
+    reader = Mock(side_effect=["1", _IDS, answer, "n"])
+    monkeypatch.setattr("builtins.input", reader)
+    assert module.main() == 0
+    assert reader.call_args_list[-1] == reader.call_args_list[-2]
+    assert installer.call_count == 1
+    environment = launcher.call_args.kwargs["env"]
+    assert all(
+        key not in environment
+        for key in ("YASNO_STREET", "YASNO_HOUSE", "NOTIFICATION_HISTORY_PATH")
+    )
+    assert "Enter y, n, or press Enter." in caplog.text
+    assert "YASNO schedules disabled." in caplog.text
+
+
+@pytest.mark.parametrize("answer", ["", "y", " Y "])
+def test_valid_yasno_choice_enables_address_input(
+    deployment: _Deployment, monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    module, _, installer, launcher, _ = deployment
+    monkeypatch.setattr(
+        "builtins.input",
+        Mock(side_effect=["1", _IDS, answer, "Fictional Street", "7", ""]),
+    )
+    assert module.main() == 0
+    assert installer.call_count == 2
+    assert launcher.call_args.kwargs["env"]["YASNO_STREET"] == "Fictional Street"

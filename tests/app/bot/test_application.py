@@ -10,7 +10,7 @@ from telegram.error import TimedOut
 from test_handlers import make_update
 
 from app.bot.application import build_application, run_bot
-from app.core.config import Config
+from app.core.config import Config, YasnoConfig
 from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
@@ -301,12 +301,10 @@ async def test_commands_remain_available_with_monitor_and_stop_closes_work(
         source_calls.append(request.url.path)
         return httpx.Response(503)
 
-    config = Config(
-        "123456:FICTIONAL", (123,), "Fictional Street", "7", tmp_path / "history.sqlite"
-    )
+    config = YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         app.bot_data["schedule_monitor"] = Monitor(
-            config, app.bot.send_message, client=client
+            config, app.bot.send_message, recipient_ids=(123,), client=client
         )
         await app.start()
         await app.process_update(make_update(app, "/status"))
@@ -319,3 +317,33 @@ async def test_commands_remain_available_with_monitor_and_stop_closes_work(
     assert calls[0]["text"].startswith(
         translate("status.location").format(group=translate("status.group_unknown"))
     )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_optional_yasno_monitor_receives_source_config(
+    enabled: bool, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.core.config import load_config
+
+    environment = {
+        "TELEGRAM_BOT_TOKEN": "123456:FICTIONAL_TOKEN",
+        "ALLOWED_TELEGRAM_USER_IDS": "123,456",
+    }
+    if enabled:
+        environment.update(
+            YASNO_STREET="Fictional Street",
+            YASNO_HOUSE="7",
+            NOTIFICATION_HISTORY_PATH=str(tmp_path / "history.sqlite"),
+        )
+    config = load_config(environment)
+    factory = Mock()
+    monkeypatch.setattr("app.bot.application.Monitor", factory)
+    app = build_application(config)
+    if enabled:
+        factory.assert_called_once_with(
+            config.yasno, app.bot.send_message, recipient_ids=(123, 456)
+        )
+        assert app.bot_data["schedule_monitor"] is factory.return_value
+    else:
+        factory.assert_not_called()
+        assert "schedule_monitor" not in app.bot_data

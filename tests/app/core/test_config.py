@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core.config import ConfigError, load_config
+from app.core.config import ConfigError, YasnoConfig, load_config
 
 _TOKEN = "FAKE_SECRET_FOR_TESTS"
 
@@ -23,6 +23,9 @@ def test_load_config(ids: str, expected: tuple[int, ...], tmp_path: Path) -> Non
     )
     assert config.telegram_bot_token == _TOKEN
     assert config.allowed_telegram_user_ids == expected
+    assert config.yasno == YasnoConfig(
+        "Fictional Street", "7", tmp_path / "history.sqlite"
+    )
     assert _TOKEN not in repr(config)
     assert _TOKEN not in str(config)
 
@@ -71,3 +74,10 @@ def test_schedule_configuration_is_required(missing: str, tmp_path: Path) -> Non
     env.pop(missing)
     with pytest.raises(ConfigError):
         load_config(env)
+
+
+def test_load_config_without_schedule() -> None:
+    config = load_config(
+        {"TELEGRAM_BOT_TOKEN": _TOKEN, "ALLOWED_TELEGRAM_USER_IDS": "123"}
+    )
+    assert config.yasno is None

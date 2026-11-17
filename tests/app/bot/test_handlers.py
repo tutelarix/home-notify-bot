@@ -1,5 +1,5 @@
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -8,7 +8,7 @@ from telegram import Update
 from telegram.error import TimedOut
 
 from app.i18n.messages import translate
-from app.schedules.status import StatusSnapshot, format_status
+from app.schedules.status import StatusSnapshot
 
 
 def make_update(
@@ -57,7 +57,7 @@ async def test_commands(
     )
     if command != "test":
         expected = (
-            format_status(StatusSnapshot(), now=datetime.now(UTC))
+            translate("status.not_configured")
             if command == "status"
             else translate("commands." + command)
         )
@@ -96,7 +96,7 @@ async def test_reply_retries_through_registered_dispatch(
 ) -> None:
     app, calls, outcomes = bot_app
     text = (
-        format_status(StatusSnapshot(), now=datetime.now(UTC))
+        translate("status.not_configured")
         if command == "status"
         else translate("commands." + command)
     )
@@ -191,7 +191,7 @@ async def test_status_reads_monitor_snapshot_without_fetching(
         now += timedelta(days=1)
     clock = Mock()
     clock.now.return_value = now
-    monkeypatch.setattr("app.bot.handlers.datetime", clock)
+    monkeypatch.setattr("app.schedules.handlers.datetime", clock)
     fetch = Mock(side_effect=AssertionError("Status must not fetch"))
     monkeypatch.setattr(YasnoClient, "fetch", fetch)
     monitor = Mock(spec=Monitor)

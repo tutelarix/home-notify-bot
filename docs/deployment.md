@@ -56,10 +56,17 @@ computers or set an external `UV_PROJECT_ENVIRONMENT`.
 4. Select **1) Set up and start** (or **0) Exit**). The script installs runtime
    dependencies using `uv sync --locked --no-dev`.
 5. Enter the token at the hidden prompt and the allowed numeric Telegram user
-   IDs separated by commas. Then enter the exact Kyiv street name, house number,
-   then press Enter to keep notification history in `notification-history.sqlite`
-   in this project's root. Alternatively, enter your own absolute database path
-   with an existing writable parent directory. It starts `uv run --locked --no-dev python -m app`.
+   IDs separated by commas.
+6. Answer `Enable YASNO schedules? [Y/n]:`:
+   - **Enter** or **`y`** enables schedules. Enter the exact Kyiv street name and
+     house number. Then press Enter to keep notification history in
+     `notification-history.sqlite` in this project's root, or enter an absolute
+     database path with an existing writable parent directory.
+   - **`n`** starts without YASNO. No address or history path is requested.
+     `/status` reports that monitoring is not configured; `/start` and `/test`
+     remain available.
+
+The script then starts `uv run --locked --no-dev python -m app`.
 
 The script always operates in its own project directory, even if launched by
 absolute path from another directory. No `.git` directory is required. It does
@@ -95,11 +102,15 @@ a private chat with the bot and send `/start`.
 2. Obtain the new tagged version in a separate directory using the same archive
    or clone procedure. Keep the old directory for a possible return.
 3. Run the new version's own `scripts/deploy.py` and choose **1) Set up and start**.
-4. Enter the token, recipient IDs and household address again. To preserve history
-   across separate version directories, either enter the previous database's
-   absolute path or copy it into the new project's root as
-   `notification-history.sqlite` while both bot processes are stopped, then accept
-   the default. Check logs, `/status`, and `/test`.
+4. Enter the token and recipient IDs again, then answer
+   `Enable YASNO schedules? [Y/n]:` again. Enter or `y` enables schedules and
+   requests the address and history path; `n` skips both and starts without YASNO.
+5. When enabling YASNO, preserve history across version directories by entering
+   the previous database's absolute path, or copy it into the new project's root
+   as `notification-history.sqlite` while both processes are stopped and accept
+   the default. Disabling YASNO does not clear that database. Without YASNO,
+   `/status` reports that monitoring is not configured; `/start` and `/test`
+   remain available. Check logs, `/status`, and `/test` after starting.
 
 To return to the previous version, stop the new process and run the script from
 the preserved old directory. It synchronizes that version's dependencies before

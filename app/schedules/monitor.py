@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app.bot.delivery import deliver_many
-from app.core.config import Config
+from app.core.config import YasnoConfig
 from app.schedules.formatting import format_notification
 from app.schedules.history import History
 from app.schedules.planner import Notification, Planner
@@ -41,19 +41,22 @@ class Monitor:
 
     def __init__(
         self,
-        config: Config,
+        config: YasnoConfig,
         send: Callable[..., Awaitable[object]],
         *,
+        recipient_ids: tuple[int, ...],
         client: httpx.AsyncClient | None = None,
     ) -> None:
         """
         Configure resources without opening files or making network requests.
 
-        :param config: Validated household and recipient configuration.
+        :param config: Validated schedule-source configuration.
         :param send: Telegram message sender.
+        :param recipient_ids: Independently configured notification recipients.
         :param client: Optional externally owned HTTP client for offline tests.
         """
         self._config = config
+        self._recipient_ids = recipient_ids
         self._send = send
         self._client = client
         self._owns_client = client is None
@@ -104,7 +107,7 @@ class Monitor:
         for message in messages:
             identity = message.identity
             scope = hashlib.sha256(
-                f"{self._config.yasno_street}:{self._config.yasno_house}".encode()
+                f"{self._config.street}:{self._config.house}".encode()
             ).hexdigest()
             if message.key in (
                 "schedule.emergency",
@@ -148,7 +151,7 @@ class Monitor:
                 covered += (tomorrow_identity,)
             recipients = tuple(
                 recipient
-                for recipient in self._config.allowed_telegram_user_ids
+                for recipient in self._recipient_ids
                 if history.claim(identity, recipient, covers=covered)
             )
             if not recipients:
@@ -252,7 +255,7 @@ class Monitor:
             history.set_marker(marker, state_value)
         else:
             scope = hashlib.sha256(
-                f"{self._config.yasno_street}:{self._config.yasno_house}".encode()
+                f"{self._config.street}:{self._config.house}".encode()
             ).hexdigest()
             # Persist observation and identity before creating delivery tasks.
             state_identity = history.notification_identity(
@@ -310,13 +313,11 @@ class Monitor:
         client = self._client or httpx.AsyncClient()
         refresh: asyncio.Task[Snapshot] | None = None
         try:
-            path = self._config.notification_history_path
-            if path is None:
-                return
+            path = self._config.history_path
             history = History(path)
             self._history = history
             namespace = hashlib.sha256(
-                f"Київ:{self._config.yasno_street}:{self._config.yasno_house}".encode()
+                f"Київ:{self._config.street}:{self._config.house}".encode()
             ).hexdigest()
             marker = namespace + ":emergency"
             planner = Planner(namespace, emergency=history.marker(marker) == "true")
@@ -329,9 +330,7 @@ class Monitor:
                 if refresh is None and elapsed >= next_refresh:
                     refresh = asyncio.create_task(
                         source.fetch(
-                            Address(
-                                self._config.yasno_street, self._config.yasno_house
-                            ),
+                            Address(self._config.street, self._config.house),
                             now=now,
                         )
                     )

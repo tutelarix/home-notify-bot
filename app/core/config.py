@@ -16,12 +16,36 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class YasnoConfig:
+    """
+    Hold schedule-source configuration independently of Telegram credentials.
+    """
+
+    street: str = field(repr=False)
+    house: str = field(repr=False)
+    history_path: Path = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     telegram_bot_token: str = field(repr=False)
     allowed_telegram_user_ids: tuple[int, ...]
     yasno_street: str = field(default="", repr=False)
     yasno_house: str = field(default="", repr=False)
     notification_history_path: Path | None = field(default=None, repr=False)
+
+    @property
+    def yasno(self) -> YasnoConfig | None:
+        """
+        Return configured schedule settings, or None when disabled.
+
+        :return: Independent schedule configuration.
+        """
+        if self.notification_history_path is None:
+            return None
+        return YasnoConfig(
+            self.yasno_street, self.yasno_house, self.notification_history_path
+        )
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> Config:
@@ -58,6 +82,11 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         raise ConfigError("ALLOWED_TELEGRAM_USER_IDS: IDs must be different.")
     street = env.get("YASNO_STREET", "").strip()
     house = env.get("YASNO_HOUSE", "").strip()
+    if not any(
+        env.get(key, "").strip()
+        for key in ("YASNO_STREET", "YASNO_HOUSE", "NOTIFICATION_HISTORY_PATH")
+    ):
+        return Config(token, tuple(ids))
     if not street or not house:
         raise ConfigError("YASNO_STREET and YASNO_HOUSE are required.")
     history = Path(env.get("NOTIFICATION_HISTORY_PATH", ""))

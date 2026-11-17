@@ -22,6 +22,7 @@ from app.bot.delivery import deliver_many
 from app.bot.handlers import CommandHandlers
 from app.core.config import Config
 from app.i18n.messages import translate
+from app.schedules.handlers import ScheduleHandlers
 from app.schedules.monitor import Monitor
 from app.utils.logging import LOGGER_NAME
 
@@ -74,9 +75,11 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
         .token(config.telegram_bot_token)
         .build()
     )
-    if config.notification_history_path is not None:
+    if (yasno := config.yasno) is not None:
         application.bot_data["schedule_monitor"] = Monitor(
-            config, application.bot.send_message
+            yasno,
+            application.bot.send_message,
+            recipient_ids=config.allowed_telegram_user_ids,
         )
     handlers = CommandHandlers(config)
     next_alert = 0.0
@@ -112,8 +115,21 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
         raise ApplicationHandlerStop
 
     application.add_handler(TypeHandler(Update, _guard, block=True), group=-1)
+
+    async def _status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        selected = (
+            ScheduleHandlers()
+            if isinstance(context.application.bot_data.get("schedule_monitor"), Monitor)
+            else handlers
+        )
+        await selected.status(update, context)
+
     for command in ("start", "status", "test"):
-        application.add_handler(CommandHandler(command, getattr(handlers, command)))
+        application.add_handler(
+            CommandHandler(
+                command, _status if command == "status" else getattr(handlers, command)
+            )
+        )
     application.add_error_handler(_error)
     return application
 

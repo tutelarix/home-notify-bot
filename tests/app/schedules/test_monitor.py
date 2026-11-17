@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from app.core.config import Config
+from app.core.config import YasnoConfig
 from app.schedules.monitor import Monitor
 
 
@@ -62,11 +62,10 @@ async def test_monitor_sends_emergency_offline_and_deduplicates_restart(
         sent.set()
         return object()
 
-    config = Config(
-        "123456:FICTIONAL", (123,), "Fictional Street", "7", tmp_path / "history.sqlite"
-    )
+    config = YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite")
+    recipient_ids = (123,)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        monitor = Monitor(config, send, client=client)
+        monitor = Monitor(config, send, recipient_ids=recipient_ids, client=client)
         initial = monitor.status
         assert initial.days == () and initial.successful_at is None
         monitor.start()
@@ -94,8 +93,9 @@ async def test_history_failure_preserves_event_loop_and_sends_nothing(
         transport=httpx.MockTransport(lambda request: httpx.Response(500))
     ) as client:
         monitor = Monitor(
-            Config("123456:FICTIONAL", (123,), "Fictional Street", "7", path),
+            YasnoConfig("Fictional Street", "7", path),
             send,
+            recipient_ids=(123,),
             client=client,
         )
         monitor.start()
@@ -125,14 +125,9 @@ async def test_source_failure_and_unexpected_failure_remain_distinct(
         transport=httpx.MockTransport(lambda request: httpx.Response(500))
     ) as client:
         monitor = Monitor(
-            Config(
-                "123456:FICTIONAL_SECRET",
-                (123,),
-                "Fictional Street",
-                "7",
-                tmp_path / "history.sqlite",
-            ),
+            YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             send,
+            recipient_ids=(123,),
             client=client,
         )
         monitor.start()
@@ -217,18 +212,13 @@ async def test_tomorrow_revision_survives_restart_without_schedule_cache(
         calls.append((recipient, text))
         return object()
 
-    config = Config(
-        "123456:FICTIONAL",
-        (123, 456),
-        "Fictional Street",
-        "7",
-        tmp_path / "history.sqlite",
-    )
+    config = YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite")
+    recipient_ids = (123, 456)
     async with httpx.AsyncClient(transport=httpx.MockTransport(_respond)) as client:
         for revision in range(3):
             if revision and changed:
                 hour = 10
-            monitor = Monitor(config, _send, client=client)
+            monitor = Monitor(config, _send, recipient_ids=recipient_ids, client=client)
             assert monitor.status.days == ()
             monitor.start()
             try:
@@ -316,14 +306,9 @@ async def test_group_transition_delivers_one_combined_schedule(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_respond)) as client:
         monitor = Monitor(
-            Config(
-                "123456:FICTIONAL",
-                (123, 456),
-                "Fictional Street",
-                "7",
-                tmp_path / "history.sqlite",
-            ),
+            YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             _send,
+            recipient_ids=(123, 456),
             client=client,
         )
         monitor.start()
@@ -400,14 +385,9 @@ async def test_group_changes_preserve_new_emergency_notification(
         transport=httpx.MockTransport(lambda request: httpx.Response(500))
     ) as client:
         monitor = Monitor(
-            Config(
-                "123456:FICTIONAL",
-                (123, 456),
-                "Fictional Street",
-                "7",
-                tmp_path / "history.sqlite",
-            ),
+            YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             _send,
+            recipient_ids=(123, 456),
             client=client,
         )
         monitor.start()
@@ -420,14 +400,9 @@ async def test_group_changes_preserve_new_emergency_notification(
         finally:
             await monitor.stop()
         restarted = Monitor(
-            Config(
-                "123456:FICTIONAL",
-                (123, 456),
-                "Fictional Street",
-                "7",
-                tmp_path / "history.sqlite",
-            ),
+            YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             _send,
+            recipient_ids=(123, 456),
             client=client,
         )
         assert restarted.status.days == ()
@@ -510,11 +485,12 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
         return object()
 
     monkeypatch.setattr(YasnoClient, "fetch", AsyncMock(side_effect=_fetch))
-    config = Config("123456:FICTIONAL", (123, 456), "Fictional Street", "7", path)
+    config = YasnoConfig("Fictional Street", "7", path)
+    recipient_ids = (123, 456)
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(500))
     ) as client:
-        monitor = Monitor(config, _send, client=client)
+        monitor = Monitor(config, _send, recipient_ids=recipient_ids, client=client)
         monitor.start()
         try:
             async with asyncio.timeout(10):
@@ -524,7 +500,7 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
                 await asyncio.sleep(0)
         finally:
             await monitor.stop()
-        restarted = Monitor(config, _send, client=client)
+        restarted = Monitor(config, _send, recipient_ids=recipient_ids, client=client)
         assert restarted.status.days == ()
         restarted.start()
         try:
@@ -577,14 +553,9 @@ async def _run_notification_sequence(
         transport=httpx.MockTransport(lambda request: httpx.Response(500))
     ) as client:
         monitor = Monitor(
-            Config(
-                "123456:FICTIONAL",
-                (123, 456),
-                "Fictional Street",
-                "7",
-                tmp_path / "history.sqlite",
-            ),
+            YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             _send,
+            recipient_ids=(123, 456),
             client=client,
         )
         monitor.start()

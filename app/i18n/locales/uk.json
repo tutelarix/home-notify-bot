@@ -1,4 +1,5 @@
 {
+  "status.not_configured": "Моніторинг не налаштований.",
   "configuration.valid": "Конфігурацію перевірено.",
   "configuration.invalid": "Помилка конфігурації. Зверніться до адміністратора.",
   "commands.start": "Домашній бот. Команди: /start, /status, /test.",

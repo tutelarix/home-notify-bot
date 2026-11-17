@@ -285,3 +285,11 @@ source errors are reported separately; they do not prove an address is absent.
 Rate limiting stops verification; retry deployment later. The check receives no
 bot token or recipient IDs and does not send Telegram messages. Group IDs are
 resolved again during normal monitoring and are not saved as configuration.
+
+### Optional schedule monitoring
+
+YASNO monitoring is optional. Omit `YASNO_STREET`, `YASNO_HOUSE`, and
+`NOTIFICATION_HISTORY_PATH` together to run without it. Partial configuration
+is rejected. Deployment asks whether to enable YASNO before requesting its address
+and history path. Without a configured monitor, `/status` reports that monitoring
+is not configured; `/start` and `/test` remain available.
