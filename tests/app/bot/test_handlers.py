@@ -207,8 +207,8 @@ async def test_status_reads_monitor_snapshot_without_fetching(
     assert text == calls[1]["text"]
     assert all(item["parse_mode"] == "HTML" for item in calls)
     if mode in ("normal", "failed"):
-        assert "    ⬛ 08:00–13:00" in text and "    💡 13:00–15:00" in text
-        assert "    ⬛ 15:00–20:00" in text
+        assert "    ▪️ 08:00–13:00" in text and "    💡 13:00–15:00" in text
+        assert "    ▪️ 15:00–20:00" in text
         assert (
             translate("status.tomorrow").format(
                 date="17.11.2026", weekday=translate("schedule.weekday.1")

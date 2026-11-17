@@ -94,7 +94,7 @@ def format_intervals(day: DaySchedule, *, after: datetime | None = None) -> str:
             rows.append(
                 _period(spans[index - 1].end, span.start, icon="💡", indent=True)
             )
-        rows.append(_period(span.start, span.end, icon="⬛", indent=True))
+        rows.append(_period(span.start, span.end, icon="▪️", indent=True))
     return "\n".join(rows) or translate("status.empty")
 
 
@@ -116,11 +116,11 @@ def _event(values: Mapping[str, str]) -> str:
         text += "\n" + _period(
             start,
             datetime.fromisoformat(values["end"]),
-            icon="⬛" if kind == "outage" else "💡",
+            icon="▪️" if kind == "outage" else "💡",
             indent=False,
         )
     elif before:
-        text += "\n" + ("⬛" if kind == "outage" else "💡") + " " + values["time"]
+        text += "\n" + ("▪️" if kind == "outage" else "💡") + " " + values["time"]
     if not before and values.get("previous"):
         text += "\n" + translate("schedule.previous." + kind).format(
             duration=format_duration(datetime.fromisoformat(values["previous"]), start)
@@ -181,7 +181,7 @@ def format_notification(message: Notification, *, location: bool = True) -> str:
             _period(
                 datetime.fromisoformat(event_values["event"]),
                 datetime.fromisoformat(event_values["end"]),
-                icon="⬛" if event_values["kind"] == "outage" else "💡",
+                icon="▪️" if event_values["kind"] == "outage" else "💡",
                 indent=False,
             )
             if included.key == "schedule.before" and event_values.get("end")

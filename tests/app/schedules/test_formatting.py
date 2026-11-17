@@ -33,13 +33,13 @@ def test_interval_rows_include_indented_outages_and_known_gap() -> None:
     day = _snapshot().today
     assert day is not None
     assert format_intervals(day).splitlines() == [
-        "    ⬛ 06:30–11:30 (" + translate("schedule.hours").format(count=5) + ")",
+        "    ▪️ 06:30–11:30 (" + translate("schedule.hours").format(count=5) + ")",
         "    💡 11:30–15:00 ("
         + translate("schedule.hours").format(count=3)
         + " "
         + translate("schedule.minutes").format(count=30)
         + ")",
-        "    ⬛ 15:00–20:30 ("
+        "    ▪️ 15:00–20:30 ("
         + translate("schedule.hours").format(count=5)
         + " "
         + translate("schedule.minutes").format(count=30)
@@ -79,7 +79,7 @@ def test_event_messages_show_period_and_previous_duration_without_duplicate_time
     assert "15:00" in text and text.count("15:00") == 1
     outage = planner.due(now=_NOW.replace(hour=15))[0]
     text = format_notification(outage)
-    assert "⬛ 15:00–20:30" in text
+    assert "▪️ 15:00–20:30" in text
     assert (
         translate("schedule.previous.outage").format(
             duration=translate("schedule.hours").format(count=3)

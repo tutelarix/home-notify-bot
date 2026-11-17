@@ -47,7 +47,7 @@
   "schedule.minutes": "{count} хв",
   "schedule.period": "{indent}{icon} {start}–{end} ({duration})",
   "schedule.previous.outage": "💡 За графіком світло було {duration}",
-  "schedule.previous.restoration": "⬛ За графіком світла не було {duration}",
+  "schedule.previous.restoration": "▪️ За графіком світла не було {duration}",
   "status.checked_failed": "🔄 Остання успішна перевірка:\n{time}",
   "schedule.weekday.0": "Понеділок",
   "schedule.weekday.1": "Вівторок",

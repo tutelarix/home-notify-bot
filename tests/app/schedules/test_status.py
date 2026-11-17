@@ -30,7 +30,7 @@ def test_next_outage_and_no_past_event() -> None:
     assert lines[1] == translate("status.today").format(
         date="16.11.2026", weekday=translate("schedule.weekday.0")
     )
-    assert "    ⬛ 15:00–20:00" in text
+    assert "    ▪️ 15:00–20:00" in text
     assert "<i>" not in text
     assert translate("status.next.outage").format(time="15:00") in text
     _assert_no_next_event(format_status(snapshot, now=_NOW.replace(hour=21)))
