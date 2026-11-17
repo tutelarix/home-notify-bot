@@ -16,7 +16,7 @@ import httpx
 
 from app.bot.delivery import deliver_many
 from app.core.config import Config
-from app.i18n.messages import translate
+from app.schedules.formatting import format_notification
 from app.schedules.history import History
 from app.schedules.planner import Notification, Planner
 from app.schedules.status import StatusSnapshot
@@ -153,43 +153,10 @@ class Monitor:
             )
             if not recipients:
                 continue
-            values = dict(message.values)
-            if "kind" in values:
-                values["kind"] = translate("schedule.kind." + values["kind"])
-            if message.key == "schedule.group_changed":
-                for prefix, field in (
-                    ("today", "intervals"),
-                    ("tomorrow", "tomorrow_intervals"),
-                ):
-                    status = values[prefix + "_status"]
-                    key = {
-                        "WaitingForSchedule": "status.waiting_tomorrow"
-                        if prefix == "tomorrow"
-                        else "status.waiting",
-                        "NoOutages": "status.no_outages",
-                        "EmergencyShutdowns": "status.emergency",
-                    }.get(status)
-                    if status == "ScheduleApplies" and values[field] == "—":
-                        key = "status.empty"
-                    if status not in (
-                        "ScheduleApplies",
-                        "WaitingForSchedule",
-                        "NoOutages",
-                        "EmergencyShutdowns",
-                    ):
-                        key = "status.unknown"
-                    if key:
-                        values[field] = translate(key)
-            text = translate(message.key).format(**values)
-            for included in message.included:
-                event_values = dict(included.values)
-                event_values["kind"] = translate(
-                    "schedule.kind." + event_values["kind"]
-                )
-                text += "\n" + translate(included.key).format(**event_values)
-            if message.stale or any(item.stale for item in message.included):
-                text += "\n" + translate("schedule.stale")
-            results = await deliver_many(recipients, partial(self._send, text=text))
+            text = format_notification(message)
+            results = await deliver_many(
+                recipients, partial(self._send, text=text, parse_mode="HTML")
+            )
             for recipient, result in results.items():
                 history.finish(identity, recipient, result)
 

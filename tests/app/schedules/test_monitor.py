@@ -56,7 +56,8 @@ async def test_monitor_sends_emergency_offline_and_deduplicates_restart(
             acquired.set()
         return httpx.Response(200, json=data)
 
-    async def send(recipient: int, *, text: str) -> object:
+    async def send(recipient: int, *, text: str, parse_mode: str) -> object:
+        assert parse_mode == "HTML"
         calls.append((recipient, text))
         sent.set()
         return object()
@@ -160,8 +161,6 @@ async def test_tomorrow_revision_survives_restart_without_schedule_cache(
 ) -> None:
     from unittest.mock import Mock
 
-    from app.i18n.messages import translate
-
     now = datetime(2026, 11, 16, 12, tzinfo=UTC)
     clock = Mock()
     clock.now.return_value = now
@@ -213,7 +212,8 @@ async def test_tomorrow_revision_survives_restart_without_schedule_cache(
             }
         return httpx.Response(200, json=data)
 
-    async def _send(recipient: int, *, text: str) -> object:
+    async def _send(recipient: int, *, text: str, parse_mode: str) -> object:
+        assert parse_mode == "HTML"
         calls.append((recipient, text))
         return object()
 
@@ -241,10 +241,8 @@ async def test_tomorrow_revision_survives_restart_without_schedule_cache(
                 await monitor.stop()
             assert len(calls) == 2 * (2 if changed and revision else 1)
     intervals = "10:00–12:00" if changed else "08:00–10:00"
-    expected = translate("schedule.tomorrow").format(
-        group="2.1", date="2026-11-17", intervals=intervals
-    )
-    assert calls[-1][1] == expected
+    assert intervals in calls[-1][1]
+    assert "17.11.2026" in calls[-1][1]
     assert {recipient for recipient, _ in calls} == {123, 456}
 
 
@@ -311,7 +309,8 @@ async def test_group_transition_delivers_one_combined_schedule(
             cycles += 1
         return httpx.Response(200, json=data)
 
-    async def _send(recipient: int, *, text: str) -> object:
+    async def _send(recipient: int, *, text: str, parse_mode: str) -> object:
+        assert parse_mode == "HTML"
         calls.append((recipient, text))
         return object()
 
@@ -337,16 +336,14 @@ async def test_group_transition_delivers_one_combined_schedule(
         finally:
             await monitor.stop()
     assert len(calls) == 4
-    expected = translate("schedule.group_changed").format(
-        group="3.1",
-        date="2026-11-16",
-        intervals=translate("status.no_outages"),
-        tomorrow_date="2026-11-17",
-        tomorrow_intervals="10:00–12:00"
-        if published
-        else translate("status.waiting_tomorrow"),
-    )
-    assert calls[-2:] == [(123, expected), (456, expected)]
+    assert [recipient for recipient, _ in calls[-2:]] == [123, 456]
+    assert calls[-2][1] == calls[-1][1]
+    assert "3.1" in calls[-1][1]
+    assert "16.11.2026" in calls[-1][1] and "17.11.2026" in calls[-1][1]
+    assert translate("status.no_outages") in calls[-1][1]
+    assert (
+        "10:00–12:00" if published else translate("status.waiting_tomorrow")
+    ) in calls[-1][1]
 
 
 @pytest.mark.asyncio
@@ -393,7 +390,8 @@ async def test_group_changes_preserve_new_emergency_notification(
             (),
         )
 
-    async def _send(recipient: int, *, text: str) -> object:
+    async def _send(recipient: int, *, text: str, parse_mode: str) -> object:
+        assert parse_mode == "HTML"
         calls.append((recipient, text))
         return object()
 
@@ -442,7 +440,11 @@ async def test_group_changes_preserve_new_emergency_notification(
                 await asyncio.sleep(0)
         finally:
             await restarted.stop()
-    emergency = translate("schedule.emergency").format(group="2.1")
+    emergency = (
+        translate("status.location").format(group="2.1")
+        + "\n"
+        + translate("schedule.emergency").format(group="2.1")
+    )
     assert len(calls) == 8
     for recipient in (123, 456):
         texts = [text for target, text in calls if target == recipient]
@@ -502,7 +504,8 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
             (),
         )
 
-    async def _send(recipient: int, *, text: str) -> object:
+    async def _send(recipient: int, *, text: str, parse_mode: str) -> object:
+        assert parse_mode == "HTML"
         calls.append((recipient, text))
         return object()
 
@@ -532,7 +535,11 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
                 await asyncio.sleep(0)
         finally:
             await restarted.stop()
-    expected = translate("schedule.emergency").format(group="2.1")
+    expected = (
+        translate("status.location").format(group="2.1")
+        + "\n"
+        + translate("schedule.emergency").format(group="2.1")
+    )
     assert calls == [(123, expected), (456, expected)]
 
 
@@ -560,7 +567,8 @@ async def _run_notification_sequence(
         clock.now.return_value = stamp
         return evidence
 
-    async def _send(recipient: int, *, text: str) -> object:
+    async def _send(recipient: int, *, text: str, parse_mode: str) -> object:
+        assert parse_mode == "HTML"
         calls.append((recipient, text))
         return object()
 
@@ -646,10 +654,9 @@ async def test_changed_summary_delivers_covered_event_exactly_once(
         ]
         calls, _ = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
         line = translate("schedule.at").format(
-            group="2.1",
-            kind=translate("schedule.kind.restoration"),
-            date="2026-11-16",
+            icon="🟢",
             time="13:00",
+            kind=translate("schedule.label.restoration").lower(),
         )
         assert len(calls) == 2
         assert all(text.count(line) == 1 and "17:00–18:00" in text for _, text in calls)
@@ -667,23 +674,23 @@ async def test_changed_summary_delivers_covered_event_exactly_once(
             (stamp, _evidence(stamp, hours)) for stamp in stamps
         ]
         calls, _ = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
-        kind = translate(
-            "schedule.kind.outage"
-            if mode == "late_outage"
-            else "schedule.kind.restoration"
-        )
-        before = translate("schedule.before").format(
-            group="2.1", kind=kind, date="2026-11-16", time="13:00", minutes="15"
-        )
+        kind = "outage" if mode == "late_outage" else "restoration"
+        before = translate(
+            "schedule.before.compact" if kind == "outage" else "schedule.before"
+        ).format(kind=translate("schedule.label." + kind), minutes="15")
         at = translate("schedule.at").format(
-            group="2.1", kind=kind, date="2026-11-16", time="13:00"
+            icon="🔴" if kind == "outage" else "🟢",
+            time="13:00",
+            kind=translate("schedule.label." + kind).lower(),
         )
         assert len(calls) == 4
         for recipient in (123, 456):
             texts = [text for target, text in calls if target == recipient]
             assert len(texts) == 2
             assert texts[0].count(before) == 1
-            assert texts[1] == at
+            if kind == "outage":
+                assert texts[0].count("13:00–14:00") == 1
+            assert texts[1].count(at) == 1
 
 
 @pytest.mark.asyncio
@@ -726,17 +733,17 @@ async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
     assert view.failed and view.emergency is emergency
     assert view.successful_at == initial
     text = format_status(view, now=sequence[-1][0])
-    assert translate("status.tomorrow").format(date="17.11") + "10:00–12:00" in text
+    assert (
+        translate("status.tomorrow").format(
+            date="17.11.2026", weekday=translate("schedule.weekday.1")
+        )
+        in text
+    )
+    assert "10:00–12:00" in text
     assert translate("status.check_failed") in text
-    first = translate("schedule.tomorrow").format(
-        group="2.1", date="2026-11-17", intervals="08:00–10:00"
-    )
-    moved = translate("schedule.changed").format(
-        group="2.1", date="2026-11-17", intervals="10:00–12:00"
-    )
     for recipient in (123, 456):
         texts = [message for target, message in calls if target == recipient]
-        expected = (
-            [translate("schedule.emergency").format(group="2.1")] if emergency else []
-        )
-        assert texts == expected + [first, moved]
+        assert len(texts) == (3 if emergency else 2)
+        assert "08:00–10:00" in texts[-2]
+        assert "10:00–12:00" in texts[-1]
+        assert "17.11.2026" in texts[-1]

@@ -26,8 +26,12 @@ def test_next_outage_and_no_past_event() -> None:
     text = format_status(snapshot, now=_NOW)
     lines = text.splitlines()
     assert lines[0] == translate("status.location").format(group="2.1")
-    assert lines[1] == translate("status.today").format(date="16.11") + "15:00–20:00"
-    assert len(lines) == 5
+    assert lines[2] == translate("schedule.basis")
+    assert lines[1] == translate("status.today").format(
+        date="16.11.2026", weekday=translate("schedule.weekday.0")
+    )
+    assert "    ⬛ 15:00–20:00" in text
+    assert "<i>" not in text
     assert translate("status.next.outage").format(time="15:00") in text
     _assert_no_next_event(format_status(snapshot, now=_NOW.replace(hour=21)))
 
@@ -37,13 +41,20 @@ def test_today_unknown_does_not_hide_tomorrow() -> None:
     day = DaySchedule(tomorrow.date(), ScheduleStatus.APPLIES, ())
     text = format_status(StatusSnapshot("2.1", (day,), failed=True), now=_NOW)
     assert (
-        translate("status.today").format(date="16.11") + translate("status.unknown")
+        translate("status.today").format(
+            date="16.11.2026", weekday=translate("schedule.weekday.0")
+        )
+        + "\n"
+        + translate("status.unknown")
         in text
     )
     assert (
-        translate("status.tomorrow").format(date="17.11") + translate("status.empty")
+        translate("status.tomorrow").format(
+            date="17.11.2026", weekday=translate("schedule.weekday.1")
+        )
         in text
     )
+    assert translate("status.empty") in text
     _assert_no_next_event(text)
 
 
@@ -57,3 +68,30 @@ def test_emergency_is_not_duplicated_or_resumed_by_waiting() -> None:
     )
     assert translate("status.suspended") in text
     _assert_no_next_event(text)
+
+
+def test_waiting_tomorrow_is_only_shown_from_19_kyiv_time() -> None:
+    day = DaySchedule((_NOW + timedelta(days=1)).date(), ScheduleStatus.WAITING, ())
+    snapshot = StatusSnapshot("2.1", (day,), _NOW, _NOW)
+    label = translate("status.tomorrow").format(
+        date="17.11.2026", weekday=translate("schedule.weekday.1")
+    )
+    assert label not in format_status(snapshot, now=_NOW.replace(hour=18, minute=59))
+    assert label in format_status(snapshot, now=_NOW.replace(hour=19))
+    assert label not in format_status(snapshot, now=_NOW.replace(hour=0, minute=7))
+    published = DaySchedule(day.day, ScheduleStatus.APPLIES, ())
+    assert label in format_status(StatusSnapshot("2.1", (published,)), now=_NOW)
+
+
+def test_each_day_has_schedule_basis_or_stale_label() -> None:
+    day = DaySchedule(_NOW.date(), ScheduleStatus.APPLIES, ())
+    tomorrow = DaySchedule(
+        (_NOW + timedelta(days=1)).date(), ScheduleStatus.APPLIES, ()
+    )
+    text = format_status(StatusSnapshot("2.1", (day, tomorrow), _NOW, _NOW), now=_NOW)
+    assert text.count(translate("schedule.basis")) == 2
+    failed = format_status(
+        StatusSnapshot("2.1", (day, tomorrow), _NOW, _NOW, failed=True), now=_NOW
+    )
+    assert translate("schedule.basis") not in failed
+    assert failed.count(translate("schedule.stale")) == 2

@@ -205,30 +205,50 @@ async def test_status_reads_monitor_snapshot_without_fetching(
     assert all(int(item["chat_id"]) == 123 for item in calls)
     text = calls[0]["text"]
     assert text == calls[1]["text"]
+    assert all(item["parse_mode"] == "HTML" for item in calls)
     if mode in ("normal", "failed"):
-        assert "Відключення сьогодні, 16.11: 08:00–13:00, 15:00–20:00" in text
-        assert "Відключення на завтра, 17.11: графік ще не опублікований" in text
-        assert "Найближче відновлення електропостачання за графіком: о 13:00" in text
-        assert "16.11 о 12:40" in text
+        assert "    ⬛ 08:00–13:00" in text and "    💡 13:00–15:00" in text
+        assert "    ⬛ 15:00–20:00" in text
+        assert (
+            translate("status.tomorrow").format(
+                date="17.11.2026", weekday=translate("schedule.weekday.1")
+            )
+            not in text
+        )
+        assert translate("status.next.restoration").format(time="13:00") in text
+        assert "16.11.2026 о 12:40" in text
     if mode == "failed":
-        assert "Остання перевірка YASNO не вдалася" in text
-        assert "актуальність зараз не підтверджена" in text
+        assert translate("status.check_failed") in text
+        assert translate("schedule.stale") in text
     if mode == "emergency":
-        assert "Графік не діє" in text
-        assert "08:00" not in text and "Найближче" not in text
+        assert translate("status.emergency") in text
+        assert "08:00" not in text and "⏭" not in text
     if mode == "no_outages":
-        assert "заплановані відключення не застосовуються" in text
+        assert translate("status.no_outages") in text
     if mode == "waiting":
-        assert "Очікуємо оновлення графіка YASNO" in text
+        assert translate("status.waiting") in text
     if mode == "startup":
-        assert "Очікуємо свіжі дані YASNO" in text
-        assert "група невідома" in text
+        assert translate("status.fresh_waiting") in text
+        assert translate("status.group_unknown") in text
     if mode == "empty":
-        assert "Відключення сьогодні, 16.11: за графіком не заплановані" in text
+        assert translate("status.empty") in text
     if mode == "tomorrow":
-        assert "Найближче відключення за графіком: 17.11 о 08:00" in text
-        assert "Відключення на завтра, 17.11: 08:00–10:00" in text
+        assert (
+            translate("status.next_date.outage").format(time="17.11.2026 о 08:00")
+            in text
+        )
+        assert (
+            translate("status.tomorrow").format(
+                date="17.11.2026", weekday=translate("schedule.weekday.1")
+            )
+            in text
+        )
+        assert "08:00–10:00" in text
     if mode == "midnight":
-        assert "Відключення сьогодні, 17.11:" in text
-        assert "08:00–13:00" not in text
-        assert "Найближче" not in text
+        assert (
+            translate("status.today").format(
+                date="17.11.2026", weekday=translate("schedule.weekday.1")
+            )
+            in text
+        )
+        assert "08:00–13:00" not in text and "⏭" not in text

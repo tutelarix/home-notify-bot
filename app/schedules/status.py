@@ -4,12 +4,15 @@ Render immutable monitor evidence without network or notification decisions.
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
+from html import escape
 from zoneinfo import ZoneInfo
 
 from app.i18n.messages import translate
+from app.schedules.formatting import format_day_heading, format_intervals
 from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
 _KYIV = ZoneInfo("Europe/Kyiv")
+_TOMORROW_WAITING_HOUR = 19
 
 
 @dataclass(frozen=True)
@@ -27,26 +30,35 @@ class StatusSnapshot:
     unavailable: bool = False
 
 
-def _line(day: DaySchedule | None, *, expected: date, tomorrow: bool) -> str:
-    label = translate("status.tomorrow" if tomorrow else "status.today")
-    prefix = label.format(date=expected.strftime("%d.%m"))
+def _line(
+    day: DaySchedule | None, *, expected: date, tomorrow: bool, stale: bool = False
+) -> str:
+    prefix = (
+        format_day_heading(
+            expected, today=expected - timedelta(days=1) if tomorrow else expected
+        )
+        + "\n"
+    )
     if day is None:
         return prefix + translate("status.unknown")
-    if day.status is ScheduleStatus.EMERGENCY:
-        return prefix + translate("status.emergency")
-    if day.status is ScheduleStatus.NO_OUTAGES:
-        return prefix + translate("status.no_outages")
-    if day.status is ScheduleStatus.WAITING:
-        return prefix + translate(
-            "status.waiting_tomorrow" if tomorrow else "status.waiting"
-        )
+    key = {
+        ScheduleStatus.EMERGENCY: "status.emergency",
+        ScheduleStatus.NO_OUTAGES: "status.no_outages",
+        ScheduleStatus.WAITING: "status.waiting_tomorrow"
+        if tomorrow
+        else "status.waiting",
+    }.get(day.status)
+    if key:
+        if stale and day.status is ScheduleStatus.NO_OUTAGES:
+            prefix += translate("schedule.stale") + "\n"
+        return prefix + translate(key)
     if day.status is not ScheduleStatus.APPLIES:
         return prefix + translate("status.unknown")
-    if not day.outages:
-        return prefix + translate("status.empty")
-    return prefix + ", ".join(
-        f"{span.start.astimezone(_KYIV):%H:%M}–{span.end.astimezone(_KYIV):%H:%M}"
-        for span in day.outages
+    return (
+        prefix
+        + translate("schedule.stale" if stale else "schedule.basis")
+        + "\n"
+        + format_intervals(day)
     )
 
 
@@ -98,7 +110,7 @@ def format_status(snapshot: StatusSnapshot, *, now: datetime) -> str:
     current = by_date.get(today)
     lines = [
         translate("status.location").format(
-            group=snapshot.group or translate("status.group_unknown")
+            group=escape(snapshot.group or translate("status.group_unknown"))
         ),
     ]
     if snapshot.failed:
@@ -107,11 +119,6 @@ def format_status(snapshot: StatusSnapshot, *, now: datetime) -> str:
         lines.append(translate("status.monitor_unavailable"))
     if snapshot.successful_at is None and not snapshot.days:
         lines.append(translate("status.fresh_waiting"))
-    if snapshot.failed and any(
-        day.status in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
-        for day in by_date.values()
-    ):
-        lines.append(translate("schedule.stale"))
     if snapshot.emergency and (
         current is None
         or current.status
@@ -122,7 +129,9 @@ def format_status(snapshot: StatusSnapshot, *, now: datetime) -> str:
         )
     ):
         lines.append(translate("status.suspended"))
-    lines.append(_line(current, expected=today, tomorrow=False))
+    if snapshot.failed:
+        lines.append("")
+    lines.append(_line(current, expected=today, tomorrow=False, stale=snapshot.failed))
     usable = (
         current is not None
         and current.status in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
@@ -136,8 +145,9 @@ def format_status(snapshot: StatusSnapshot, *, now: datetime) -> str:
             when = (
                 event_local.strftime("%H:%M")
                 if event_local.date() == today
-                else event_local.strftime("%d.%m о %H:%M")
+                else event_local.strftime("%d.%m.%Y о %H:%M")
             )
+            lines.append("")
             lines.append(
                 translate(
                     (
@@ -148,11 +158,25 @@ def format_status(snapshot: StatusSnapshot, *, now: datetime) -> str:
                     + kind
                 ).format(time=when)
             )
-    lines.append(_line(by_date.get(tomorrow), expected=tomorrow, tomorrow=True))
+    tomorrow_day = by_date.get(tomorrow)
+    if local.hour >= _TOMORROW_WAITING_HOUR or (
+        tomorrow_day is not None
+        and tomorrow_day.status
+        in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES, ScheduleStatus.EMERGENCY)
+    ):
+        lines.append("")
+        lines.append(
+            _line(tomorrow_day, expected=tomorrow, tomorrow=True, stale=snapshot.failed)
+        )
+    lines.append("")
     if snapshot.successful_at:
         lines.append(
-            translate("status.checked").format(
-                time=snapshot.successful_at.astimezone(_KYIV).strftime("%d.%m о %H:%M")
+            translate(
+                "status.checked_failed" if snapshot.failed else "status.checked"
+            ).format(
+                time=snapshot.successful_at.astimezone(_KYIV).strftime(
+                    "%d.%m.%Y о %H:%M"
+                )
             )
         )
     else:

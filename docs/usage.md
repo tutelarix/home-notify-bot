@@ -235,6 +235,14 @@ the schedule, not measured electricity supply. Explicit emergency status for
 the selected group suspends reminders; an explicit applicable current-day
 schedule or NoOutages permits the corresponding return message.
 
+`/status` and schedule notifications use compact Telegram HTML with indented
+outage/electricity intervals and durations. Dates use `DD.MM.YYYY`; times use
+Europe/Kyiv. Electricity periods are derived from known schedule boundaries,
+not measurements. Unknown period boundaries and durations are omitted.
+In `/status`, an unpublished tomorrow schedule is mentioned only from 19:00
+Kyiv time. A published tomorrow schedule is shown immediately, and automatic
+publication notifications are not delayed until 19:00.
+
 Each failed source check is logged immediately. After 1200 seconds of continuous
 failure the bot attempts one warning, then one recovery message after valid
 complete data returns. Rate limiting postpones requests. A request has a

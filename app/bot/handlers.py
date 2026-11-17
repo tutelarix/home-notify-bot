@@ -62,6 +62,7 @@ class CommandHandlers:
                         else StatusSnapshot(),
                         now=datetime.now(UTC),
                     ),
+                    parse_mode="HTML",
                 )
             )
 

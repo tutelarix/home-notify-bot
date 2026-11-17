@@ -33,6 +33,7 @@ class Notification:
     stale: bool = False
     covers: tuple[str, ...] = ()
     included: tuple[Notification, ...] = ()
+    days: tuple[DaySchedule, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -379,14 +380,16 @@ class Planner:
             )
             or "—"
         )
-        return self._notification(
+        message = self._notification(
             key,
             f"{group}:{_signature(day, now)}",
             group=group,
             date=day.day.isoformat(),
             intervals=intervals,
             revision=_digest(f"{group}:{_signature(day, now)}"),
+            after=now.isoformat(),
         )
+        return replace(message, days=(day,))
 
     def _group_summary(
         self,
@@ -418,11 +421,12 @@ class Planner:
             if tomorrow_message
             else "unknown",
         )
-        return self._notification(
+        message = self._notification(
             "schedule.group_changed",
             f"{values['revision']}:{values['tomorrow_revision']}",
             **values,
         )
+        return replace(message, days=(current,) + ((tomorrow,) if tomorrow else ()))
 
     def due(self, *, now: datetime) -> tuple[Notification, ...]:
         """
@@ -469,6 +473,7 @@ class Planner:
                     if reminder.when == reminder.event
                     else "schedule.before",
                     {
+                        **self._event_context(reminder, now),
                         "group": reminder.group,
                         "date": reminder.event.astimezone(_KYIV).date().isoformat(),
                         "time": reminder.event.astimezone(_KYIV).strftime("%H:%M"),
@@ -490,6 +495,47 @@ class Planner:
                 )
             )
         return tuple(messages)
+
+    def _event_context(self, reminder: _Reminder, now: datetime) -> dict[str, str]:
+        events = sorted(self._events(), key=lambda item: item[0])
+        event = reminder.event
+        earlier = [
+            stamp for stamp, kind in events if stamp < event and kind != reminder.kind
+        ]
+        later = [
+            stamp for stamp, kind in events if stamp > event and kind != reminder.kind
+        ]
+        values = {
+            "event": event.isoformat(),
+            "phase": "at" if reminder.when == event else "before",
+            "display_date": event.astimezone(_KYIV).strftime("%d.%m.%Y")
+            if event.astimezone(_KYIV).date() != now.astimezone(_KYIV).date()
+            else "",
+        }
+        for field, stamp in (
+            ("previous", max(earlier) if earlier else None),
+            ("end", min(later) if later else None),
+        ):
+            if stamp is None:
+                continue
+            start, end = sorted((stamp, event))
+            day = start.astimezone(_KYIV).date()
+            last = (
+                (end.astimezone(UTC) - timedelta(microseconds=1))
+                .astimezone(_KYIV)
+                .date()
+            )
+            while day <= last:
+                known = self._days.get(day)
+                if known is None or known.status not in (
+                    ScheduleStatus.APPLIES,
+                    ScheduleStatus.NO_OUTAGES,
+                ):
+                    break
+                day += timedelta(days=1)
+            else:
+                values[field] = stamp.isoformat()
+        return values
 
     def next_due(self, *, now: datetime) -> datetime | None:
         """
