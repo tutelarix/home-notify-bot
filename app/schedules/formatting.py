@@ -66,7 +66,7 @@ def _period(start: datetime, end: datetime, *, icon: str, indent: bool) -> str:
     finish = end_local.strftime("%H:%M")
     if end_local.date() > start_local.date():
         finish = (
-            "24:00"
+            "00:00"
             if end_local.time() == time()
             else end_local.strftime("%d.%m.%Y о %H:%M")
         )
@@ -81,20 +81,29 @@ def _period(start: datetime, end: datetime, *, icon: str, indent: bool) -> str:
 
 def format_intervals(day: DaySchedule, *, after: datetime | None = None) -> str:
     """
-    List outages and only the known electricity periods between them.
+    List outages and planned electricity periods across a validated day.
 
     :param day: One validated dated schedule.
-    :param after: Optional cutoff for completed outage intervals.
-    :return: Indented localized rows, without assumptions outside known intervals.
+    :param after: Optional cutoff for completed periods, preserving their boundaries.
+    :return: Indented localized rows based on validated full-day coverage.
     """
-    rows = []
-    spans = [span for span in day.outages if after is None or span.end > after]
-    for index, span in enumerate(spans):
-        if index and spans[index - 1].end < span.start:
-            rows.append(
-                _period(spans[index - 1].end, span.start, icon="💡", indent=True)
-            )
-        rows.append(_period(span.start, span.end, icon="▪️", indent=True))
+    if not day.outages:
+        return translate("status.empty")
+    start = datetime.combine(day.day, time(), tzinfo=_KYIV)
+    finish = datetime.combine(day.day + timedelta(days=1), time(), tzinfo=_KYIV)
+    periods = []
+    for span in day.outages:
+        if start < span.start:
+            periods.append((start, span.start, "💡"))
+        periods.append((span.start, span.end, "▪️"))
+        start = span.end
+    if start < finish:
+        periods.append((start, finish, "💡"))
+    rows = [
+        _period(start, end, icon=icon, indent=True)
+        for start, end, icon in periods
+        if after is None or end > after
+    ]
     return "\n".join(rows) or translate("status.empty")
 
 

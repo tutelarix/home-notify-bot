@@ -9,7 +9,7 @@ from app.schedules.formatting import (
     format_intervals,
     format_notification,
 )
-from app.schedules.planner import Planner
+from app.schedules.planner import Notification, Planner
 from app.schedules.yasno import Snapshot
 from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
@@ -29,10 +29,15 @@ def _snapshot() -> Snapshot:
     return Snapshot("2.1", _NOW, _NOW, day, None, ())
 
 
-def test_interval_rows_include_indented_outages_and_known_gap() -> None:
+def test_interval_rows_cover_full_day_with_indented_outages_and_electricity() -> None:
     day = _snapshot().today
     assert day is not None
     assert format_intervals(day).splitlines() == [
+        "    💡 00:00–06:30 ("
+        + translate("schedule.hours").format(count=6)
+        + " "
+        + translate("schedule.minutes").format(count=30)
+        + ")",
         "    ▪️ 06:30–11:30 (" + translate("schedule.hours").format(count=5) + ")",
         "    💡 11:30–15:00 ("
         + translate("schedule.hours").format(count=3)
@@ -41,6 +46,11 @@ def test_interval_rows_include_indented_outages_and_known_gap() -> None:
         + ")",
         "    ▪️ 15:00–20:30 ("
         + translate("schedule.hours").format(count=5)
+        + " "
+        + translate("schedule.minutes").format(count=30)
+        + ")",
+        "    💡 20:30–00:00 ("
+        + translate("schedule.hours").format(count=3)
         + " "
         + translate("schedule.minutes").format(count=30)
         + ")",
@@ -165,3 +175,66 @@ def test_changed_summary_has_inline_weekday_and_no_repeated_event_interval(
         in text
     )
     assert messages[0].covers == (messages[0].included[0].identity,)
+
+
+@pytest.mark.parametrize("hour", [12, 21])
+def test_summary_intervals_omit_completed_periods_without_inventing_midnight_gap(
+    hour: int,
+) -> None:
+    day = _snapshot().today
+    assert day is not None
+    text = format_intervals(day, after=_NOW.replace(hour=hour))
+    assert "00:00–06:30" not in text
+    assert "06:30–11:30" not in text
+    assert "00:00–15:00" not in text
+    assert "20:30–00:00" in text
+    assert ("11:30–15:00" in text) is (hour == 12)
+
+
+def test_midnight_outage_bounds_do_not_add_empty_electricity_periods() -> None:
+    start = _NOW.replace(hour=0)
+    day = DaySchedule(
+        start.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(start, start + timedelta(days=1)),),
+    )
+    rows = format_intervals(day).splitlines()
+    assert len(rows) == 1
+    assert "▪️ 00:00–00:00" in rows[0]
+    assert "💡" not in rows[0]
+
+
+@pytest.mark.parametrize(
+    "key", ["schedule.changed", "schedule.tomorrow", "schedule.group_changed"]
+)
+def test_daily_notifications_include_first_and_last_planned_electricity_periods(
+    key: str,
+) -> None:
+    from dataclasses import replace
+
+    day = _snapshot().today
+    assert day is not None
+    tomorrow = replace(
+        day,
+        day=day.day + timedelta(days=1),
+        outages=tuple(
+            Interval(span.start + timedelta(days=1), span.end + timedelta(days=1))
+            for span in day.outages
+        ),
+    )
+    message = Notification(
+        "fictional",
+        key,
+        {
+            "group": "2.1",
+            "date": day.day.isoformat(),
+            "tomorrow_date": tomorrow.day.isoformat(),
+            "after": _NOW.isoformat(),
+        },
+        days=(day, tomorrow),
+    )
+    text = format_notification(message)
+    count = 2 if key == "schedule.group_changed" else 1
+    assert text.count("💡 00:00–06:30") == count
+    assert text.count("💡 20:30–00:00") == count
+    assert translate("schedule.basis") in text
