@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 
 
@@ -26,6 +27,67 @@ class YasnoConfig:
     history_path: Path = field(repr=False)
 
 
+_DEFAULT_MODBUS_PORT = 502
+_DEFAULT_MODBUS_UNIT_ID = 1
+_MAX_TCP_PORT = 65535
+_MAX_MODBUS_UNIT_ID = 247
+_MAX_HOSTNAME_LENGTH = 253
+_IPV4_LIKE = re.compile(r"[0-9]+(?:\.[0-9]+){3}")
+_HOST_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
+_IPV6_SCOPE = re.compile(r"[a-zA-Z0-9_.-]+")
+
+
+def _is_deye_host(host: str) -> bool:
+    if ":" in host:
+        try:
+            address = IPv6Address(host)
+        except ValueError:
+            return False
+        return (
+            address.scope_id is None
+            or _IPV6_SCOPE.fullmatch(address.scope_id) is not None
+        )
+    name = host.removesuffix(".")
+    if _IPV4_LIKE.fullmatch(name):
+        try:
+            IPv4Address(host)
+        except ValueError:
+            return False
+        return True
+    return len(name) <= _MAX_HOSTNAME_LENGTH and all(
+        _HOST_LABEL.fullmatch(label) for label in name.split(".")
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DeyeConfig:
+    """
+    Hold a local read-only Modbus endpoint without authentication credentials.
+    """
+
+    host: str = field(repr=False)
+    port: int = _DEFAULT_MODBUS_PORT
+    unit_id: int = _DEFAULT_MODBUS_UNIT_ID
+
+    def __post_init__(self) -> None:
+        """
+        Validate the local endpoint without connecting to it.
+
+        :raises ConfigError: If host, port or unit ID is invalid.
+        """
+        if not _is_deye_host(self.host):
+            raise ConfigError(
+                "DEYE_HOST: use a hostname or bare IP address and set the port separately."
+            )
+        if type(self.port) is not int or not 1 <= self.port <= _MAX_TCP_PORT:
+            raise ConfigError("DEYE_PORT: a valid TCP port is required.")
+        if (
+            type(self.unit_id) is not int
+            or not 1 <= self.unit_id <= _MAX_MODBUS_UNIT_ID
+        ):
+            raise ConfigError("DEYE_UNIT_ID: a unit ID between 1 and 247 is required.")
+
+
 @dataclass(frozen=True, slots=True)
 class Config:
     telegram_bot_token: str = field(repr=False)
@@ -33,6 +95,7 @@ class Config:
     yasno_street: str = field(default="", repr=False)
     yasno_house: str = field(default="", repr=False)
     notification_history_path: Path | None = field(default=None, repr=False)
+    deye: DeyeConfig | None = field(default=None, repr=False)
 
     @property
     def yasno(self) -> YasnoConfig | None:
@@ -80,13 +143,14 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         ids.append(number)
     if len(set(ids)) != len(ids):
         raise ConfigError("ALLOWED_TELEGRAM_USER_IDS: IDs must be different.")
+    deye = _load_deye(env)
     street = env.get("YASNO_STREET", "").strip()
     house = env.get("YASNO_HOUSE", "").strip()
     if not any(
         env.get(key, "").strip()
         for key in ("YASNO_STREET", "YASNO_HOUSE", "NOTIFICATION_HISTORY_PATH")
     ):
-        return Config(token, tuple(ids))
+        return Config(token, tuple(ids), deye=deye)
     if not street or not house:
         raise ConfigError("YASNO_STREET and YASNO_HOUSE are required.")
     history = Path(env.get("NOTIFICATION_HISTORY_PATH", ""))
@@ -94,4 +158,15 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         raise ConfigError(
             "NOTIFICATION_HISTORY_PATH: an absolute file path is required."
         )
-    return Config(token, tuple(ids), street, house, history)
+    return Config(token, tuple(ids), street, house, history, deye=deye)
+
+
+def _load_deye(env: Mapping[str, str]) -> DeyeConfig | None:
+    if not any(key in env for key in ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID")):
+        return None
+    try:
+        port = int(env.get("DEYE_PORT", str(_DEFAULT_MODBUS_PORT)))
+        unit_id = int(env.get("DEYE_UNIT_ID", str(_DEFAULT_MODBUS_UNIT_ID)))
+    except ValueError:
+        raise ConfigError("DEYE_PORT and DEYE_UNIT_ID must be integers.") from None
+    return DeyeConfig(env.get("DEYE_HOST", "").strip(), port, unit_id)

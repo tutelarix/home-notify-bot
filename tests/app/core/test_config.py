@@ -23,6 +23,7 @@ def test_load_config(ids: str, expected: tuple[int, ...], tmp_path: Path) -> Non
     )
     assert config.telegram_bot_token == _TOKEN
     assert config.allowed_telegram_user_ids == expected
+    assert config.deye is None
     assert config.yasno == YasnoConfig(
         "Fictional Street", "7", tmp_path / "history.sqlite"
     )
@@ -81,3 +82,63 @@ def test_load_config_without_schedule() -> None:
         {"TELEGRAM_BOT_TOKEN": _TOKEN, "ALLOWED_TELEGRAM_USER_IDS": "123"}
     )
     assert config.yasno is None
+
+
+def test_optional_deye_configuration() -> None:
+    from app.core.config import DeyeConfig
+
+    base = {"TELEGRAM_BOT_TOKEN": _TOKEN, "ALLOWED_TELEGRAM_USER_IDS": "123"}
+    assert load_config(base).deye is None
+    config = load_config(dict(base, DEYE_HOST="inverter.example.invalid"))
+    assert config.deye == DeyeConfig("inverter.example.invalid", port=502, unit_id=1)
+    assert config.yasno is None
+    custom = load_config(
+        dict(
+            base,
+            DEYE_HOST="inverter.example.invalid",
+            DEYE_PORT="1502",
+            DEYE_UNIT_ID="2",
+        )
+    )
+    assert custom.deye == DeyeConfig("inverter.example.invalid", port=1502, unit_id=2)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"DEYE_HOST": ""},
+        {"DEYE_PORT": "502"},
+        {"DEYE_HOST": "bad host"},
+        {"DEYE_HOST": "inverter.example.invalid:502"},
+        {"DEYE_HOST": "[2001:db8::1]:502"},
+        {"DEYE_HOST": "inverter..example.invalid"},
+        {"DEYE_HOST": "999.999.999.999"},
+        {"DEYE_HOST": "inverter.example.invalid", "DEYE_PORT": "0"},
+        {"DEYE_HOST": "inverter.example.invalid", "DEYE_PORT": "65536"},
+        {"DEYE_HOST": "inverter.example.invalid", "DEYE_UNIT_ID": "0"},
+        {"DEYE_HOST": "inverter.example.invalid", "DEYE_UNIT_ID": "248"},
+        {"DEYE_HOST": "inverter.example.invalid", "DEYE_PORT": "abc"},
+    ],
+)
+def test_invalid_deye_configuration_is_rejected(settings: dict[str, str]) -> None:
+    with pytest.raises(ConfigError, match="DEYE"):
+        load_config(
+            dict(
+                {"TELEGRAM_BOT_TOKEN": _TOKEN, "ALLOWED_TELEGRAM_USER_IDS": "123"},
+                **settings,
+            )
+        )
+
+
+@pytest.mark.parametrize("host", ["192.0.2.10", "2001:db8::1"])
+def test_deye_config_accepts_ip_with_separate_port(host: str) -> None:
+    config = load_config(
+        {
+            "TELEGRAM_BOT_TOKEN": _TOKEN,
+            "ALLOWED_TELEGRAM_USER_IDS": "123",
+            "DEYE_HOST": host,
+            "DEYE_PORT": "1502",
+        }
+    )
+    assert config.deye is not None
+    assert (config.deye.host, config.deye.port) == (host, 1502)

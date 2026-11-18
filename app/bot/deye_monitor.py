@@ -1,0 +1,409 @@
+"""
+Publish serialized Deye observations and dispatch independent source notices.
+"""
+
+import asyncio
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from datetime import UTC, datetime
+from functools import partial
+
+from telegram.error import TelegramError
+
+from app.bot.delivery import deliver_many
+from app.bot.deye_formatting import (
+    format_consumption_notice,
+    format_inverter_notice,
+)
+from app.core.config import DeyeConfig
+from app.inverter.deye_client import DeyeClient, DeyeReadError
+from app.inverter.deye_consumption import ConsumptionNotice, ConsumptionPlanner
+from app.inverter.deye_history import DailyHistory, DailyStatistics, GridPeriod
+from app.inverter.deye_models import InverterSnapshot, Reading
+from app.inverter.deye_planner import InverterNotice, InverterPlanner
+from app.utils.logging import LOGGER_NAME
+
+_POLL_SECONDS = 30
+_READ_BUDGET_SECONDS = 5
+_FRESHNESS_SECONDS = _POLL_SECONDS + _READ_BUDGET_SECONDS
+_CLOCK_STEP_TOLERANCE_SECONDS = 5
+_SHUTDOWN_SECONDS = 5
+
+
+class InverterMonitor:
+    """
+    Own one polling task and a current-run immutable snapshot.
+    """
+
+    def __init__(
+        self,
+        config: DeyeConfig,
+        *,
+        client: DeyeClient | None = None,
+        send: Callable[..., Awaitable[object]] | None = None,
+        recipient_ids: tuple[int, ...] = (),
+        grid_presence: Callable[[Reading], bool | None] | None = None,
+        clock: Callable[[], datetime] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        """
+        Configure polling without opening sockets or starting tasks.
+
+        :param config: Independent Deye endpoint settings.
+        :param client: Optional injected reader.
+        :param send: Optional Telegram send callable.
+        :param recipient_ids: Authorized recipients of automatic notices.
+        :param grid_presence: Optional verified physical-grid signal. Leave unset
+            until a signal has been validated on the installed equipment.
+        :param clock: Aware observation clock, defaulting to UTC.
+        :param monotonic: Elapsed-time source for cadence and freshness.
+        :param sleep: Cancellable scheduler wait.
+        """
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._client = (
+            client
+            if client is not None
+            else DeyeClient(
+                config.host,
+                port=config.port,
+                unit_id=config.unit_id,
+                clock=self._clock,
+            )
+        )
+        self._monotonic = monotonic
+        self._sleep = sleep
+        self._send = send
+        self._recipient_ids = recipient_ids
+        self._grid_presence = grid_presence
+        self._planner = InverterPlanner()
+        self._consumption = ConsumptionPlanner(recipient_ids)
+        self._daily = DailyHistory()
+        self._task: asyncio.Task[None] | None = None
+        self._snapshot = InverterSnapshot()
+        self._last_success: float | None = None
+
+    @property
+    def status(self) -> InverterSnapshot:
+        """
+        Check monotonic elapsed time and UTC observation age without I/O.
+
+        :return: One immutable snapshot; grid presence remains unverified.
+        """
+        reading = self._snapshot.reading
+        observation_age = (
+            (
+                self._clock().astimezone(UTC) - reading.observed_at.astimezone(UTC)
+            ).total_seconds()
+            if reading is not None
+            else None
+        )
+        stale = (
+            self._snapshot.failed
+            or self._last_success is None
+            or self._monotonic() - self._last_success >= _FRESHNESS_SECONDS
+            or observation_age is None
+            or not 0 <= observation_age < _FRESHNESS_SECONDS
+            or self._task is None
+            or self._task.done()
+        )
+        return replace(
+            self._snapshot,
+            stale=stale,
+            grid_present=None if stale else self._snapshot.grid_present,
+        )
+
+    @property
+    def periods(self) -> tuple[GridPeriod, ...]:
+        """
+        Return confirmed periods and gaps for this run.
+
+        :return: Immutable spans through the last recorded check.
+        """
+        return self._planner.periods
+
+    def statistics(self, *, yesterday: bool = False) -> DailyStatistics:
+        """
+        Return cached counters and grid observations for one Kyiv date.
+
+        :param yesterday: Select yesterday instead of today.
+        :return: Statistics from the current monitor run.
+        """
+        return self._daily.statistics(
+            self._clock(), yesterday=yesterday, periods=self.periods
+        )
+
+    def start(self) -> None:
+        """
+        Start one polling task, clearing evidence from a previous run.
+        """
+        if self._task is None or self._task.done():
+            self._snapshot = InverterSnapshot()
+            self._last_success = None
+            self._planner = InverterPlanner()
+            self._consumption = ConsumptionPlanner(self._recipient_ids)
+            self._daily = DailyHistory()
+            self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        """
+        Cancel pending work and wait for bounded transport cleanup.
+        """
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                async with asyncio.timeout(_SHUTDOWN_SECONDS):
+                    await self._task
+            except asyncio.CancelledError:
+                pass
+            except TimeoutError:
+                logging.getLogger(LOGGER_NAME).error("Deye shutdown timed out.")
+            finally:
+                self._task = None
+
+    async def _deliver(
+        self,
+        queue: asyncio.Queue[InverterNotice | ConsumptionNotice],
+        send: Callable[..., Awaitable[object]],
+    ) -> None:
+        attempted: set[int] = set()
+        while True:
+            notice = await queue.get()
+            if isinstance(notice, ConsumptionNotice):
+                await self._deliver_consumption(send, notice)
+                continue
+            recipients = self._recipient_ids
+            if (
+                notice.kind == "recovered"
+                and notice.grid_present is None
+                and notice.relay_connected is None
+            ):
+                recipients = tuple(
+                    target for target in recipients if target in attempted
+                )
+            await deliver_many(
+                recipients,
+                partial(self._send_notice, send, notice, attempted),
+            )
+            if notice.kind == "recovered":
+                attempted.clear()
+
+    async def _deliver_consumption(
+        self, send: Callable[..., Awaitable[object]], notice: ConsumptionNotice
+    ) -> None:
+        if notice.normalized_for:
+            await self._deliver_normalization(send, notice)
+            return
+        if self.status.stale or not self._consumption.warning_is_current(
+            notice, elapsed=self._monotonic()
+        ):
+            return
+        attempted: set[int] = set()
+
+        async def _send_if_current(target: int) -> object:
+            snapshot = self.status
+            elapsed = self._monotonic()
+            if (
+                snapshot.stale
+                or snapshot.reading is None
+                or not self._consumption.warning_is_current(notice, elapsed=elapsed)
+            ):
+                if target in attempted:
+                    raise TelegramError(
+                        "The consumption warning expired during delivery."
+                    )
+                return None
+            if target not in attempted and not self._consumption.claim_warning(
+                notice, target, elapsed=elapsed
+            ):
+                return None
+            attempted.add(target)
+            text = format_consumption_notice(notice.channel, snapshot.reading)
+            return await send(target, text=text, parse_mode="HTML")
+
+        await deliver_many(self._recipient_ids, _send_if_current)
+
+    async def _deliver_normalization(
+        self, send: Callable[..., Awaitable[object]], notice: ConsumptionNotice
+    ) -> None:
+        attempted: set[int] = set()
+
+        async def _send_if_current(target: int) -> object:
+            snapshot = self.status
+            reading = snapshot.reading
+            sample_at = self._last_success
+            if (
+                snapshot.stale
+                or reading is None
+                or sample_at is None
+                or not self._consumption.normalization_is_current(
+                    notice, sample_at=sample_at
+                )
+            ):
+                if target in attempted:
+                    raise TelegramError(
+                        "The consumption normalization expired during delivery."
+                    )
+                return None
+            if target not in attempted and not self._consumption.claim_normalization(
+                notice, target, sample_at=sample_at
+            ):
+                return None
+            attempted.add(target)
+            text = format_consumption_notice(notice.channel, reading, normalized=True)
+            return await send(target, text=text, parse_mode="HTML")
+
+        try:
+            await deliver_many(notice.normalized_for, _send_if_current)
+        finally:
+            self._consumption.normalization_finished(notice)
+
+    async def _send_notice(
+        self,
+        send: Callable[..., Awaitable[object]],
+        notice: InverterNotice,
+        attempted: set[int],
+        target: int,
+    ) -> object:
+        if notice.kind == "unavailable":
+            attempted.add(target)
+        elif notice.kind == "recovered" and target not in attempted:
+            notice = replace(
+                notice, kind="grid" if notice.relay_connected is None else "relay"
+            )
+        return await send(
+            target, text=format_inverter_notice(notice), parse_mode="HTML"
+        )
+
+    async def _wait_for_next_read(
+        self,
+        poll_at: float,
+        queue: asyncio.Queue[InverterNotice | ConsumptionNotice] | None,
+    ) -> None:
+        while True:
+            elapsed = self._monotonic()
+            notices = self._planner.due_unavailable(elapsed)
+            if queue is not None:
+                for notice in notices:
+                    queue.put_nowait(notice)
+            delay = poll_at - elapsed
+            now = self._clock()
+            self._daily.observe_clock(now)
+            until_snapshot = self._daily.seconds_until_snapshot(now)
+            if until_snapshot is not None:
+                delay = min(delay, until_snapshot)
+            if delay <= 0:
+                return
+            deadline = self._planner.unavailable_deadline()
+            if deadline is not None:
+                delay = min(delay, deadline - elapsed)
+            await self._sleep(delay)
+
+    async def _read_sample(
+        self, started: float, started_at: datetime
+    ) -> tuple[Reading, datetime, float]:
+        async with asyncio.timeout(_READ_BUDGET_SECONDS):
+            reading = await self._client.read()
+        finished = self._monotonic()
+        checked_at = self._clock().astimezone(UTC)
+        wall_elapsed = (checked_at - started_at).total_seconds()
+        if (
+            not isinstance(reading, Reading)
+            or finished - started > _READ_BUDGET_SECONDS
+            or not 0 <= wall_elapsed <= _READ_BUDGET_SECONDS
+        ):
+            raise DeyeReadError("Invalid or overdue Deye observation.")
+        return reading, checked_at, finished
+
+    def _break_discontinuous_coverage(
+        self, reading: Reading, started_at: datetime, finished: float
+    ) -> None:
+        previous = self._snapshot.reading
+        if previous is None or self._last_success is None:
+            return
+        # UTC is continuous across local DST changes. Compare it with the
+        # monotonic clock to detect corrections even within the freshness window.
+        wall_elapsed = (
+            reading.observed_at.astimezone(UTC) - previous.observed_at.astimezone(UTC)
+        ).total_seconds()
+        elapsed = finished - self._last_success
+        if self.status.stale or (
+            abs(wall_elapsed - elapsed) > _CLOCK_STEP_TOLERANCE_SECONDS
+        ):
+            self._planner.gap(started_at)
+            self._consumption.gap()
+
+    async def _poll(
+        self, started: float
+    ) -> tuple[InverterNotice | ConsumptionNotice, ...]:
+        started_at = self._clock().astimezone(UTC)
+        final_sample = self._daily.begin_check(started_at)
+        reading, checked_at, finished = await self._read_sample(started, started_at)
+        grid_present = (
+            self._grid_presence(reading) if self._grid_presence is not None else None
+        )
+        if not self._daily.record(reading, started_at=started_at, final=final_sample):
+            raise DeyeReadError("Deye read crossed the daily counter boundary.")
+        self._break_discontinuous_coverage(reading, started_at, finished)
+        # A pending read can finish after the unavailability deadline.
+        unavailable = self._planner.due_unavailable(finished)
+        state_notices = self._planner.reading(
+            reading.observed_at,
+            grid_present=grid_present,
+            relay_connected=reading.grid_relay_connected,
+        )
+        consumption_notices = self._consumption.observe(reading, elapsed=finished)
+        self._last_success = finished
+        self._snapshot = InverterSnapshot(
+            reading,
+            checked_at,
+            stale=False,
+            grid_present=self._planner.grid_present,
+        )
+        return (*unavailable, *state_notices, *consumption_notices)
+
+    async def _run(self) -> None:
+        logger = logging.getLogger(LOGGER_NAME)
+        queue: asyncio.Queue[InverterNotice | ConsumptionNotice] = asyncio.Queue()
+        delivery = (
+            asyncio.create_task(self._deliver(queue, self._send))
+            if self._send is not None and self._recipient_ids
+            else None
+        )
+        try:
+            while True:
+                started = self._monotonic()
+                try:
+                    notices = await self._poll(started)
+                except Exception:  # noqa: BLE001 - isolate acquisition from other integrations
+                    self._consumption.gap()
+                    checked_at = self._clock()
+                    notices = self._planner.failure(
+                        checked_at, elapsed=self._monotonic()
+                    )
+                    self._snapshot = replace(
+                        self._snapshot,
+                        checked_at=checked_at,
+                        failed=True,
+                        stale=True,
+                        grid_present=None,
+                    )
+                    logger.warning(
+                        "Deye acquisition failed; current measurements are unavailable."
+                    )
+                if delivery is not None:
+                    for notice in notices:
+                        queue.put_nowait(notice)
+                await self._wait_for_next_read(
+                    started + _POLL_SECONDS, queue if delivery is not None else None
+                )
+        finally:
+            try:
+                if delivery is not None:
+                    delivery.cancel()
+                    await asyncio.gather(delivery, return_exceptions=True)
+                await self._client.close()
+            except Exception:  # noqa: BLE001 - preserve independent shutdown
+                logger.error("Deye transport cleanup failed.")
