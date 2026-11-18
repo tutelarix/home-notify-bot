@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -8,8 +8,17 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
+from app.bot.delivery import DeliveryResult, DeliveryStatus
+from app.bot.yasno_monitor import Monitor
+from app.bot.yasno_status import (
+    format_schedule_overview,
+    format_status,
+    format_status_messages,
+)
 from app.core.config import YasnoConfig
-from app.schedules.monitor import Monitor
+from app.i18n.messages import translate
+
+_MAX_TEXT_LENGTH = 4096
 
 
 @pytest.mark.asyncio
@@ -65,7 +74,13 @@ async def test_monitor_sends_emergency_offline_and_deduplicates_restart(
     config = YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite")
     recipient_ids = (123,)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        monitor = Monitor(config, send, recipient_ids=recipient_ids, client=client)
+        monitor = Monitor(
+            config,
+            send,
+            recipient_ids=recipient_ids,
+            max_text_length=_MAX_TEXT_LENGTH,
+            client=client,
+        )
         initial = monitor.status
         assert initial.days == () and initial.successful_at is None
         monitor.start()
@@ -77,9 +92,13 @@ async def test_monitor_sends_emergency_offline_and_deduplicates_restart(
         assert view.successful_at.year == datetime.now(UTC).year
         assert initial.days == ()
         await monitor.stop()
+        for render in (format_schedule_overview, format_status):
+            text = render(monitor.status, now=view.successful_at)
+            assert translate("overview.emergency_stale") in text
+            assert translate("status.emergency") not in text
         assert not client.is_closed
         assert len(calls) == 1
-        assert "екстрені" in calls[0][1]
+        assert "екстрені" in calls[0][1].casefold()
 
 
 @pytest.mark.asyncio
@@ -96,6 +115,7 @@ async def test_history_failure_preserves_event_loop_and_sends_nothing(
             YasnoConfig("Fictional Street", "7", path),
             send,
             recipient_ids=(123,),
+            max_text_length=_MAX_TEXT_LENGTH,
             client=client,
         )
         monitor.start()
@@ -128,6 +148,7 @@ async def test_source_failure_and_unexpected_failure_remain_distinct(
             YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             send,
             recipient_ids=(123,),
+            max_text_length=_MAX_TEXT_LENGTH,
             client=client,
         )
         monitor.start()
@@ -159,7 +180,7 @@ async def test_tomorrow_revision_survives_restart_without_schedule_cache(
     now = datetime(2026, 11, 16, 12, tzinfo=UTC)
     clock = Mock()
     clock.now.return_value = now
-    monkeypatch.setattr("app.schedules.monitor.datetime", clock)
+    monkeypatch.setattr("app.bot.yasno_monitor.datetime", clock)
     calls: list[tuple[int, str]] = []
     hour = 8
     revision = 0
@@ -218,7 +239,13 @@ async def test_tomorrow_revision_survives_restart_without_schedule_cache(
         for revision in range(3):
             if revision and changed:
                 hour = 10
-            monitor = Monitor(config, _send, recipient_ids=recipient_ids, client=client)
+            monitor = Monitor(
+                config,
+                _send,
+                recipient_ids=recipient_ids,
+                max_text_length=_MAX_TEXT_LENGTH,
+                client=client,
+            )
             assert monitor.status.days == ()
             monitor.start()
             try:
@@ -246,11 +273,11 @@ async def test_group_transition_delivers_one_combined_schedule(
     from unittest.mock import Mock, PropertyMock
 
     from app.i18n.messages import translate
-    from app.schedules.planner import Planner
+    from app.schedules.yasno_planner import Planner
 
     clock = Mock()
     clock.now.return_value = datetime(2026, 11, 16, 12, tzinfo=UTC)
-    monkeypatch.setattr("app.schedules.monitor.datetime", clock)
+    monkeypatch.setattr("app.bot.yasno_monitor.datetime", clock)
     monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
     cycles = 0
     calls: list[tuple[int, str]] = []
@@ -309,6 +336,7 @@ async def test_group_transition_delivers_one_combined_schedule(
             YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             _send,
             recipient_ids=(123, 456),
+            max_text_length=_MAX_TEXT_LENGTH,
             client=client,
         )
         monitor.start()
@@ -341,14 +369,14 @@ async def test_group_changes_preserve_new_emergency_notification(
     from unittest.mock import Mock, PropertyMock
 
     from app.i18n.messages import translate
-    from app.schedules.planner import Planner
     from app.schedules.yasno import Snapshot, YasnoClient
     from app.schedules.yasno_models import DaySchedule, ScheduleStatus
+    from app.schedules.yasno_planner import Planner
 
     now = datetime(2026, 11, 16, 12, tzinfo=UTC)
     clock = Mock()
     clock.now.return_value = now
-    monkeypatch.setattr("app.schedules.monitor.datetime", clock)
+    monkeypatch.setattr("app.bot.yasno_monitor.datetime", clock)
     monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
     sequence = [
         ("2.1", "EmergencyShutdowns"),
@@ -388,6 +416,7 @@ async def test_group_changes_preserve_new_emergency_notification(
             YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             _send,
             recipient_ids=(123, 456),
+            max_text_length=_MAX_TEXT_LENGTH,
             client=client,
         )
         monitor.start()
@@ -403,6 +432,7 @@ async def test_group_changes_preserve_new_emergency_notification(
             YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             _send,
             recipient_ids=(123, 456),
+            max_text_length=_MAX_TEXT_LENGTH,
             client=client,
         )
         assert restarted.status.days == ()
@@ -436,12 +466,11 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
     import hashlib
     from unittest.mock import Mock, PropertyMock
 
-    from app.bot.delivery import DeliveryResult, DeliveryStatus
+    from app.bot.yasno_history import History
     from app.i18n.messages import translate
-    from app.schedules.history import History
-    from app.schedules.planner import Planner
     from app.schedules.yasno import Snapshot, YasnoClient
     from app.schedules.yasno_models import DaySchedule, ScheduleStatus
+    from app.schedules.yasno_planner import Planner
 
     path = tmp_path / "history.sqlite"
     scope = hashlib.sha256(b"Fictional Street:7").hexdigest()
@@ -459,7 +488,7 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
     initial = datetime(2026, 11, 16, 12, tzinfo=UTC)
     clock = Mock()
     clock.now.return_value = initial
-    monkeypatch.setattr("app.schedules.monitor.datetime", clock)
+    monkeypatch.setattr("app.bot.yasno_monitor.datetime", clock)
     monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
     count = 0
     calls: list[tuple[int, str]] = []
@@ -490,7 +519,13 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(500))
     ) as client:
-        monitor = Monitor(config, _send, recipient_ids=recipient_ids, client=client)
+        monitor = Monitor(
+            config,
+            _send,
+            recipient_ids=recipient_ids,
+            max_text_length=_MAX_TEXT_LENGTH,
+            client=client,
+        )
         monitor.start()
         try:
             async with asyncio.timeout(10):
@@ -500,7 +535,13 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
                 await asyncio.sleep(0)
         finally:
             await monitor.stop()
-        restarted = Monitor(config, _send, recipient_ids=recipient_ids, client=client)
+        restarted = Monitor(
+            config,
+            _send,
+            recipient_ids=recipient_ids,
+            max_text_length=_MAX_TEXT_LENGTH,
+            client=client,
+        )
         assert restarted.status.days == ()
         restarted.start()
         try:
@@ -523,15 +564,17 @@ async def _run_notification_sequence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     sequence: Sequence[tuple[datetime, object]],
+    *,
+    reject: Callable[[int, str], bool] | None = None,
 ) -> tuple[list[tuple[int, str]], object]:
     from unittest.mock import Mock, PropertyMock
 
-    from app.schedules.planner import Planner
     from app.schedules.yasno import YasnoClient
+    from app.schedules.yasno_planner import Planner
 
     clock = Mock()
     clock.now.return_value = sequence[0][0]
-    monkeypatch.setattr("app.schedules.monitor.datetime", clock)
+    monkeypatch.setattr("app.bot.yasno_monitor.datetime", clock)
     monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
     count = 0
     calls: list[tuple[int, str]] = []
@@ -541,13 +584,29 @@ async def _run_notification_sequence(
         stamp, evidence = sequence[min(count, len(sequence) - 1)]
         count += 1
         clock.now.return_value = stamp
+        if isinstance(evidence, Exception):
+            raise evidence
         return evidence
 
-    async def _send(recipient: int, *, text: str, parse_mode: str) -> object:
+    async def _send(recipient: int, *, text: str, parse_mode: str) -> DeliveryResult:
         assert parse_mode == "HTML"
         calls.append((recipient, text))
-        return object()
+        status = (
+            DeliveryStatus.REJECTED
+            if reject is not None and reject(recipient, text)
+            else DeliveryStatus.CONFIRMED
+        )
+        return DeliveryResult(status, attempts=1)
 
+    async def _simulate_delivery(
+        send: Callable[[], Awaitable[object]],
+    ) -> DeliveryResult:
+        result = await send()
+        assert isinstance(result, DeliveryResult)
+        return result
+
+    if reject is not None:
+        monkeypatch.setattr("app.bot.delivery.deliver", _simulate_delivery)
     monkeypatch.setattr(YasnoClient, "fetch", AsyncMock(side_effect=_fetch))
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(500))
@@ -556,6 +615,7 @@ async def _run_notification_sequence(
             YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite"),
             _send,
             recipient_ids=(123, 456),
+            max_text_length=_MAX_TEXT_LENGTH,
             client=client,
         )
         monitor.start()
@@ -568,9 +628,150 @@ async def _run_notification_sequence(
                     await asyncio.sleep(0.01)
                 await asyncio.sleep(0)
                 await asyncio.sleep(0)
+            status = monitor.status
         finally:
             await monitor.stop()
-    return calls, monitor.status
+    return calls, status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_second", [False, True])
+async def test_dense_group_change_delivers_and_records_each_date_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reject_second: bool
+) -> None:
+    import hashlib
+    import json
+    from xml.etree.ElementTree import fromstring
+
+    from app.bot.yasno_formatting import format_day_heading, format_intervals
+    from app.bot.yasno_history import History
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, ScheduleStatus, decode_day
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    midnight = datetime(2026, 11, 17, tzinfo=ZoneInfo("Europe/Kyiv"))
+    slots = [
+        {
+            "start": offset,
+            "end": offset + 15,
+            "type": "Definite" if offset % 30 == 0 else "NotPlanned",
+        }
+        for offset in range(0, 24 * 60, 15)
+    ]
+    today, tomorrow = (
+        decode_day(
+            {"date": start.isoformat(), "status": "ScheduleApplies", "slots": slots},
+            start.date(),
+        )
+        for start in (midnight, midnight + timedelta(days=1))
+    )
+    initial = midnight.replace(hour=6)
+    changed = initial + timedelta(minutes=1)
+    no_outages = DaySchedule(today.day, ScheduleStatus.NO_OUTAGES, ())
+    waiting = DaySchedule(tomorrow.day, ScheduleStatus.WAITING, ())
+    first = Snapshot("2.1", initial, initial, no_outages, waiting, ())
+    new = Snapshot("3.1", changed, changed, today, tomorrow, ())
+    sequence = [(initial, first), (changed, new), (changed + timedelta(minutes=1), new)]
+    today_heading = format_day_heading(today.day, today=today.day)
+    tomorrow_heading = format_day_heading(tomorrow.day, today=today.day)
+    title = translate("schedule.group_changed").splitlines()[0].format(group="3.1")
+    calls, _ = await _run_notification_sequence(
+        tmp_path,
+        monkeypatch,
+        sequence,
+        reject=lambda recipient, text: (
+            reject_second and recipient == 456 and tomorrow_heading in text
+        ),
+    )
+
+    for recipient in (123, 456):
+        pages = [
+            text
+            for target, text in calls
+            if target == recipient
+            and (today_heading in text or tomorrow_heading in text)
+        ]
+        assert len(pages) == 2
+        for page, heading, day in zip(
+            pages, (today_heading, tomorrow_heading), (today, tomorrow), strict=True
+        ):
+            assert heading in page
+            assert translate("status.location").format(group="3.1") in page
+            root = fromstring(f"<message>{page}</message>")
+            visible = "".join(root.itertext())
+            assert 0 < len(visible) <= _MAX_TEXT_LENGTH
+            assert [
+                line for line in visible.splitlines() if line.startswith("    ")
+            ] == format_intervals(day, after=changed).splitlines()
+        assert title in pages[0]
+
+    scope = hashlib.sha256(b"Fictional Street:7").hexdigest()
+    with History(tmp_path / "history.sqlite") as history:
+        marker = history.marker(f"{scope}:change:{today.day}")
+        assert marker is not None
+        _, identity = json.loads(marker)
+        for recipient in (123, 456):
+            assert history.outcome(identity, recipient) == "confirmed"
+            expected = "rejected" if reject_second and recipient == 456 else "confirmed"
+            assert history.outcome(f"{identity}:part:2", recipient) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_day", ["today", "tomorrow"])
+@pytest.mark.parametrize("followed_by_failure", [False, True])
+async def test_detailed_schedule_tracks_freshness_per_day_after_partial_refresh(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_day: str,
+    followed_by_failure: bool,
+) -> None:
+    from app.bot.yasno_status import StatusSnapshot
+    from app.schedules.yasno import Snapshot, SourceError
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    initial = datetime(2026, 11, 17, 13, tzinfo=ZoneInfo("Europe/Kyiv"))
+    checked = initial + timedelta(minutes=1)
+    tomorrow = initial + timedelta(days=1)
+
+    def _day(stamp: datetime, hour: int) -> DaySchedule:
+        start = stamp.replace(hour=hour)
+        return DaySchedule(
+            stamp.date(),
+            ScheduleStatus.APPLIES,
+            (Interval(start, start + timedelta(hours=1)),),
+        )
+
+    initial_response = Snapshot(
+        "2.1", initial, initial, _day(initial, 16), _day(tomorrow, 8), ()
+    )
+    partial = Snapshot(
+        "2.1",
+        checked,
+        checked,
+        _day(initial, 17) if invalid_day == "tomorrow" else None,
+        _day(tomorrow, 9) if invalid_day == "today" else None,
+        (invalid_day,),
+    )
+    sequence: list[tuple[datetime, object]] = [
+        (initial, initial_response),
+        (checked, partial),
+    ]
+    if followed_by_failure:
+        sequence.append((checked + timedelta(minutes=1), SourceError("network")))
+    _, view = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+    assert isinstance(view, StatusSnapshot)
+    (text,) = format_status_messages(
+        view, now=sequence[-1][0], max_text_length=_MAX_TEXT_LENGTH
+    )
+    assert translate("status.check_failed") in text
+    today_text, tomorrow_text = text.split("🗓", 1)
+    for day, section in (("today", today_text), ("tomorrow", tomorrow_text)):
+        stale = followed_by_failure or day == invalid_day
+        assert (translate("schedule.stale") in section) is stale
+        assert (translate("schedule.basis") in section) is not stale
+    assert ("17:00–18:00" if invalid_day == "tomorrow" else "16:00–17:00") in today_text
+    assert ("09:00–10:00" if invalid_day == "today" else "08:00–09:00") in tomorrow_text
 
 
 @pytest.mark.asyncio
@@ -671,8 +872,12 @@ async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
     monkeypatch: pytest.MonkeyPatch,
     emergency: bool,
 ) -> None:
+    from app.bot.yasno_status import (
+        StatusSnapshot,
+        format_schedule_overview,
+        format_status,
+    )
     from app.i18n.messages import translate
-    from app.schedules.status import StatusSnapshot, format_status
     from app.schedules.yasno import Snapshot
     from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
@@ -703,6 +908,10 @@ async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
     assert isinstance(view, StatusSnapshot)
     assert view.failed and view.emergency is emergency
     assert view.successful_at == initial
+    if emergency:
+        overview = format_schedule_overview(view, now=sequence[-1][0])
+        assert translate("status.emergency") not in overview
+        assert translate("overview.emergency_stale") in overview
     text = format_status(view, now=sequence[-1][0])
     assert (
         translate("status.tomorrow").format(
@@ -718,3 +927,158 @@ async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
         assert "08:00–10:00" in texts[-2]
         assert "10:00–12:00" in texts[-1]
         assert "17.11.2026" in texts[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("emergency", [False, True])
+async def test_overview_distinguishes_partial_yasno_response_from_transport_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    emergency: bool,
+) -> None:
+    from app.bot.yasno_status import StatusSnapshot, format_schedule_overview
+    from app.i18n.messages import translate
+    from app.schedules.yasno import Snapshot, SourceError
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    now = datetime(2026, 11, 16, 8, tzinfo=ZoneInfo("Europe/Kyiv"))
+    interval = Interval(now.replace(hour=9), now.replace(hour=11))
+    tomorrow = DaySchedule(now.date() + timedelta(days=1), ScheduleStatus.WAITING, ())
+    today = DaySchedule(
+        now.date(),
+        ScheduleStatus.EMERGENCY if emergency else ScheduleStatus.APPLIES,
+        () if emergency else (interval,),
+    )
+    partial = Snapshot("2.1", now, now, today, None, ("tomorrow",))
+    following = now + timedelta(minutes=1)
+    sequence: list[tuple[datetime, object]] = [
+        (now, partial),
+    ]
+    if emergency:
+        sequence = [
+            (now, Snapshot("2.1", now, now, today, tomorrow, ())),
+            (following, SourceError("network", resolved_group="2.1")),
+        ]
+    _, view = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+    assert isinstance(view, StatusSnapshot)
+    overview = format_schedule_overview(view, now=sequence[-1][0])
+    assert translate("status.check_failed") in overview
+    if emergency:
+        assert view.emergency
+        assert overview.splitlines()[:2] == [
+            translate("status.location").format(group="2.1"),
+            translate("status.check_failed"),
+        ]
+        assert translate("status.emergency") not in overview
+        assert translate("overview.emergency_stale") in overview
+    else:
+        assert translate("overview.next.outage").format(time="09:00") in overview
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tomorrow_published", [False, True])
+async def test_resumption_delivers_detailed_schedule_once_per_recipient(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tomorrow_published: bool
+) -> None:
+    from app.i18n.messages import translate
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    initial = datetime(2026, 11, 17, 9, tzinfo=ZoneInfo("Europe/Kyiv"))
+    resumed = initial + timedelta(minutes=1)
+    next_day = initial + timedelta(days=1)
+    emergency = DaySchedule(initial.date(), ScheduleStatus.EMERGENCY, ())
+    current = DaySchedule(
+        initial.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(initial.replace(hour=13), initial.replace(hour=18)),),
+    )
+    waiting = DaySchedule(next_day.date(), ScheduleStatus.WAITING, ())
+    tomorrow = (
+        DaySchedule(
+            next_day.date(),
+            ScheduleStatus.APPLIES,
+            (Interval(next_day.replace(hour=10), next_day.replace(hour=12)),),
+        )
+        if tomorrow_published
+        else waiting
+    )
+    sequence = [
+        (initial, Snapshot("49.1", initial, initial, emergency, waiting, ())),
+        (resumed, Snapshot("49.1", resumed, resumed, current, tomorrow, ())),
+    ]
+    calls, _ = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+    location = translate("status.location").format(group="49.1")
+    for recipient in (123, 456):
+        texts = [text for target, text in calls if target == recipient]
+        assert len(texts) == 2
+        assert texts[0] == location + "\n" + translate("schedule.emergency")
+        text = texts[1]
+        assert text.startswith(location + "\n" + translate("schedule.resumed") + "\n\n")
+        assert "17.11.2026" in text
+        assert "💡 00:00–13:00" in text
+        assert "▪️ 13:00–18:00" in text
+        assert "💡 18:00–00:00" in text
+        assert ("18.11.2026" in text) is tomorrow_published
+        assert ("▪️ 10:00–12:00" in text) is tomorrow_published
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("today_slot_minutes", [15, 5])
+async def test_resumption_delivers_dense_tomorrow_schedule_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, today_slot_minutes: int
+) -> None:
+    from xml.etree.ElementTree import fromstring
+
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, ScheduleStatus, decode_day
+
+    midnight = datetime(2026, 11, 17, tzinfo=ZoneInfo("Europe/Kyiv"))
+    tomorrow_start = midnight + timedelta(days=1)
+
+    def _dense_day(start: datetime, minutes: int) -> DaySchedule:
+        slots = [
+            {
+                "start": offset,
+                "end": offset + minutes,
+                "type": "Definite" if offset % (2 * minutes) == 0 else "NotPlanned",
+            }
+            for offset in range(0, 24 * 60, minutes)
+        ]
+        return decode_day(
+            {"date": start.isoformat(), "status": "ScheduleApplies", "slots": slots},
+            start.date(),
+        )
+
+    today = _dense_day(midnight, today_slot_minutes)
+    tomorrow = _dense_day(tomorrow_start, 15)
+    initial = midnight + timedelta(hours=9)
+    resumed = initial + timedelta(minutes=1)
+    unchanged = resumed + timedelta(minutes=1)
+    emergency = DaySchedule(today.day, ScheduleStatus.EMERGENCY, ())
+    waiting = DaySchedule(tomorrow.day, ScheduleStatus.WAITING, ())
+    recovery = Snapshot("49.1", resumed, resumed, today, tomorrow, ())
+    sequence = [
+        (initial, Snapshot("49.1", initial, initial, emergency, waiting, ())),
+        (resumed, recovery),
+        (unchanged, recovery),
+    ]
+    calls, _ = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+
+    for recipient in (123, 456):
+        texts = [text for target, text in calls if target == recipient]
+        assert all(
+            len("".join(fromstring(f"<message>{text}</message>").itertext()))
+            <= _MAX_TEXT_LENGTH
+            for text in texts
+        )
+        resumed_messages = [
+            text for text in texts if translate("schedule.resumed") in text
+        ]
+        assert len(resumed_messages) == 1
+        assert ("17.11.2026" in resumed_messages[0]) is (today_slot_minutes == 15)
+        assert "18.11.2026" not in resumed_messages[0]
+        tomorrow_messages = [text for text in texts if "18.11.2026" in text]
+        assert len(tomorrow_messages) == 1
+        assert "▪️ 00:00–00:15" in tomorrow_messages[0]
+        assert "💡 23:45–00:00" in tomorrow_messages[0]

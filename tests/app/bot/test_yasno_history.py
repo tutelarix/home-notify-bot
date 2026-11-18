@@ -1,7 +1,11 @@
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.bot.delivery import DeliveryResult, DeliveryStatus
-from app.schedules.history import History
+from app.bot.yasno_history import History
+from app.schedules.yasno import Snapshot
+from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+from app.schedules.yasno_planner import Planner
 
 
 def test_claim_survives_restart_and_is_per_recipient(tmp_path: Path) -> None:
@@ -16,6 +20,30 @@ def test_claim_survives_restart_and_is_per_recipient(tmp_path: Path) -> None:
         assert not history.claim("interrupted", 123)
         assert history.claim("event", 456)
         assert history.outcome("interrupted", 123) == "unconfirmed"
+
+
+def test_restart_uses_fresh_schedule_but_history_prevents_duplicate(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 11, 16, 10, tzinfo=UTC)
+    span = Interval(now + timedelta(hours=1), now + timedelta(hours=2))
+    today = DaySchedule(now.date(), ScheduleStatus.APPLIES, (span,))
+    snapshot = Snapshot("2.1", now, now, today, None, ())
+    deadline = now + timedelta(minutes=30)
+    path = tmp_path / "history.sqlite"
+    first = Planner("fictional-household")
+    first.update(snapshot, now=now)
+    notification = first.due(now=deadline)[0]
+    with History(path) as history:
+        assert history.claim(notification.identity, 123)
+
+    restarted = Planner("fictional-household")
+    assert restarted.due(now=deadline) == ()
+    restarted.update(snapshot, now=deadline)
+    notification = restarted.due(now=deadline)[0]
+    with History(path) as history:
+        assert not history.claim(notification.identity, 123)
+        assert history.claim(notification.identity, 456)
 
 
 def test_corrupted_or_unwritable_storage_fails_closed(tmp_path: Path) -> None:

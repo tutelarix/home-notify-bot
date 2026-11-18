@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from _fixtures import bot_app as _bot_app  # noqa: F401 - register pytest fixture
 from telegram import Update
+from telegram.constants import MessageLimit
 from telegram.error import TimedOut
 from test_handlers import make_update
 
@@ -291,7 +292,7 @@ async def test_commands_remain_available_with_monitor_and_stop_closes_work(
 ) -> None:
     import httpx
 
-    from app.schedules.monitor import Monitor
+    from app.bot.yasno_monitor import Monitor
 
     app, calls, _ = bot_app
     monkeypatch.setattr(asyncio, "sleep", _REAL_SLEEP)
@@ -304,7 +305,11 @@ async def test_commands_remain_available_with_monitor_and_stop_closes_work(
     config = YasnoConfig("Fictional Street", "7", tmp_path / "history.sqlite")
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         app.bot_data["schedule_monitor"] = Monitor(
-            config, app.bot.send_message, recipient_ids=(123,), client=client
+            config,
+            app.bot.send_message,
+            recipient_ids=(123,),
+            max_text_length=MessageLimit.MAX_TEXT_LENGTH,
+            client=client,
         )
         await app.start()
         await app.process_update(make_update(app, "/status"))
@@ -314,9 +319,7 @@ async def test_commands_remain_available_with_monitor_and_stop_closes_work(
         assert not client.is_closed
     assert source_calls
     assert len(calls) == 1
-    assert calls[0]["text"].startswith(
-        translate("status.location").format(group=translate("status.group_unknown"))
-    )
+    assert calls[0]["text"] == translate("status.fresh_waiting")
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -341,7 +344,10 @@ def test_optional_yasno_monitor_receives_source_config(
     app = build_application(config)
     if enabled:
         factory.assert_called_once_with(
-            config.yasno, app.bot.send_message, recipient_ids=(123, 456)
+            config.yasno,
+            app.bot.send_message,
+            recipient_ids=(123, 456),
+            max_text_length=MessageLimit.MAX_TEXT_LENGTH,
         )
         assert app.bot_data["schedule_monitor"] is factory.return_value
     else:

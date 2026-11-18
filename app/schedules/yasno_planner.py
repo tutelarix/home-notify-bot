@@ -295,13 +295,33 @@ class Planner:
         if group_changed:
             messages.append(self._group_summary(current, tomorrow, now, snapshot.group))
         elif transition:
-            messages.append(
-                self._notification(
-                    transition,
-                    f"{snapshot.group}:{today}:{snapshot.updated_at.isoformat()}",
-                    group=snapshot.group,
-                )
+            message = self._notification(
+                transition,
+                f"{snapshot.group}:{today}:{snapshot.updated_at.isoformat()}",
+                group=snapshot.group,
             )
+            if transition == "schedule.resumed":
+                message = replace(message, days=(current,))
+                if (
+                    tomorrow is not None
+                    and tomorrow.day == today + timedelta(days=1)
+                    and tomorrow.status
+                    in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
+                ):
+                    published = self._summary(
+                        "schedule.tomorrow", tomorrow, now, snapshot.group
+                    )
+                    message = replace(
+                        message,
+                        days=(current, tomorrow),
+                        values={
+                            **message.values,
+                            "tomorrow_date": published.values["date"],
+                            "tomorrow_revision": published.values["revision"],
+                            "tomorrow_status": tomorrow.status.value,
+                        },
+                    )
+            messages.append(message)
         elif (
             old_day is not None
             and old_signatures.get(today) != _signature(current, now)

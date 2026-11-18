@@ -1,5 +1,6 @@
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -7,8 +8,9 @@ from _fixtures import bot_app as _bot_app  # noqa: F401 - register pytest fixtur
 from telegram import Update
 from telegram.error import TimedOut
 
+from app.bot.yasno_status import StatusSnapshot
+from app.core.config import Config
 from app.i18n.messages import translate
-from app.schedules.status import StatusSnapshot
 
 
 def make_update(
@@ -136,7 +138,7 @@ async def test_ten_recipients_have_independent_results(bot_app: Any) -> None:
         "midnight",
     ],
 )
-async def test_status_reads_monitor_snapshot_without_fetching(
+async def test_power_schedule_reads_monitor_snapshot_without_fetching(
     bot_app: Any, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     from dataclasses import replace
@@ -144,7 +146,7 @@ async def test_status_reads_monitor_snapshot_without_fetching(
     from unittest.mock import Mock, PropertyMock
     from zoneinfo import ZoneInfo
 
-    from app.schedules.monitor import Monitor
+    from app.bot.yasno_monitor import Monitor
     from app.schedules.yasno import YasnoClient
     from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
@@ -191,14 +193,14 @@ async def test_status_reads_monitor_snapshot_without_fetching(
         now += timedelta(days=1)
     clock = Mock()
     clock.now.return_value = now
-    monkeypatch.setattr("app.schedules.handlers.datetime", clock)
-    fetch = Mock(side_effect=AssertionError("Status must not fetch"))
+    monkeypatch.setattr("app.bot.yasno_handlers.datetime", clock)
+    fetch = Mock(side_effect=AssertionError("Schedule command must not fetch"))
     monkeypatch.setattr(YasnoClient, "fetch", fetch)
     monitor = Mock(spec=Monitor)
     type(monitor).status = PropertyMock(return_value=view)
     app.bot_data["schedule_monitor"] = monitor
     for _ in range(2):
-        await app.process_update(make_update(app, "/status"))
+        await app.process_update(make_update(app, "/power_schedule"))
     fetch.assert_not_called()
     monitor.start.assert_not_called()
     assert len(calls) == 2
@@ -215,7 +217,8 @@ async def test_status_reads_monitor_snapshot_without_fetching(
             )
             not in text
         )
-        assert translate("status.next.restoration").format(time="13:00") in text
+        next_event = translate("status.next.restoration").format(time="13:00")
+        assert (next_event in text) is (mode == "normal")
         assert "16.11.2026 о 12:40" in text
     if mode == "failed":
         assert translate("status.check_failed") in text
@@ -252,3 +255,86 @@ async def test_status_reads_monitor_snapshot_without_fetching(
             in text
         )
         assert "08:00–13:00" not in text and "⏭" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("day_count", "minutes"), [(2, 15), (1, 5)])
+async def test_power_schedule_sends_long_days_as_valid_ordered_html(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch, day_count: int, minutes: int
+) -> None:
+    from datetime import timedelta
+    from unittest.mock import Mock
+    from xml.etree.ElementTree import fromstring
+    from zoneinfo import ZoneInfo
+
+    from app.bot.yasno_formatting import format_intervals
+    from app.bot.yasno_monitor import Monitor
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    app, calls, _ = bot_app
+    now = datetime(2026, 11, 16, tzinfo=ZoneInfo("Europe/Kyiv"))
+    days = []
+    for index in range(day_count):
+        midnight = now + timedelta(days=index)
+        spans = tuple(
+            Interval(
+                midnight + timedelta(minutes=offset),
+                midnight + timedelta(minutes=offset + minutes),
+            )
+            for offset in range(0, 24 * 60, 2 * minutes)
+        )
+        days.append(DaySchedule(midnight.date(), ScheduleStatus.APPLIES, spans))
+    clock = Mock()
+    clock.now.return_value = now
+    monkeypatch.setattr("app.bot.yasno_handlers.datetime", clock)
+    monitor = Mock(spec=Monitor)
+    monitor.status = StatusSnapshot("2<&1", tuple(days), now, now)
+    app.bot_data["schedule_monitor"] = monitor
+
+    await app.process_update(make_update(app, "/power_schedule"))
+
+    assert len(calls) == 2
+    intervals: list[str] = []
+    for index, call in enumerate(calls):
+        assert int(call["chat_id"]) == 123 and call["parse_mode"] == "HTML"
+        root = fromstring(f"<message>{call['text']}</message>")
+        rendered = "".join(root.itertext())
+        assert 0 < len(rendered) <= 4096
+        day = days[index] if day_count == 2 else days[0]
+        assert day.day.strftime("%d.%m.%Y") in rendered
+        intervals.extend(
+            line for line in rendered.splitlines() if line.startswith("    ")
+        )
+    assert intervals == [
+        row for day in days for row in format_intervals(day).splitlines()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_power_schedule_without_yasno_reports_configuration(bot_app: Any) -> None:
+    app, calls, _ = bot_app
+    await app.process_update(make_update(app, "/power_schedule"))
+    assert len(calls) == 1
+    assert calls[0]["text"] == translate("schedule.not_configured")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bot_app",
+    [
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            "Fictional Street",
+            "7",
+            Path("history.sqlite"),
+        )
+    ],
+    indirect=True,
+)
+async def test_start_lists_schedule_for_configured_address(bot_app: Any) -> None:
+    app, calls, _ = bot_app
+    await app.process_update(make_update(app, "/start"))
+    assert len(calls) == 1
+    assert translate("commands.start.power_schedule") in calls[0]["text"]
+    assert translate("commands.start.inverter") not in calls[0]["text"]

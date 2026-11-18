@@ -8,19 +8,23 @@ import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from zoneinfo import ZoneInfo
 
 import httpx
 
 from app.bot.delivery import deliver_many
+from app.bot.yasno_formatting import (
+    format_group_change_pages,
+    format_notification,
+    message_text_length,
+)
+from app.bot.yasno_history import History
+from app.bot.yasno_status import StatusSnapshot
 from app.core.config import YasnoConfig
-from app.schedules.formatting import format_notification
-from app.schedules.history import History
-from app.schedules.planner import Notification, Planner
-from app.schedules.status import StatusSnapshot
 from app.schedules.yasno import Address, Snapshot, SourceError, YasnoClient
+from app.schedules.yasno_planner import Notification, Planner
 from app.utils.logging import LOGGER_NAME
 
 _TICK_SECONDS = 1
@@ -45,18 +49,21 @@ class Monitor:
         send: Callable[..., Awaitable[object]],
         *,
         recipient_ids: tuple[int, ...],
+        max_text_length: int,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         """
         Configure resources without opening files or making network requests.
 
         :param config: Validated schedule-source configuration.
-        :param send: Telegram message sender.
+        :param send: Notification sender.
         :param recipient_ids: Independently configured notification recipients.
+        :param max_text_length: Maximum visible characters accepted by the sender.
         :param client: Optional externally owned HTTP client for offline tests.
         """
         self._config = config
         self._recipient_ids = recipient_ids
+        self._max_text_length = max_text_length
         self._send = send
         self._client = client
         self._owns_client = client is None
@@ -99,6 +106,7 @@ class Monitor:
             except asyncio.CancelledError, TimeoutError:
                 pass
             self._task = None
+            self._status = replace(self._status, unavailable=True)
 
     async def _deliver(self, messages: tuple[Notification, ...]) -> None:
         history = self._history
@@ -131,7 +139,26 @@ class Monitor:
                     if message.key == "schedule.group_changed"
                     else message.values["revision"],
                 )
-            covered = message.covers
+            text = (
+                format_notification(message)
+                if message.key in ("schedule.group_changed", "schedule.resumed")
+                else None
+            )
+            includes_tomorrow = message.values.get("tomorrow_status") in (
+                "ScheduleApplies",
+                "NoOutages",
+            )
+            if (
+                message.key == "schedule.resumed"
+                and text is not None
+                and message_text_length(text) > self._max_text_length
+            ):
+                # Leave tomorrow's own notification eligible for delivery.
+                includes_tomorrow = False
+                text = format_notification(replace(message, days=message.days[:1]))
+                if message_text_length(text) > self._max_text_length:
+                    text = format_notification(replace(message, days=()))
+            state_covers: tuple[str, ...] = ()
             if message.key == "schedule.group_changed":
                 state_key = _STATE_NOTIFICATION_KEYS.get(message.values["today_status"])
                 if state_key is not None:
@@ -140,28 +167,62 @@ class Monitor:
                     ) or history.notification_identity(
                         scope + ":state", state_key + ":" + message.values["group"]
                     )
-                    covered += (state_identity,)
-            if message.key == "schedule.group_changed" and message.values[
-                "tomorrow_status"
-            ] in ("ScheduleApplies", "NoOutages"):
+                    state_covers = (state_identity,)
+            tomorrow_covers: tuple[str, ...] = ()
+            if includes_tomorrow and message.key in (
+                "schedule.group_changed",
+                "schedule.resumed",
+            ):
                 tomorrow_identity = history.notification_identity(
                     scope + ":change:" + message.values["tomorrow_date"],
                     message.values["tomorrow_revision"],
                 )
-                covered += (tomorrow_identity,)
-            recipients = tuple(
-                recipient
-                for recipient in self._recipient_ids
-                if history.claim(identity, recipient, covers=covered)
-            )
-            if not recipients:
+                tomorrow_covers = (tomorrow_identity,)
+            if (
+                message.key == "schedule.group_changed"
+                and text is not None
+                and message_text_length(text) > self._max_text_length
+            ):
+                today_pages, tomorrow_pages = format_group_change_pages(
+                    message, max_text_length=self._max_text_length
+                )
+                pages = today_pages + tomorrow_pages
+                for number, page in enumerate(pages, start=1):
+                    part = identity if number == 1 else f"{identity}:part:{number}"
+                    covers = state_covers if number == 1 else ()
+                    if number == len(pages):
+                        covers += tomorrow_covers
+                    await self._deliver_part(history, part, page, covers=covers)
                 continue
-            text = format_notification(message)
-            results = await deliver_many(
-                recipients, partial(self._send, text=text, parse_mode="HTML")
+            await self._deliver_part(
+                history,
+                identity,
+                text if text is not None else partial(format_notification, message),
+                covers=message.covers + state_covers + tomorrow_covers,
             )
-            for recipient, result in results.items():
-                history.finish(identity, recipient, result)
+
+    async def _deliver_part(
+        self,
+        history: History,
+        identity: str,
+        text: str | Callable[[], str],
+        *,
+        covers: tuple[str, ...],
+    ) -> None:
+        recipients = tuple(
+            recipient
+            for recipient in self._recipient_ids
+            if history.claim(identity, recipient, covers=covers)
+        )
+        if not recipients:
+            return
+        if callable(text):
+            text = text()
+        results = await deliver_many(
+            recipients, partial(self._send, text=text, parse_mode="HTML")
+        )
+        for recipient, result in results.items():
+            history.finish(identity, recipient, result)
 
     async def _dispatch(self, messages: tuple[Notification, ...]) -> None:
         try:
@@ -188,12 +249,10 @@ class Monitor:
     def _publish_status(
         self, snapshot: Snapshot, now: datetime, *, current_valid: bool
     ) -> None:
+        today = now.astimezone(ZoneInfo("Europe/Kyiv")).date()
+        tomorrow = today + timedelta(days=1)
         prior_days = (
-            {
-                day.day: day
-                for day in self._status.days
-                if day.day >= now.astimezone(ZoneInfo("Europe/Kyiv")).date()
-            }
+            {day.day: day for day in self._status.days if day.day >= today}
             if self._status.group == snapshot.group
             else {}
         )
@@ -207,8 +266,16 @@ class Monitor:
             successful_at=now
             if not snapshot.issues and current_valid
             else self._status.successful_at,
-            failed=bool(snapshot.issues),
+            failed=bool(snapshot.issues) or not current_valid,
             emergency=self._status.emergency,
+            confirmed_today=today if current_valid else None,
+            confirmed_tomorrow=(
+                tomorrow
+                if snapshot.tomorrow is not None
+                and snapshot.tomorrow.day == tomorrow
+                and "tomorrow" not in snapshot.issues
+                else None
+            ),
         )
 
     def _apply_snapshot(
@@ -230,14 +297,17 @@ class Monitor:
             snapshot.today is not None
             and snapshot.today.day == now.astimezone(ZoneInfo("Europe/Kyiv")).date()
         )
-        if not regressing:
-            self._publish_status(snapshot, now, current_valid=current_valid)
+        if regressing:
+            raise SourceError("regressing_data")
+        self._publish_status(snapshot, now, current_valid=current_valid)
         if not current_valid:
             planner.failed(now=now, elapsed=elapsed)
             self._enqueue(planner.update(snapshot, now=now))
-            raise SourceError("invalid_current_date")
-        if regressing:
-            raise SourceError("regressing_data")
+            _LOGGER.warning(
+                "YASNO refresh failed (category=invalid_current_date, next_check_seconds=%s).",
+                planner.next_refresh_seconds,
+            )
+            return
         self._last_group, self._last_updated = snapshot.group, snapshot.updated_at
         if snapshot.issues:
             planner.failed(now=now, elapsed=elapsed)
@@ -283,7 +353,13 @@ class Monitor:
                 self._status = replace(
                     self._status, group=error.resolved_group, days=()
                 )
-        self._status = replace(self._status, checked_at=now, failed=True)
+        self._status = replace(
+            self._status,
+            checked_at=now,
+            failed=True,
+            confirmed_today=None,
+            confirmed_tomorrow=None,
+        )
         planner.failed(now=now, elapsed=elapsed)
         delay = max(planner.next_refresh_seconds, error.retry_after or 0)
         _LOGGER.warning(

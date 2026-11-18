@@ -2,9 +2,9 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from app.schedules.planner import Planner
 from app.schedules.yasno import Snapshot
 from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+from app.schedules.yasno_planner import Planner
 
 _NOW = datetime(2026, 11, 16, 10, tzinfo=UTC)
 
@@ -177,30 +177,6 @@ def test_recovery_message_does_not_consume_due_reminder() -> None:
     due = _NOW + timedelta(minutes=30)
     assert planner.update(snapshot(), now=due)[0].key == "schedule.source_recovered"
     assert planner.due(now=due)[0].key == "schedule.before"
-
-
-def test_restart_uses_fresh_data_but_history_prevents_duplicate(
-    tmp_path: object,
-) -> None:
-    from pathlib import Path
-
-    from app.schedules.history import History
-
-    assert isinstance(tmp_path, Path)
-    deadline = _NOW + timedelta(minutes=30)
-    path = tmp_path / "history.sqlite"
-    first = Planner("fictional-household")
-    first.update(snapshot(), now=_NOW)
-    notification = first.due(now=deadline)[0]
-    with History(path) as history:
-        assert history.claim(notification.identity, 123)
-    restarted = Planner("fictional-household")
-    assert restarted.due(now=deadline) == ()
-    restarted.update(snapshot(), now=deadline)
-    notification = restarted.due(now=deadline)[0]
-    with History(path) as history:
-        assert not history.claim(notification.identity, 123)
-        assert history.claim(notification.identity, 456)
 
 
 def test_confirmed_group_change_cancels_old_reminders_without_new_schedule() -> None:

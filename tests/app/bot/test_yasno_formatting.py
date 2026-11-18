@@ -3,15 +3,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.i18n.messages import translate
-from app.schedules.formatting import (
-    format_duration,
+from app.bot.yasno_formatting import (
     format_intervals,
     format_notification,
 )
-from app.schedules.planner import Notification, Planner
+from app.i18n.messages import translate
 from app.schedules.yasno import Snapshot
 from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+from app.schedules.yasno_planner import Notification, Planner
+from app.utils.duration import format_duration
 
 _KYIV = ZoneInfo("Europe/Kyiv")
 _NOW = datetime(2026, 11, 17, 6, tzinfo=_KYIV)

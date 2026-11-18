@@ -1,43 +1,33 @@
 """
-Format schedule evidence as compact, escaped Telegram HTML.
+Format schedule evidence as compact, escaped HTML.
 """
 
+import re
 from collections.abc import Mapping
-from datetime import UTC, date, datetime, time, timedelta
-from html import escape
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
+from html import escape, unescape
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from app.i18n.messages import translate
-from app.schedules.yasno_models import DaySchedule
+from app.schedules.yasno_models import DaySchedule, ScheduleStatus
+from app.utils.duration import format_duration
 
 if TYPE_CHECKING:
-    from app.schedules.planner import Notification
+    from app.schedules.yasno_planner import Notification
 
 _KYIV = ZoneInfo("Europe/Kyiv")
-_MINUTES_PER_HOUR = 60
-_SECONDS_PER_MINUTE = 60
 
 
-def format_duration(start: datetime, end: datetime) -> str:
+def message_text_length(text: str) -> int:
     """
-    Format elapsed time independently of daylight-saving clock changes.
+    Count visible characters in a rendered HTML message.
 
-    :param start: Aware beginning of the period.
-    :param end: Aware end of the period.
-    :return: Localized hours and minutes.
+    :param text: Schedule text rendered with escaped dynamic content.
+    :return: Character count after tags and entities are processed.
     """
-    minutes = (
-        int((end.astimezone(UTC) - start.astimezone(UTC)).total_seconds())
-        // _SECONDS_PER_MINUTE
-    )
-    hours, minutes = divmod(max(0, minutes), _MINUTES_PER_HOUR)
-    parts = []
-    if hours:
-        parts.append(translate("schedule.hours").format(count=hours))
-    if minutes or not parts:
-        parts.append(translate("schedule.minutes").format(count=minutes))
-    return " ".join(parts)
+    return len(unescape(re.sub(r"<[^>]+>", "", text)))
 
 
 def format_day_heading(day: date, *, today: date) -> str:
@@ -59,6 +49,47 @@ def format_day_heading(day: date, *, today: date) -> str:
         date=day.strftime("%d.%m.%Y"),
         weekday=translate("schedule.weekday." + str(day.weekday())),
     )
+
+
+def split_schedule_day(
+    day: str,
+    *,
+    max_text_length: int,
+    opening: str = "",
+    closing: str = "",
+    continuation_prefix: str = "",
+) -> tuple[str, ...]:
+    """
+    Split a dated schedule on whole lines, repeating its heading on continuations.
+
+    :param day: Rendered HTML starting with the date heading.
+    :param max_text_length: Maximum visible characters per message.
+    :param opening: Text before the first heading, including its line breaks.
+    :param closing: Optional text to append after the intervals.
+    :param continuation_prefix: Text before repeated headings, including line breaks.
+    :return: Ordered messages with a date heading on each page.
+    """
+    heading, _, body = day.partition("\n")
+    continuation = continuation_prefix + heading
+    stale = translate("schedule.stale")
+    if body.startswith(stale):
+        continuation += "\n" + stale
+    pages = []
+    page = [opening + heading]
+    length = message_text_length(page[0])
+    rows = body.splitlines()
+    if closing:
+        rows.extend(("", closing))
+    for row in rows:
+        size = 1 + message_text_length(row)
+        if length + size > max_text_length:
+            pages.append("\n".join(page).rstrip("\n"))
+            page = [continuation]
+            length = message_text_length(continuation)
+        page.append(row)
+        length += size
+    pages.append("\n".join(page))
+    return tuple(pages)
 
 
 def _period(start: datetime, end: datetime, *, icon: str, indent: bool) -> str:
@@ -148,6 +179,21 @@ def format_notification(message: Notification, *, location: bool = True) -> str:
     values = {key: escape(value) for key, value in message.values.items()}
     if message.key in ("schedule.before", "schedule.at"):
         text = _event(values)
+    elif message.key == "schedule.resumed":
+        blocks = [translate(message.key)]
+        if message.days:
+            today = message.days[0].day
+            for scheduled_day in message.days:
+                heading = format_day_heading(scheduled_day.day, today=today)
+                detail = (
+                    translate("status.no_outages")
+                    if scheduled_day.status is ScheduleStatus.NO_OUTAGES
+                    else translate("schedule.basis")
+                    + "\n"
+                    + format_intervals(scheduled_day)
+                )
+                blocks.append(heading + "\n" + detail)
+        text = "\n\n".join(blocks)
     else:
         values["basis"] = translate("schedule.basis")
         for prefix, field in (("", "intervals"), ("tomorrow_", "tomorrow_intervals")):
@@ -208,3 +254,44 @@ def format_notification(message: Notification, *, location: bool = True) -> str:
     if location and "group" in values:
         text = translate("status.location").format(group=values["group"]) + "\n" + text
     return text
+
+
+def format_group_change_pages(
+    message: Notification, *, max_text_length: int
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """
+    Split an oversized group change into separate dated schedule pages.
+
+    :param message: Group transition with both dated schedule sections.
+    :param max_text_length: Maximum visible characters per message.
+    :return: Today's pages followed by tomorrow's pages in separate tuples.
+    """
+    # Pending reminders retain their own deliveries when the summary is split.
+    text = format_notification(replace(message, included=()))
+    today = datetime.fromisoformat(message.values["after"]).astimezone(_KYIV).date()
+    today_heading = format_day_heading(
+        date.fromisoformat(message.values["date"]), today=today
+    )
+    tomorrow_heading = format_day_heading(
+        date.fromisoformat(message.values["tomorrow_date"]), today=today
+    )
+    opening, _, sections = text.partition(today_heading + "\n")
+    today_body, _, tomorrow_body = sections.partition(tomorrow_heading + "\n")
+    location = (
+        translate("status.location").format(group=escape(message.values["group"]))
+        + "\n"
+    )
+    return (
+        split_schedule_day(
+            today_heading + "\n" + today_body.rstrip("\n"),
+            max_text_length=max_text_length,
+            opening=opening,
+            continuation_prefix=location,
+        ),
+        split_schedule_day(
+            tomorrow_heading + "\n" + tomorrow_body,
+            max_text_length=max_text_length,
+            opening=location,
+            continuation_prefix=location,
+        ),
+    )
