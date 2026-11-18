@@ -1,4 +1,5 @@
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -43,8 +44,8 @@ def snapshot(
     )
 
 
-def test_reminders_and_metadata_only_refresh() -> None:
-    planner = Planner("fictional-household")
+def test_reminders_and_metadata_only_refresh(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     assert planner.update(snapshot(), now=_NOW) == ()
     before = planner.due(now=_NOW + timedelta(minutes=30))
     assert len(before) == 1 and before[0].key == "schedule.before"
@@ -54,8 +55,8 @@ def test_reminders_and_metadata_only_refresh() -> None:
     assert len(at) == 1 and at[0].key == "schedule.at"
 
 
-def test_synthetic_emergency_requires_positive_resumption() -> None:
-    planner = Planner("fictional-household")
+def test_synthetic_emergency_requires_positive_resumption(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     assert (
         planner.update(snapshot(ScheduleStatus.EMERGENCY), now=_NOW)[0].key
         == "schedule.emergency"
@@ -66,8 +67,8 @@ def test_synthetic_emergency_requires_positive_resumption() -> None:
     assert len(planner.due(now=_NOW + timedelta(minutes=30))) == 1
 
 
-def test_failure_threshold_and_recovery() -> None:
-    planner = Planner("fictional-household")
+def test_failure_threshold_and_recovery(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.failed(now=_NOW, elapsed=100)
     assert planner.health(elapsed=1299) == ()
     assert planner.health(elapsed=1300)[0].key == "schedule.source_failed"
@@ -77,8 +78,8 @@ def test_failure_threshold_and_recovery() -> None:
     assert planner.update(snapshot(), now=_NOW) == ()
 
 
-def test_group_change_and_tomorrow_are_not_repeated() -> None:
-    planner = Planner("fictional-household")
+def test_group_change_and_tomorrow_are_not_repeated(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(), now=_NOW)
     assert [item.key for item in planner.update(snapshot(group="3.1"), now=_NOW)] == [
         "schedule.group_changed"
@@ -90,17 +91,17 @@ def test_group_change_and_tomorrow_are_not_repeated() -> None:
     assert planner.update(snapshot(group="3.1", published=True), now=_NOW) == ()
 
 
-def test_start_at_event_does_not_emit_both_reminders() -> None:
-    planner = Planner("fictional-household")
+def test_start_at_event_does_not_emit_both_reminders(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(), now=_NOW)
     messages = planner.due(now=_NOW + timedelta(hours=1))
     assert [item.key for item in messages] == ["schedule.at"]
 
 
-def test_missing_current_day_does_not_resume_emergency() -> None:
+def test_missing_current_day_does_not_resume_emergency(kyiv_zone: ZoneInfo) -> None:
     from dataclasses import replace
 
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(ScheduleStatus.EMERGENCY), now=_NOW)
     assert (
         planner.update(replace(snapshot(), today=None, issues=("today",)), now=_NOW)
@@ -114,10 +115,10 @@ def test_missing_current_day_does_not_resume_emergency() -> None:
     )
 
 
-def test_stale_reminders_and_partial_recovery() -> None:
+def test_stale_reminders_and_partial_recovery(kyiv_zone: ZoneInfo) -> None:
     from dataclasses import replace
 
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(), now=_NOW)
     planner.failed(now=_NOW, elapsed=0)
     planner.health(elapsed=1200)
@@ -131,8 +132,8 @@ def test_stale_reminders_and_partial_recovery() -> None:
     assert planner.update(snapshot(), now=_NOW)[0].key == "schedule.source_recovered"
 
 
-def test_removed_intervals_cancel_reminders() -> None:
-    planner = Planner("fictional-household")
+def test_removed_intervals_cancel_reminders(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(), now=_NOW)
     assert (
         planner.update(snapshot(ScheduleStatus.NO_OUTAGES), now=_NOW)[0].key
@@ -141,12 +142,12 @@ def test_removed_intervals_cancel_reminders() -> None:
     assert planner.due(now=_NOW + timedelta(minutes=30)) == ()
 
 
-def test_contiguous_midnight_outage_has_no_false_transition() -> None:
+def test_contiguous_midnight_outage_has_no_false_transition(
+    kyiv_zone: ZoneInfo,
+) -> None:
     from dataclasses import replace
-    from zoneinfo import ZoneInfo
 
-    kyiv = ZoneInfo("Europe/Kyiv")
-    midnight = datetime(2026, 11, 17, tzinfo=kyiv)
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
     today = DaySchedule(
         date(2026, 11, 16),
         ScheduleStatus.APPLIES,
@@ -157,20 +158,20 @@ def test_contiguous_midnight_outage_has_no_false_transition() -> None:
         ScheduleStatus.APPLIES,
         (Interval(midnight, midnight + timedelta(hours=1)),),
     )
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(replace(snapshot(), today=today, tomorrow=tomorrow), now=_NOW)
     assert planner.due(now=midnight) == ()
 
 
-def test_no_restored_schedule_or_past_replay() -> None:
-    planner = Planner("fictional-household")
+def test_no_restored_schedule_or_past_replay(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     assert planner.due(now=_NOW) == ()
     planner.update(snapshot(), now=_NOW + timedelta(hours=3))
     assert planner.due(now=_NOW + timedelta(hours=3)) == ()
 
 
-def test_recovery_message_does_not_consume_due_reminder() -> None:
-    planner = Planner("fictional-household")
+def test_recovery_message_does_not_consume_due_reminder(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(), now=_NOW)
     planner.failed(now=_NOW, elapsed=0)
     planner.health(elapsed=1200)
@@ -179,10 +180,12 @@ def test_recovery_message_does_not_consume_due_reminder() -> None:
     assert planner.due(now=due)[0].key == "schedule.before"
 
 
-def test_confirmed_group_change_cancels_old_reminders_without_new_schedule() -> None:
+def test_confirmed_group_change_cancels_old_reminders_without_new_schedule(
+    kyiv_zone: ZoneInfo,
+) -> None:
     from dataclasses import replace
 
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(), now=_NOW)
     missing = replace(snapshot(group="3.1"), today=None, issues=("today",))
     assert planner.update(missing, now=_NOW) == ()
@@ -194,18 +197,19 @@ def test_confirmed_group_change_cancels_old_reminders_without_new_schedule() -> 
     )
 
 
-def test_recreated_tomorrow_summary_does_not_consume_late_reminder() -> None:
+def test_recreated_tomorrow_summary_does_not_consume_late_reminder(
+    kyiv_zone: ZoneInfo,
+) -> None:
     from dataclasses import replace
-    from zoneinfo import ZoneInfo
 
-    now = datetime(2026, 11, 16, 23, 50, tzinfo=ZoneInfo("Europe/Kyiv"))
+    now = datetime(2026, 11, 16, 23, 50, tzinfo=kyiv_zone)
     tomorrow = DaySchedule(
         date(2026, 11, 17),
         ScheduleStatus.APPLIES,
         (Interval(now + timedelta(minutes=20), now + timedelta(hours=1)),),
     )
     current = DaySchedule(now.date(), ScheduleStatus.NO_OUTAGES, ())
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     messages = planner.update(
         replace(snapshot(), today=current, tomorrow=tomorrow), now=now
     )
@@ -213,18 +217,24 @@ def test_recreated_tomorrow_summary_does_not_consume_late_reminder() -> None:
     assert planner.due(now=now)[0].key == "schedule.before"
 
 
-def test_midnight_refresh_keeps_due_restoration() -> None:
+@pytest.mark.parametrize(
+    ("zone_name", "display_time"),
+    [(None, "00:00"), ("UTC", "22:00")],
+)
+def test_midnight_refresh_keeps_due_restoration(
+    kyiv_zone: ZoneInfo, zone_name: str | None, display_time: str
+) -> None:
     from dataclasses import replace
-    from zoneinfo import ZoneInfo
 
-    midnight = datetime(2026, 11, 17, tzinfo=ZoneInfo("Europe/Kyiv"))
+    time_zone = ZoneInfo(zone_name) if zone_name is not None else None
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
     previous = DaySchedule(
         date(2026, 11, 16),
         ScheduleStatus.APPLIES,
         (Interval(midnight - timedelta(hours=1), midnight),),
     )
     current = DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone, time_zone=time_zone)
     planner.update(
         replace(snapshot(), today=previous, tomorrow=current),
         now=midnight - timedelta(hours=2),
@@ -238,15 +248,17 @@ def test_midnight_refresh_keeps_due_restoration() -> None:
     assert len(messages) == 1
     assert messages[0].key == "schedule.at"
     assert messages[0].values["kind"] == "restoration"
+    assert messages[0].values["date"] == "2026-11-17"
+    assert messages[0].values["time"] == display_time
 
 
 @pytest.mark.parametrize("published", [True, False])
-def test_group_change_includes_tomorrow_in_one_message(published: bool) -> None:
+def test_group_change_includes_tomorrow_in_one_message(
+    kyiv_zone: ZoneInfo, published: bool
+) -> None:
     from dataclasses import replace
-    from zoneinfo import ZoneInfo
 
-    kyiv = ZoneInfo("Europe/Kyiv")
-    start = datetime(2026, 11, 17, 8, tzinfo=kyiv)
+    start = datetime(2026, 11, 17, 8, tzinfo=kyiv_zone)
     old = DaySchedule(
         start.date(),
         ScheduleStatus.APPLIES,
@@ -261,7 +273,7 @@ def test_group_change_includes_tomorrow_in_one_message(published: bool) -> None:
         if published
         else DaySchedule(start.date(), ScheduleStatus.WAITING, ())
     )
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(replace(snapshot(), tomorrow=old), now=_NOW)
     fresh = replace(snapshot(group="3.1"), tomorrow=new)
     messages = planner.update(fresh, now=_NOW)
@@ -279,9 +291,9 @@ def test_group_change_includes_tomorrow_in_one_message(published: bool) -> None:
 @pytest.mark.parametrize("kind,hours", [("outage", 1), ("restoration", 2)])
 @pytest.mark.parametrize("delay", [1, 5])
 def test_known_event_tolerates_short_timer_delay(
-    kind: str, hours: int, delay: int
+    kyiv_zone: ZoneInfo, kind: str, hours: int, delay: int
 ) -> None:
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(), now=_NOW)
     event = _NOW + timedelta(hours=hours)
     planner.due(now=event - timedelta(minutes=30))
@@ -292,39 +304,40 @@ def test_known_event_tolerates_short_timer_delay(
     assert planner.due(now=event + timedelta(seconds=delay)) == ()
 
 
-def test_restart_does_not_replay_just_past_event() -> None:
+def test_restart_does_not_replay_just_past_event(kyiv_zone: ZoneInfo) -> None:
     event = _NOW + timedelta(hours=1)
-    restarted = Planner("fictional-household")
+    restarted = Planner("fictional-household", source_zone=kyiv_zone)
     restarted.update(snapshot(), now=event + timedelta(seconds=1))
     assert restarted.due(now=event + timedelta(seconds=1)) == ()
 
 
-def test_long_timer_delay_does_not_replay_event() -> None:
-    planner = Planner("fictional-household")
+def test_long_timer_delay_does_not_replay_event(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(), now=_NOW)
     assert planner.due(now=_NOW + timedelta(hours=1, minutes=1)) == ()
 
 
-def test_refresh_preserves_known_event_during_timer_grace() -> None:
-    planner = Planner("fictional-household")
+def test_refresh_preserves_known_event_during_timer_grace(kyiv_zone: ZoneInfo) -> None:
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(snapshot(), now=_NOW)
     late = _NOW + timedelta(hours=1, seconds=1)
     planner.update(snapshot(), now=late)
     assert planner.due(now=late)[0].key == "schedule.at"
 
 
-def test_midnight_refresh_keeps_known_restoration_with_short_delay() -> None:
+def test_midnight_refresh_keeps_known_restoration_with_short_delay(
+    kyiv_zone: ZoneInfo,
+) -> None:
     from dataclasses import replace
-    from zoneinfo import ZoneInfo
 
-    midnight = datetime(2026, 11, 17, tzinfo=ZoneInfo("Europe/Kyiv"))
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
     previous = DaySchedule(
         date(2026, 11, 16),
         ScheduleStatus.APPLIES,
         (Interval(midnight - timedelta(hours=1), midnight),),
     )
     current = DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(
         replace(snapshot(), today=previous, tomorrow=current),
         now=midnight - timedelta(hours=2),
@@ -342,11 +355,10 @@ def test_midnight_refresh_keeps_known_restoration_with_short_delay() -> None:
     assert planner.due(now=late) == ()
 
 
-def test_future_change_does_not_hide_current_restoration() -> None:
+def test_future_change_does_not_hide_current_restoration(kyiv_zone: ZoneInfo) -> None:
     from dataclasses import replace
-    from zoneinfo import ZoneInfo
 
-    clock = datetime(2026, 11, 16, 11, tzinfo=ZoneInfo("Europe/Kyiv"))
+    clock = datetime(2026, 11, 16, 11, tzinfo=kyiv_zone)
 
     def _day(evening: int) -> DaySchedule:
         return DaySchedule(
@@ -358,7 +370,7 @@ def test_future_change_does_not_hide_current_restoration() -> None:
             ),
         )
 
-    planner = Planner("fictional-household")
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(replace(snapshot(), today=_day(16)), now=clock)
     messages = planner.update(
         replace(snapshot(), today=_day(17)), now=clock.replace(hour=13)
@@ -376,13 +388,12 @@ def test_future_change_does_not_hide_current_restoration() -> None:
     "kind,start,end", [("outage", 13, 14), ("restoration", 12, 13)]
 )
 def test_change_includes_late_warning_without_consuming_at_event(
-    kind: str, start: int, end: int
+    kyiv_zone: ZoneInfo, kind: str, start: int, end: int
 ) -> None:
     from dataclasses import replace
-    from zoneinfo import ZoneInfo
 
-    now = datetime(2026, 11, 16, 12, tzinfo=ZoneInfo("Europe/Kyiv"))
-    planner = Planner("fictional-household")
+    now = datetime(2026, 11, 16, 12, tzinfo=kyiv_zone)
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(replace(snapshot(ScheduleStatus.NO_OUTAGES)), now=now)
     fresh = replace(
         snapshot(),
@@ -407,13 +418,14 @@ def test_change_includes_late_warning_without_consuming_at_event(
     assert at_event[0].values["time"] == "13:00"
 
 
-def test_invalid_today_still_publishes_and_updates_tomorrow() -> None:
+def test_invalid_today_still_publishes_and_updates_tomorrow(
+    kyiv_zone: ZoneInfo,
+) -> None:
     from dataclasses import replace
-    from zoneinfo import ZoneInfo
 
-    now = datetime(2026, 11, 16, 12, tzinfo=ZoneInfo("Europe/Kyiv"))
+    now = datetime(2026, 11, 16, 12, tzinfo=kyiv_zone)
     start = now.replace(day=17, hour=8)
-    planner = Planner("fictional-household", emergency=True)
+    planner = Planner("fictional-household", emergency=True, source_zone=kyiv_zone)
     planner.update(replace(snapshot(ScheduleStatus.EMERGENCY)), now=now)
     fresh = replace(
         snapshot(),

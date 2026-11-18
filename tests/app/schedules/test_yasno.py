@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -11,7 +12,9 @@ _NOW = datetime(2026, 11, 16, 10, tzinfo=UTC)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", list(ScheduleStatus))
-async def test_fetch_explicit_group(status: ScheduleStatus) -> None:
+async def test_fetch_explicit_group(
+    kyiv_zone: ZoneInfo, status: ScheduleStatus
+) -> None:
     calls: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -50,7 +53,7 @@ async def test_fetch_explicit_group(status: ScheduleStatus) -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         snapshot = await YasnoClient(client).fetch(
-            Address("Fictional Street", "7"), now=_NOW
+            Address("Fictional Street", "7"), now=_NOW, source_zone=kyiv_zone
         )
     assert snapshot.group == "2.1"
     assert snapshot.today is not None and snapshot.today.status is status
@@ -59,7 +62,7 @@ async def test_fetch_explicit_group(status: ScheduleStatus) -> None:
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_is_not_retried() -> None:
+async def test_rate_limit_is_not_retried(kyiv_zone: ZoneInfo) -> None:
     calls = 0
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -69,7 +72,9 @@ async def test_rate_limit_is_not_retried() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         with pytest.raises(SourceError) as caught:
-            await YasnoClient(client).fetch(Address("Fictional Street", "7"), now=_NOW)
+            await YasnoClient(client).fetch(
+                Address("Fictional Street", "7"), now=_NOW, source_zone=kyiv_zone
+            )
     assert caught.value.retry_after == 900
     assert calls == 1
 
@@ -78,7 +83,9 @@ async def test_rate_limit_is_not_retried() -> None:
 @pytest.mark.parametrize(
     "mode", ["oblast", "ambiguous", "invalid_json", "timeout", "http"]
 )
-async def test_invalid_source_does_not_produce_schedule(mode: str) -> None:
+async def test_invalid_source_does_not_produce_schedule(
+    kyiv_zone: ZoneInfo, mode: str
+) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         if mode == "timeout":
             raise httpx.ReadTimeout("FICTIONAL_SECRET", request=request)
@@ -98,12 +105,16 @@ async def test_invalid_source_does_not_produce_schedule(mode: str) -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         with pytest.raises(SourceError) as caught:
-            await YasnoClient(client).fetch(Address("Fictional Street", "7"), now=_NOW)
+            await YasnoClient(client).fetch(
+                Address("Fictional Street", "7"), now=_NOW, source_zone=kyiv_zone
+            )
     assert "FICTIONAL_SECRET" not in str(caught.value)
 
 
 @pytest.mark.asyncio
-async def test_refresh_resolves_new_group_and_retains_partial_day_evidence() -> None:
+async def test_refresh_resolves_new_group_and_retains_partial_day_evidence(
+    kyiv_zone: ZoneInfo,
+) -> None:
     groups = iter((2, 3))
     selected = 0
     lookups = 0
@@ -147,8 +158,12 @@ async def test_refresh_resolves_new_group_and_retains_partial_day_evidence() -> 
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         source = YasnoClient(client)
-        first = await source.fetch(Address("Fictional Street", "7"), now=_NOW)
-        second = await source.fetch(Address("Fictional Street", "7"), now=_NOW)
+        first = await source.fetch(
+            Address("Fictional Street", "7"), now=_NOW, source_zone=kyiv_zone
+        )
+        second = await source.fetch(
+            Address("Fictional Street", "7"), now=_NOW, source_zone=kyiv_zone
+        )
     assert (first.group, second.group) == ("2.1", "3.1")
     assert lookups == 2
     assert second.today is not None
@@ -158,7 +173,9 @@ async def test_refresh_resolves_new_group_and_retains_partial_day_evidence() -> 
 
 
 @pytest.mark.asyncio
-async def test_schedule_failure_preserves_confirmed_new_group() -> None:
+async def test_schedule_failure_preserves_confirmed_new_group(
+    kyiv_zone: ZoneInfo,
+) -> None:
     def _respond(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         data: object
@@ -178,6 +195,8 @@ async def test_schedule_failure_preserves_confirmed_new_group() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_respond)) as client:
         with pytest.raises(SourceError) as caught:
-            await YasnoClient(client).fetch(Address("Fictional Street", "7"), now=_NOW)
+            await YasnoClient(client).fetch(
+                Address("Fictional Street", "7"), now=_NOW, source_zone=kyiv_zone
+            )
     assert caught.value.resolved_group == "3.1"
     assert caught.value.status_code == 503

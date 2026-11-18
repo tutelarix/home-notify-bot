@@ -25,7 +25,7 @@ from app.bot.deye_monitor import InverterMonitor
 from app.bot.handlers import POWER_STATS_CALLBACK_PATTERN, CommandHandlers
 from app.bot.yasno_handlers import ScheduleHandlers
 from app.bot.yasno_monitor import Monitor
-from app.core.config import Config
+from app.core.config import Config, yasno_source_zone
 from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
@@ -84,20 +84,26 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
         .token(config.telegram_bot_token)
         .build()
     )
+    time_zone = config.time_zone
+    source_zone = time_zone
     if (yasno := config.yasno) is not None:
+        source_zone = yasno_source_zone(time_zone)
         application.bot_data["schedule_monitor"] = Monitor(
             yasno,
             application.bot.send_message,
             recipient_ids=config.allowed_telegram_user_ids,
             max_text_length=MessageLimit.MAX_TEXT_LENGTH,
+            source_zone=source_zone,
+            time_zone=time_zone,
         )
     if config.deye is not None:
         application.bot_data["inverter_monitor"] = InverterMonitor(
             config.deye,
             send=application.bot.send_message,
             recipient_ids=config.allowed_telegram_user_ids,
+            time_zone=time_zone,
         )
-    handlers = CommandHandlers(config)
+    handlers = CommandHandlers(config, source_zone=source_zone)
     next_alert = 0.0
 
     async def _guard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -135,7 +141,12 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
     for command in ("start", "status", "test", "inverter", "power_stats"):
         application.add_handler(CommandHandler(command, getattr(handlers, command)))
     application.add_handler(
-        CommandHandler("power_schedule", ScheduleHandlers().power_schedule)
+        CommandHandler(
+            "power_schedule",
+            ScheduleHandlers(
+                source_zone=source_zone, time_zone=time_zone
+            ).power_schedule,
+        )
     )
     application.add_handler(
         CallbackQueryHandler(

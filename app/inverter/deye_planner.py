@@ -5,6 +5,7 @@ Decide source health, relay transitions, and physical grid events.
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from app.inverter.deye_history import GridHistory, GridPeriod
 
@@ -32,8 +33,13 @@ class InverterPlanner:
     Confirm relay connection and physical grid evidence independently.
     """
 
-    def __init__(self) -> None:
-        self._history = GridHistory()
+    def __init__(self, *, time_zone: ZoneInfo) -> None:
+        """
+        Initialize confirmation and history for a monitoring run.
+
+        :param time_zone: Zone used to determine retained coverage dates.
+        """
+        self._history = GridHistory(time_zone=time_zone)
         self._last_supported_sample: datetime | None = None
         self._candidate: tuple[bool, datetime] | None = None
         self._last_confirmed: bool | None = None

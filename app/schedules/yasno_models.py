@@ -7,7 +7,6 @@ from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
-_KYIV = ZoneInfo("Europe/Kyiv")
 _MINUTES_PER_DAY = 1440
 
 
@@ -43,28 +42,29 @@ class DaySchedule:
     outages: tuple[Interval, ...]
 
 
-def _boundary(day: date, minutes: int) -> datetime:
+def _boundary(day: date, minutes: int, source_zone: ZoneInfo) -> datetime:
     naive = datetime.combine(day, time()) + timedelta(minutes=minutes)
     candidates = {
         value.astimezone(UTC)
         for fold in (0, 1)
-        if (value := naive.replace(tzinfo=_KYIV, fold=fold))
+        if (value := naive.replace(tzinfo=source_zone, fold=fold))
         .astimezone(UTC)
-        .astimezone(_KYIV)
+        .astimezone(source_zone)
         .replace(tzinfo=None)
         == naive
     }
     if len(candidates) != 1:
         raise ValueError("Ambiguous or nonexistent schedule boundary.")
-    return candidates.pop().astimezone(_KYIV)
+    return candidates.pop().astimezone(source_zone)
 
 
-def decode_day(raw: object, expected: date) -> DaySchedule:
+def decode_day(raw: object, expected: date, *, source_zone: ZoneInfo) -> DaySchedule:
     """
     Decode one day using conservative coverage and local-time policies.
 
     :param raw: JSON day object.
     :param expected: Required Kyiv calendar date.
+    :param source_zone: Zone of the upstream calendar and slot boundaries.
     :return: Validated group/day evidence.
     :raises ValueError: If status, date, coverage or boundaries are invalid.
     """
@@ -72,7 +72,7 @@ def decode_day(raw: object, expected: date) -> DaySchedule:
         if not isinstance(raw, dict):
             raise TypeError("Invalid day object.")
         stamp = datetime.fromisoformat(raw["date"])
-        if stamp.tzinfo is None or stamp != _boundary(expected, 0):
+        if stamp.tzinfo is None or stamp != _boundary(expected, 0, source_zone):
             raise ValueError("Invalid schedule date.")
         status = ScheduleStatus(raw["status"])
         slots = raw["slots"]
@@ -92,8 +92,8 @@ def decode_day(raw: object, expected: date) -> DaySchedule:
                 raise ValueError("Invalid interval coverage.")
             if kind not in ("Definite", "NotPlanned"):
                 raise ValueError("Unsupported interval type.")
-            _boundary(expected, start)
-            _boundary(expected, end)
+            _boundary(expected, start, source_zone)
+            _boundary(expected, end, source_zone)
             if kind == "Definite":
                 if spans and spans[-1][1] == start:
                     spans[-1] = (spans[-1][0], end)
@@ -106,7 +106,10 @@ def decode_day(raw: object, expected: date) -> DaySchedule:
             expected,
             status,
             tuple(
-                Interval(_boundary(expected, a), _boundary(expected, b))
+                Interval(
+                    _boundary(expected, a, source_zone),
+                    _boundary(expected, b, source_zone),
+                )
                 for a, b in spans
             ),
         )

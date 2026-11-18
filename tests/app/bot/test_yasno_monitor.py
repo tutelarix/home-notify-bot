@@ -23,12 +23,13 @@ _MAX_TEXT_LENGTH = 4096
 
 @pytest.mark.asyncio
 async def test_monitor_sends_emergency_offline_and_deduplicates_restart(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
 ) -> None:
     sent = asyncio.Event()
     acquired = asyncio.Event()
     calls: list[tuple[int, str]] = []
-    today = datetime.now(ZoneInfo("Europe/Kyiv")).date()
+    today = datetime.now(kyiv_zone).date()
 
     def respond(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -44,9 +45,7 @@ async def test_monitor_sends_emergency_offline_and_deduplicates_restart(
         elif path.endswith("/group"):
             data = {"group": 2, "subgroup": 1}
         else:
-            midnight = datetime.combine(
-                today, datetime.min.time(), ZoneInfo("Europe/Kyiv")
-            )
+            midnight = datetime.combine(today, datetime.min.time(), kyiv_zone)
             data = {
                 "2.1": {
                     "updatedOn": "2001-01-01T00:00:00+00:00",
@@ -80,6 +79,7 @@ async def test_monitor_sends_emergency_offline_and_deduplicates_restart(
             recipient_ids=recipient_ids,
             max_text_length=_MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
         )
         initial = monitor.status
         assert initial.days == () and initial.successful_at is None
@@ -93,7 +93,11 @@ async def test_monitor_sends_emergency_offline_and_deduplicates_restart(
         assert initial.days == ()
         await monitor.stop()
         for render in (format_schedule_overview, format_status):
-            text = render(monitor.status, now=view.successful_at)
+            text = render(
+                monitor.status,
+                now=view.successful_at,
+                source_zone=kyiv_zone,
+            )
             assert translate("overview.emergency_stale") in text
             assert translate("status.emergency") not in text
         assert not client.is_closed
@@ -103,7 +107,7 @@ async def test_monitor_sends_emergency_offline_and_deduplicates_restart(
 
 @pytest.mark.asyncio
 async def test_history_failure_preserves_event_loop_and_sends_nothing(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    kyiv_zone: ZoneInfo, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     path = tmp_path / "history.sqlite"
     path.write_bytes(b"not a database")
@@ -117,6 +121,7 @@ async def test_history_failure_preserves_event_loop_and_sends_nothing(
             recipient_ids=(123,),
             max_text_length=_MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
         )
         monitor.start()
         # Give resource initialization a turn without real network activity.
@@ -130,6 +135,7 @@ async def test_history_failure_preserves_event_loop_and_sends_nothing(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unexpected", [False, True])
 async def test_source_failure_and_unexpected_failure_remain_distinct(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -150,6 +156,7 @@ async def test_source_failure_and_unexpected_failure_remain_distinct(
             recipient_ids=(123,),
             max_text_length=_MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
         )
         monitor.start()
         try:
@@ -171,6 +178,7 @@ async def test_source_failure_and_unexpected_failure_remain_distinct(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("changed", [False, True])
 async def test_tomorrow_revision_survives_restart_without_schedule_cache(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     changed: bool,
@@ -245,6 +253,7 @@ async def test_tomorrow_revision_survives_restart_without_schedule_cache(
                 recipient_ids=recipient_ids,
                 max_text_length=_MAX_TEXT_LENGTH,
                 client=client,
+                source_zone=kyiv_zone,
             )
             assert monitor.status.days == ()
             monitor.start()
@@ -266,6 +275,7 @@ async def test_tomorrow_revision_survives_restart_without_schedule_cache(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("published", [False, True])
 async def test_group_transition_delivers_one_combined_schedule(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     published: bool,
@@ -338,6 +348,7 @@ async def test_group_transition_delivers_one_combined_schedule(
             recipient_ids=(123, 456),
             max_text_length=_MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
         )
         monitor.start()
         try:
@@ -362,6 +373,7 @@ async def test_group_transition_delivers_one_combined_schedule(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("normal_status", ["ScheduleApplies", "NoOutages"])
 async def test_group_changes_preserve_new_emergency_notification(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     normal_status: str,
@@ -388,7 +400,9 @@ async def test_group_changes_preserve_new_emergency_notification(
     received = 0
     calls: list[tuple[int, str]] = []
 
-    async def _fetch(address: object, *, now: datetime) -> Snapshot:
+    async def _fetch(
+        address: object, *, now: datetime, source_zone: ZoneInfo
+    ) -> Snapshot:
         nonlocal received
         group, status = sequence[min(received, len(sequence) - 1)]
         received += 1
@@ -418,6 +432,7 @@ async def test_group_changes_preserve_new_emergency_notification(
             recipient_ids=(123, 456),
             max_text_length=_MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
         )
         monitor.start()
         try:
@@ -434,6 +449,7 @@ async def test_group_changes_preserve_new_emergency_notification(
             recipient_ids=(123, 456),
             max_text_length=_MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
         )
         assert restarted.status.days == ()
         restarted.start()
@@ -460,6 +476,7 @@ async def test_group_changes_preserve_new_emergency_notification(
 
 @pytest.mark.asyncio
 async def test_interrupted_resumption_does_not_suppress_next_emergency(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -493,7 +510,9 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
     count = 0
     calls: list[tuple[int, str]] = []
 
-    async def _fetch(address: object, *, now: datetime) -> Snapshot:
+    async def _fetch(
+        address: object, *, now: datetime, source_zone: ZoneInfo
+    ) -> Snapshot:
         nonlocal count
         count += 1
         checked = initial + timedelta(minutes=count)
@@ -525,6 +544,7 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
             recipient_ids=recipient_ids,
             max_text_length=_MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
         )
         monitor.start()
         try:
@@ -541,6 +561,7 @@ async def test_interrupted_resumption_does_not_suppress_next_emergency(
             recipient_ids=recipient_ids,
             max_text_length=_MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
         )
         assert restarted.status.days == ()
         restarted.start()
@@ -565,6 +586,8 @@ async def _run_notification_sequence(
     monkeypatch: pytest.MonkeyPatch,
     sequence: Sequence[tuple[datetime, object]],
     *,
+    kyiv_zone: ZoneInfo,
+    time_zone: ZoneInfo | None = None,
     reject: Callable[[int, str], bool] | None = None,
 ) -> tuple[list[tuple[int, str]], object]:
     from unittest.mock import Mock, PropertyMock
@@ -579,7 +602,9 @@ async def _run_notification_sequence(
     count = 0
     calls: list[tuple[int, str]] = []
 
-    async def _fetch(address: object, *, now: datetime) -> object:
+    async def _fetch(
+        address: object, *, now: datetime, source_zone: ZoneInfo
+    ) -> object:
         nonlocal count
         stamp, evidence = sequence[min(count, len(sequence) - 1)]
         count += 1
@@ -617,6 +642,8 @@ async def _run_notification_sequence(
             recipient_ids=(123, 456),
             max_text_length=_MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
+            time_zone=time_zone,
         )
         monitor.start()
         try:
@@ -635,9 +662,10 @@ async def _run_notification_sequence(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reject_second", [False, True])
-async def test_dense_group_change_delivers_and_records_each_date_separately(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reject_second: bool
+async def test_dense_tomorrow_publication_and_revision_split_in_display_zone(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import hashlib
     import json
@@ -649,7 +677,107 @@ async def test_dense_group_change_delivers_and_records_each_date_separately(
     from app.schedules.yasno_models import DaySchedule, ScheduleStatus, decode_day
 
     monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
-    midnight = datetime(2026, 11, 17, tzinfo=ZoneInfo("Europe/Kyiv"))
+    time_zone = ZoneInfo("America/Toronto")
+    initial = datetime(2026, 11, 17, 12, tzinfo=kyiv_zone)
+    tomorrow = (initial + timedelta(days=1)).replace(hour=0)
+    today = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    heading = format_day_heading(tomorrow.date(), today=None)
+
+    def _snapshot(at: datetime, first_outage: int) -> Snapshot:
+        slots = [
+            {
+                "start": offset,
+                "end": offset + 10,
+                "type": "Definite" if offset % 20 == first_outage else "NotPlanned",
+            }
+            for offset in range(0, 24 * 60, 10)
+        ]
+        schedule = decode_day(
+            {"date": tomorrow.isoformat(), "status": "ScheduleApplies", "slots": slots},
+            tomorrow.date(),
+            source_zone=kyiv_zone,
+        )
+        return Snapshot("2.1", at, at, today, schedule, ())
+
+    changed = initial + timedelta(minutes=1)
+    unchanged = changed + timedelta(minutes=1)
+    published, revised = _snapshot(initial, 0), _snapshot(changed, 10)
+    sequence = [(initial, published), (changed, revised), (unchanged, revised)]
+    calls, _ = await _run_notification_sequence(
+        tmp_path,
+        monkeypatch,
+        sequence,
+        kyiv_zone=kyiv_zone,
+        time_zone=time_zone,
+        reject=lambda recipient, text: recipient == 456 and "16:50–17:00" in text,
+    )
+
+    expected_rows: list[str] = []
+    for snapshot in (published, revised):
+        assert snapshot.tomorrow is not None
+        expected_rows.extend(
+            format_intervals(
+                snapshot.tomorrow, source_zone=kyiv_zone, time_zone=time_zone
+            ).splitlines()
+        )
+    title = translate("schedule.changed").splitlines()[0]
+    for recipient in (123, 456):
+        pages = [text for target, text in calls if target == recipient]
+        assert len(pages) == 4
+        assert [title in page for page in pages] == [False, False, True, False]
+        rows: list[str] = []
+        for page in pages:
+            assert heading in page
+            assert translate("status.location").format(group="2.1") in page
+            visible = "".join(fromstring(f"<message>{page}</message>").itertext())
+            assert 0 < len(visible) <= _MAX_TEXT_LENGTH
+            rows.extend(
+                line for line in visible.splitlines() if line.startswith("    ")
+            )
+        assert rows == expected_rows
+
+    scope = hashlib.sha256(b"Fictional Street:7").hexdigest()
+    with History(tmp_path / "history.sqlite") as history:
+        marker = history.marker(f"{scope}:change:{tomorrow.date()}")
+        assert marker is not None
+        _, identity = json.loads(marker)
+        assert (
+            history.outcome(identity, 123)
+            == history.outcome(identity, 456)
+            == "confirmed"
+        )
+        assert history.outcome(f"{identity}:part:2", 123) == "confirmed"
+        assert history.outcome(f"{identity}:part:2", 456) == "rejected"
+
+    restarted, _ = await _run_notification_sequence(
+        tmp_path,
+        monkeypatch,
+        [(unchanged, revised)],
+        kyiv_zone=kyiv_zone,
+        time_zone=time_zone,
+    )
+    assert restarted == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject_second", [False, True])
+async def test_dense_group_change_delivers_and_records_each_date_separately(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reject_second: bool,
+) -> None:
+    import hashlib
+    import json
+    from xml.etree.ElementTree import fromstring
+
+    from app.bot.yasno_formatting import format_day_heading, format_intervals
+    from app.bot.yasno_history import History
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, ScheduleStatus, decode_day
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
     slots = [
         {
             "start": offset,
@@ -662,6 +790,7 @@ async def test_dense_group_change_delivers_and_records_each_date_separately(
         decode_day(
             {"date": start.isoformat(), "status": "ScheduleApplies", "slots": slots},
             start.date(),
+            source_zone=kyiv_zone,
         )
         for start in (midnight, midnight + timedelta(days=1))
     )
@@ -679,6 +808,7 @@ async def test_dense_group_change_delivers_and_records_each_date_separately(
         tmp_path,
         monkeypatch,
         sequence,
+        kyiv_zone=kyiv_zone,
         reject=lambda recipient, text: (
             reject_second and recipient == 456 and tomorrow_heading in text
         ),
@@ -702,7 +832,9 @@ async def test_dense_group_change_delivers_and_records_each_date_separately(
             assert 0 < len(visible) <= _MAX_TEXT_LENGTH
             assert [
                 line for line in visible.splitlines() if line.startswith("    ")
-            ] == format_intervals(day, after=changed).splitlines()
+            ] == format_intervals(
+                day, after=changed, source_zone=kyiv_zone
+            ).splitlines()
         assert title in pages[0]
 
     scope = hashlib.sha256(b"Fictional Street:7").hexdigest()
@@ -720,6 +852,7 @@ async def test_dense_group_change_delivers_and_records_each_date_separately(
 @pytest.mark.parametrize("invalid_day", ["today", "tomorrow"])
 @pytest.mark.parametrize("followed_by_failure", [False, True])
 async def test_detailed_schedule_tracks_freshness_per_day_after_partial_refresh(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     invalid_day: str,
@@ -730,7 +863,7 @@ async def test_detailed_schedule_tracks_freshness_per_day_after_partial_refresh(
     from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
     monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
-    initial = datetime(2026, 11, 17, 13, tzinfo=ZoneInfo("Europe/Kyiv"))
+    initial = datetime(2026, 11, 17, 13, tzinfo=kyiv_zone)
     checked = initial + timedelta(minutes=1)
     tomorrow = initial + timedelta(days=1)
 
@@ -759,10 +892,15 @@ async def test_detailed_schedule_tracks_freshness_per_day_after_partial_refresh(
     ]
     if followed_by_failure:
         sequence.append((checked + timedelta(minutes=1), SourceError("network")))
-    _, view = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+    _, view = await _run_notification_sequence(
+        tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+    )
     assert isinstance(view, StatusSnapshot)
     (text,) = format_status_messages(
-        view, now=sequence[-1][0], max_text_length=_MAX_TEXT_LENGTH
+        view,
+        now=sequence[-1][0],
+        max_text_length=_MAX_TEXT_LENGTH,
+        source_zone=kyiv_zone,
     )
     assert translate("status.check_failed") in text
     today_text, tomorrow_text = text.split("🗓", 1)
@@ -779,17 +917,17 @@ async def test_detailed_schedule_tracks_freshness_per_day_after_partial_refresh(
     "mode", ["current_restoration", "late_outage", "late_restoration"]
 )
 async def test_changed_summary_delivers_covered_event_exactly_once(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    from zoneinfo import ZoneInfo
 
     from app.i18n.messages import translate
     from app.schedules.yasno import Snapshot
     from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
-    initial = datetime(2026, 11, 16, 11, tzinfo=ZoneInfo("Europe/Kyiv"))
+    initial = datetime(2026, 11, 16, 11, tzinfo=kyiv_zone)
     waiting = DaySchedule(
         initial.date() + timedelta(days=1), ScheduleStatus.WAITING, ()
     )
@@ -824,7 +962,9 @@ async def test_changed_summary_delivers_covered_event_exactly_once(
                 _evidence(changed + timedelta(seconds=1), ((12, 13), (17, 18))),
             ),
         ]
-        calls, _ = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+        calls, _ = await _run_notification_sequence(
+            tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+        )
         line = translate("schedule.at").format(
             icon="🟢",
             time="13:00",
@@ -845,7 +985,9 @@ async def test_changed_summary_delivers_covered_event_exactly_once(
         sequence = [(initial, _evidence(initial, ()))] + [
             (stamp, _evidence(stamp, hours)) for stamp in stamps
         ]
-        calls, _ = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+        calls, _ = await _run_notification_sequence(
+            tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+        )
         kind = "outage" if mode == "late_outage" else "restoration"
         before = translate(
             "schedule.before.compact" if kind == "outage" else "schedule.before"
@@ -868,6 +1010,7 @@ async def test_changed_summary_delivers_covered_event_exactly_once(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("emergency", [False, True])
 async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     emergency: bool,
@@ -895,7 +1038,7 @@ async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
     ]
     for minutes, hour in ((1, 8), (2, 10), (3, 10)):
         stamp = initial + timedelta(minutes=minutes)
-        start = datetime(2026, 11, 17, hour, tzinfo=ZoneInfo("Europe/Kyiv"))
+        start = datetime(2026, 11, 17, hour, tzinfo=kyiv_zone)
         tomorrow = DaySchedule(
             start.date(),
             ScheduleStatus.APPLIES,
@@ -904,15 +1047,19 @@ async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
         sequence.append(
             (stamp, Snapshot("2.1", stamp, stamp, None, tomorrow, ("today",)))
         )
-    calls, view = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+    calls, view = await _run_notification_sequence(
+        tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+    )
     assert isinstance(view, StatusSnapshot)
     assert view.failed and view.emergency is emergency
     assert view.successful_at == initial
     if emergency:
-        overview = format_schedule_overview(view, now=sequence[-1][0])
+        overview = format_schedule_overview(
+            view, now=sequence[-1][0], source_zone=kyiv_zone
+        )
         assert translate("status.emergency") not in overview
         assert translate("overview.emergency_stale") in overview
-    text = format_status(view, now=sequence[-1][0])
+    text = format_status(view, now=sequence[-1][0], source_zone=kyiv_zone)
     assert (
         translate("status.tomorrow").format(
             date="17.11.2026", weekday=translate("schedule.weekday.1")
@@ -932,6 +1079,7 @@ async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("emergency", [False, True])
 async def test_overview_distinguishes_partial_yasno_response_from_transport_failure(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     emergency: bool,
@@ -941,7 +1089,7 @@ async def test_overview_distinguishes_partial_yasno_response_from_transport_fail
     from app.schedules.yasno import Snapshot, SourceError
     from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
-    now = datetime(2026, 11, 16, 8, tzinfo=ZoneInfo("Europe/Kyiv"))
+    now = datetime(2026, 11, 16, 8, tzinfo=kyiv_zone)
     interval = Interval(now.replace(hour=9), now.replace(hour=11))
     tomorrow = DaySchedule(now.date() + timedelta(days=1), ScheduleStatus.WAITING, ())
     today = DaySchedule(
@@ -959,9 +1107,13 @@ async def test_overview_distinguishes_partial_yasno_response_from_transport_fail
             (now, Snapshot("2.1", now, now, today, tomorrow, ())),
             (following, SourceError("network", resolved_group="2.1")),
         ]
-    _, view = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+    _, view = await _run_notification_sequence(
+        tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+    )
     assert isinstance(view, StatusSnapshot)
-    overview = format_schedule_overview(view, now=sequence[-1][0])
+    overview = format_schedule_overview(
+        view, now=sequence[-1][0], source_zone=kyiv_zone
+    )
     assert translate("status.check_failed") in overview
     if emergency:
         assert view.emergency
@@ -978,13 +1130,16 @@ async def test_overview_distinguishes_partial_yasno_response_from_transport_fail
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tomorrow_published", [False, True])
 async def test_resumption_delivers_detailed_schedule_once_per_recipient(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tomorrow_published: bool
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tomorrow_published: bool,
 ) -> None:
     from app.i18n.messages import translate
     from app.schedules.yasno import Snapshot
     from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
-    initial = datetime(2026, 11, 17, 9, tzinfo=ZoneInfo("Europe/Kyiv"))
+    initial = datetime(2026, 11, 17, 9, tzinfo=kyiv_zone)
     resumed = initial + timedelta(minutes=1)
     next_day = initial + timedelta(days=1)
     emergency = DaySchedule(initial.date(), ScheduleStatus.EMERGENCY, ())
@@ -1007,7 +1162,9 @@ async def test_resumption_delivers_detailed_schedule_once_per_recipient(
         (initial, Snapshot("49.1", initial, initial, emergency, waiting, ())),
         (resumed, Snapshot("49.1", resumed, resumed, current, tomorrow, ())),
     ]
-    calls, _ = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+    calls, _ = await _run_notification_sequence(
+        tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+    )
     location = translate("status.location").format(group="49.1")
     for recipient in (123, 456):
         texts = [text for target, text in calls if target == recipient]
@@ -1026,14 +1183,17 @@ async def test_resumption_delivers_detailed_schedule_once_per_recipient(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("today_slot_minutes", [15, 5])
 async def test_resumption_delivers_dense_tomorrow_schedule_separately(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, today_slot_minutes: int
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    today_slot_minutes: int,
 ) -> None:
     from xml.etree.ElementTree import fromstring
 
     from app.schedules.yasno import Snapshot
     from app.schedules.yasno_models import DaySchedule, ScheduleStatus, decode_day
 
-    midnight = datetime(2026, 11, 17, tzinfo=ZoneInfo("Europe/Kyiv"))
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
     tomorrow_start = midnight + timedelta(days=1)
 
     def _dense_day(start: datetime, minutes: int) -> DaySchedule:
@@ -1048,6 +1208,7 @@ async def test_resumption_delivers_dense_tomorrow_schedule_separately(
         return decode_day(
             {"date": start.isoformat(), "status": "ScheduleApplies", "slots": slots},
             start.date(),
+            source_zone=kyiv_zone,
         )
 
     today = _dense_day(midnight, today_slot_minutes)
@@ -1063,7 +1224,9 @@ async def test_resumption_delivers_dense_tomorrow_schedule_separately(
         (resumed, recovery),
         (unchanged, recovery),
     ]
-    calls, _ = await _run_notification_sequence(tmp_path, monkeypatch, sequence)
+    calls, _ = await _run_notification_sequence(
+        tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+    )
 
     for recipient in (123, 456):
         texts = [text for target, text in calls if target == recipient]

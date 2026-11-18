@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
+from zoneinfo import ZoneInfo
 
 from telegram.error import TelegramError
 
@@ -41,6 +42,7 @@ class InverterMonitor:
         self,
         config: DeyeConfig,
         *,
+        time_zone: ZoneInfo,
         client: DeyeClient | None = None,
         send: Callable[..., Awaitable[object]] | None = None,
         recipient_ids: tuple[int, ...] = (),
@@ -53,6 +55,7 @@ class InverterMonitor:
         Configure polling without opening sockets or starting tasks.
 
         :param config: Independent Deye endpoint settings.
+        :param time_zone: Zone used for the daily snapshot and visible timestamps.
         :param client: Optional injected reader.
         :param send: Optional Telegram send callable.
         :param recipient_ids: Authorized recipients of automatic notices.
@@ -63,6 +66,7 @@ class InverterMonitor:
         :param sleep: Cancellable scheduler wait.
         """
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._time_zone = time_zone
         self._client = (
             client
             if client is not None
@@ -78,9 +82,9 @@ class InverterMonitor:
         self._send = send
         self._recipient_ids = recipient_ids
         self._grid_presence = grid_presence
-        self._planner = InverterPlanner()
+        self._planner = InverterPlanner(time_zone=time_zone)
         self._consumption = ConsumptionPlanner(recipient_ids)
-        self._daily = DailyHistory()
+        self._daily = DailyHistory(time_zone=time_zone)
         self._task: asyncio.Task[None] | None = None
         self._snapshot = InverterSnapshot()
         self._last_success: float | None = None
@@ -126,7 +130,7 @@ class InverterMonitor:
 
     def statistics(self, *, yesterday: bool = False) -> DailyStatistics:
         """
-        Return cached counters and grid observations for one Kyiv date.
+        Return cached counters and grid observations for one local date.
 
         :param yesterday: Select yesterday instead of today.
         :return: Statistics from the current monitor run.
@@ -142,9 +146,9 @@ class InverterMonitor:
         if self._task is None or self._task.done():
             self._snapshot = InverterSnapshot()
             self._last_success = None
-            self._planner = InverterPlanner()
+            self._planner = InverterPlanner(time_zone=self._time_zone)
             self._consumption = ConsumptionPlanner(self._recipient_ids)
-            self._daily = DailyHistory()
+            self._daily = DailyHistory(time_zone=self._time_zone)
             self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
@@ -274,7 +278,9 @@ class InverterMonitor:
                 notice, kind="grid" if notice.relay_connected is None else "relay"
             )
         return await send(
-            target, text=format_inverter_notice(notice), parse_mode="HTML"
+            target,
+            text=format_inverter_notice(notice, time_zone=self._time_zone),
+            parse_mode="HTML",
         )
 
     async def _wait_for_next_read(

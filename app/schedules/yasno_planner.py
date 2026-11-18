@@ -14,7 +14,6 @@ _REFRESH_SECONDS = 600
 _FAILURE_SECONDS = 1200
 _REMINDER_MINUTES = 30
 _EVENT_GRACE_SECONDS = 5
-_KYIV = ZoneInfo("Europe/Kyiv")
 
 
 def _digest(value: str) -> str:
@@ -46,8 +45,8 @@ class _Reminder:
     known_at: datetime
 
 
-def _midnight(day: date) -> datetime:
-    return datetime.combine(day, time(), _KYIV)
+def _midnight(day: date, source_zone: ZoneInfo) -> datetime:
+    return datetime.combine(day, time(), source_zone)
 
 
 def _signature(day: DaySchedule, now: datetime) -> str:
@@ -69,14 +68,25 @@ class Planner:
     Keep only current-session schedule evidence and deterministic decisions.
     """
 
-    def __init__(self, namespace: str, *, emergency: bool = False) -> None:
+    def __init__(
+        self,
+        namespace: str,
+        *,
+        source_zone: ZoneInfo,
+        time_zone: ZoneInfo | None = None,
+        emergency: bool = False,
+    ) -> None:
         """
         Initialize without restoring a schedule.
 
         :param namespace: Stable household namespace without raw address text.
+        :param source_zone: YASNO calendar zone for comparing dated evidence.
+        :param time_zone: Display zone, defaulting to the source zone.
         :param emergency: Last known emergency latch from transition metadata.
         """
         self._namespace = namespace
+        self._source_zone = source_zone
+        self._time_zone = time_zone if time_zone is not None else source_zone
         self._emergency = emergency
         self._group: str | None = None
         self._pending_group_change = False
@@ -171,17 +181,17 @@ class Planner:
                         spans.append(span)
         events = []
         for span in spans:
-            start_day = span.start.astimezone(_KYIV).date()
-            end_day = span.end.astimezone(_KYIV).date()
+            start_day = span.start.astimezone(self._source_zone).date()
+            end_day = span.end.astimezone(self._source_zone).date()
             previous = self._days.get(start_day - timedelta(days=1))
             following = self._days.get(end_day)
-            if span.start != _midnight(start_day) or (
+            if span.start != _midnight(start_day, self._source_zone) or (
                 previous
                 and previous.status
                 in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
             ):
                 events.append((span.start, "outage"))
-            if span.end != _midnight(end_day) or (
+            if span.end != _midnight(end_day, self._source_zone) or (
                 following
                 and following.status
                 in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
@@ -224,7 +234,7 @@ class Planner:
         :param now: Aware decision time.
         :return: Immediate transition/change/publication notifications.
         """
-        today = now.astimezone(_KYIV).date()
+        today = now.astimezone(self._source_zone).date()
         if (
             self._group == snapshot.group
             and self._updated is not None
@@ -495,8 +505,12 @@ class Planner:
                     {
                         **self._event_context(reminder, now),
                         "group": reminder.group,
-                        "date": reminder.event.astimezone(_KYIV).date().isoformat(),
-                        "time": reminder.event.astimezone(_KYIV).strftime("%H:%M"),
+                        "date": reminder.event.astimezone(self._source_zone)
+                        .date()
+                        .isoformat(),
+                        "time": reminder.event.astimezone(self._time_zone).strftime(
+                            "%H:%M"
+                        ),
                         "kind": reminder.kind,
                         "minutes": str(
                             max(
@@ -528,8 +542,9 @@ class Planner:
         values = {
             "event": event.isoformat(),
             "phase": "at" if reminder.when == event else "before",
-            "display_date": event.astimezone(_KYIV).strftime("%d.%m.%Y")
-            if event.astimezone(_KYIV).date() != now.astimezone(_KYIV).date()
+            "display_date": event.astimezone(self._time_zone).strftime("%d.%m.%Y")
+            if event.astimezone(self._time_zone).date()
+            != now.astimezone(self._time_zone).date()
             else "",
         }
         for field, stamp in (
@@ -539,10 +554,10 @@ class Planner:
             if stamp is None:
                 continue
             start, end = sorted((stamp, event))
-            day = start.astimezone(_KYIV).date()
+            day = start.astimezone(self._source_zone).date()
             last = (
                 (end.astimezone(UTC) - timedelta(microseconds=1))
-                .astimezone(_KYIV)
+                .astimezone(self._source_zone)
                 .date()
             )
             while day <= last:

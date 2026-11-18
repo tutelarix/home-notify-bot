@@ -4,6 +4,7 @@ Handle general private bot commands.
 
 from datetime import UTC, datetime
 from functools import partial
+from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import ContextTypes
@@ -46,13 +47,16 @@ class CommandHandlers:
     Keep command recipient configuration per application.
     """
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, source_zone: ZoneInfo) -> None:
         """
         Initialize command handlers.
 
         :param config: Validated application configuration.
+        :param source_zone: Calendar zone of YASNO source data.
         """
         self._recipient_ids = config.allowed_telegram_user_ids
+        self._time_zone = config.time_zone
+        self._source_zone = source_zone
         self._schedule_enabled = config.yasno is not None
         self._inverter_enabled = config.deye is not None
 
@@ -85,10 +89,17 @@ class CommandHandlers:
             schedule = data.get("schedule_monitor")
             sections = []
             if isinstance(inverter, InverterMonitor):
-                sections.append(format_inverter_overview(inverter.status))
+                sections.append(
+                    format_inverter_overview(inverter.status, time_zone=self._time_zone)
+                )
             if isinstance(schedule, Monitor):
                 sections.append(
-                    format_schedule_overview(schedule.status, now=datetime.now(UTC))
+                    format_schedule_overview(
+                        schedule.status,
+                        now=datetime.now(UTC),
+                        source_zone=self._source_zone,
+                        time_zone=self._time_zone,
+                    )
                 )
             text = "\n\n".join(sections) or translate("status.not_configured")
             await deliver(partial(update.message.reply_text, text, parse_mode="HTML"))
@@ -132,7 +143,7 @@ class CommandHandlers:
         if update.message:
             monitor = context.application.bot_data.get("inverter_monitor")
             text = (
-                format_inverter(monitor.status)
+                format_inverter(monitor.status, time_zone=self._time_zone)
                 if isinstance(monitor, InverterMonitor)
                 else translate("inverter.not_configured")
             )
@@ -158,7 +169,7 @@ class CommandHandlers:
         await deliver(
             partial(
                 update.message.reply_text,
-                format_power_stats(monitor.statistics()),
+                format_power_stats(monitor.statistics(), time_zone=self._time_zone),
                 parse_mode="HTML",
                 reply_markup=_stats_keyboard(),
             )
@@ -190,7 +201,8 @@ class CommandHandlers:
             markup = None
         else:
             text = format_power_stats(
-                monitor.statistics(yesterday=query.data == _STATS_YESTERDAY)
+                monitor.statistics(yesterday=query.data == _STATS_YESTERDAY),
+                time_zone=self._time_zone,
             )
             markup = _stats_keyboard()
         if message.text_html != text or message.reply_markup != markup:

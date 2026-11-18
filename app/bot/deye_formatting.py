@@ -13,7 +13,6 @@ from app.inverter.deye_models import InverterSnapshot, Reading
 from app.inverter.deye_planner import InverterNotice
 from app.utils.duration import format_duration
 
-_KYIV = ZoneInfo("Europe/Kyiv")
 _WATTS_PER_KILOWATT = 1000
 _POWER_DECIMALS = 2
 _WATT_PRECISION_DECIMALS = 3
@@ -76,11 +75,12 @@ def _grid_status(snapshot: InverterSnapshot) -> str:
     )
 
 
-def format_inverter_notice(notice: InverterNotice) -> str:
+def format_inverter_notice(notice: InverterNotice, *, time_zone: ZoneInfo) -> str:
     """
     Render a Deye source or confirmed transition in Ukrainian.
 
     :param notice: Evidence-backed notification decision.
+    :param time_zone: Zone used for visible timestamps.
     :return: Telegram HTML for the event.
     """
     if notice.kind == "unavailable":
@@ -112,23 +112,26 @@ def format_inverter_notice(notice: InverterNotice) -> str:
         if notice.observed_at is None:
             lines.append(translate("inverter.notice.time_unknown"))
         else:
-            stamp = notice.observed_at.astimezone(_KYIV).strftime("%d.%m.%Y о %H:%M")
+            stamp = notice.observed_at.astimezone(time_zone).strftime(
+                "%d.%m.%Y о %H:%M"
+            )
             lines.append(
                 translate("inverter.notice.observed").format(time=escape(stamp))
             )
     return "\n".join(lines)
 
 
-def _last_measurement(reading: Reading) -> str:
-    time = reading.observed_at.astimezone(_KYIV).strftime("%d.%m.%Y о %H:%M")
+def _last_measurement(reading: Reading, time_zone: ZoneInfo) -> str:
+    time = reading.observed_at.astimezone(time_zone).strftime("%d.%m.%Y о %H:%M")
     return translate("inverter.checked").format(time=escape(time))
 
 
-def format_inverter_overview(snapshot: InverterSnapshot) -> str:
+def format_inverter_overview(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
     """
     Render grid uncertainty and battery SOC without detailed measurements.
 
     :param snapshot: Immutable cached inverter evidence.
+    :param time_zone: Zone used for visible timestamps.
     :return: Compact escaped Ukrainian Telegram HTML.
     """
     lines = [_grid_status(snapshot)]
@@ -144,15 +147,16 @@ def format_inverter_overview(snapshot: InverterSnapshot) -> str:
     elif reading is None:
         lines.append(translate("inverter.waiting"))
     if reading is not None and (snapshot.stale or snapshot.failed):
-        lines.append(_last_measurement(reading))
+        lines.append(_last_measurement(reading, time_zone))
     return "\n".join(lines)
 
 
-def format_inverter(snapshot: InverterSnapshot) -> str:
+def format_inverter(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
     """
     Format measured values while keeping physical grid presence unknown.
 
     :param snapshot: Immutable cached view of the local reader.
+    :param time_zone: Zone used for visible timestamps.
     :return: Escaped Ukrainian Telegram HTML.
     """
     lines = [translate("inverter.title"), _grid_status(snapshot)]
@@ -183,18 +187,19 @@ def format_inverter(snapshot: InverterSnapshot) -> str:
     else:
         key = "inverter.idle"
     lines.append(translate(key).format(power=_power(abs(reading.battery_power_w))))
-    lines.append(_last_measurement(reading))
+    lines.append(_last_measurement(reading, time_zone))
     return "\n".join(lines)
 
 
 _MAX_DISPLAYED_GRID_PERIODS = 40
 
 
-def format_power_stats(stats: DailyStatistics) -> str:
+def format_power_stats(stats: DailyStatistics, *, time_zone: ZoneInfo) -> str:
     """
-    Render one Kyiv day's actual inverter counters and grid observation coverage.
+    Render one local day's actual inverter counters and grid observation coverage.
 
     :param stats: Current-run statistics for the requested date.
+    :param time_zone: Zone used for visible timestamps.
     :return: Ukrainian Telegram HTML.
     """
     lines = [
@@ -206,7 +211,9 @@ def format_power_stats(stats: DailyStatistics) -> str:
     else:
         if stats.incomplete:
             lines.append(translate("inverter.stats.partial"))
-        stamp = reading.observed_at.astimezone(_KYIV).strftime("%d.%m.%Y о %H:%M:%S")
+        stamp = reading.observed_at.astimezone(time_zone).strftime(
+            "%d.%m.%Y о %H:%M:%S"
+        )
         lines.append(translate("inverter.stats.checked").format(time=escape(stamp)))
         energy = reading.energy
         for field, value in (
@@ -226,14 +233,14 @@ def format_power_stats(stats: DailyStatistics) -> str:
         lines.append(translate("inverter.stats.unknown"))
         return "\n".join(lines)
 
-    first = stats.periods[0].start.astimezone(_KYIV).strftime("%H:%M")
+    first = stats.periods[0].start.astimezone(time_zone).strftime("%H:%M")
     lines.append(translate("inverter.stats.coverage_start").format(time=escape(first)))
     omitted = len(stats.periods) - _MAX_DISPLAYED_GRID_PERIODS
     if omitted > 0:
         lines.append(translate("inverter.stats.earlier_periods").format(count=omitted))
     for period in stats.periods[-_MAX_DISPLAYED_GRID_PERIODS:]:
-        start = period.start.astimezone(_KYIV).strftime("%H:%M")
-        end = period.end.astimezone(_KYIV).strftime("%H:%M")
+        start = period.start.astimezone(time_zone).strftime("%H:%M")
+        end = period.end.astimezone(time_zone).strftime("%H:%M")
         state = {True: "present", False: "absent", None: "unknown"}[period.present]
         lines.append(
             translate("inverter.stats.period").format(

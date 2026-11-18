@@ -8,8 +8,6 @@ from zoneinfo import ZoneInfo
 
 from app.inverter.deye_models import Reading
 
-_KYIV = ZoneInfo("Europe/Kyiv")
-
 
 @dataclass(frozen=True, slots=True)
 class GridPeriod:
@@ -24,10 +22,16 @@ class GridPeriod:
 
 class GridHistory:
     """
-    Retain coverage from this run for the latest two Kyiv calendar dates.
+    Retain coverage from this run for the latest two local calendar dates.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, time_zone: ZoneInfo) -> None:
+        """
+        Initialize an empty history for the configured calendar.
+
+        :param time_zone: Zone used to determine retained calendar dates.
+        """
+        self._time_zone = time_zone
         self._periods: list[GridPeriod] = []
         self._last: datetime | None = None
         self._present: bool | None = None
@@ -49,8 +53,8 @@ class GridHistory:
         :param present: Confirmed grid state, or None for unknown coverage.
         """
         stamp = at.astimezone(UTC)
-        cutoff_day = stamp.astimezone(_KYIV).date() - timedelta(days=1)
-        cutoff = datetime.combine(cutoff_day, time(), _KYIV).astimezone(UTC)
+        cutoff_day = stamp.astimezone(self._time_zone).date() - timedelta(days=1)
+        cutoff = datetime.combine(cutoff_day, time(), self._time_zone).astimezone(UTC)
         if self._last is not None:
             if stamp < self._last:
                 # Discard coverage that overlaps the corrected timeline.
@@ -81,8 +85,10 @@ class GridHistory:
 _SNAPSHOT_TIME = time(23, 59)
 
 
-def _snapshot_deadline(day: date) -> datetime:
-    return datetime.combine(day, _SNAPSHOT_TIME, _KYIV).astimezone(UTC)
+def _snapshot_deadline(day: date, time_zone: ZoneInfo) -> datetime:
+    local = datetime.combine(day, _SNAPSHOT_TIME, time_zone)
+    # When the last hour repeats, the snapshot belongs to its second occurrence.
+    return max(local.astimezone(UTC), local.replace(fold=1).astimezone(UTC))
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +108,13 @@ class DailyHistory:
     Retain inverter counters and snapshot attempts from the current run only.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, time_zone: ZoneInfo) -> None:
+        """
+        Initialize daily counters and snapshot attempts for the current run.
+
+        :param time_zone: Zone used for calendar dates and the snapshot deadline.
+        """
+        self._time_zone = time_zone
         self._latest: dict[date, Reading] = {}
         self._snapshots: dict[date, Reading | None] = {}
 
@@ -113,26 +125,28 @@ class DailyHistory:
         :param now: Aware current time.
         """
         stamp = now.astimezone(UTC)
-        day = stamp.astimezone(_KYIV).date()
+        day = stamp.astimezone(self._time_zone).date()
         cutoff = day - timedelta(days=1)
         self._snapshots = {
             key: reading
             for key, reading in self._snapshots.items()
-            if key >= cutoff and _snapshot_deadline(key) <= stamp
+            if key >= cutoff and _snapshot_deadline(key, self._time_zone) <= stamp
         }
 
     def seconds_until_snapshot(self, now: datetime) -> float | None:
         """
-        Find the next snapshot deadline on the current Kyiv date.
+        Find the next snapshot deadline on the current local date.
 
         :param now: Aware current time.
         :return: Seconds until the read, or None if today's cycle was attempted.
         """
         stamp = now.astimezone(UTC)
-        day = stamp.astimezone(_KYIV).date()
+        day = stamp.astimezone(self._time_zone).date()
         if day in self._snapshots:
             return None
-        return max(0.0, (_snapshot_deadline(day) - stamp).total_seconds())
+        return max(
+            0.0, (_snapshot_deadline(day, self._time_zone) - stamp).total_seconds()
+        )
 
     def begin_check(self, now: datetime) -> bool:
         """
@@ -142,7 +156,7 @@ class DailyHistory:
         :return: Whether this check is the chosen daily snapshot.
         """
         self.observe_clock(now)
-        day = now.astimezone(_KYIV).date()
+        day = now.astimezone(self._time_zone).date()
         cutoff = day - timedelta(days=1)
         ceiling = day + timedelta(days=1)
         self._latest = {
@@ -164,12 +178,14 @@ class DailyHistory:
         :param final: Whether the cycle was reserved for the daily snapshot.
         :return: Whether the reading belongs to the date when its cycle began.
         """
-        day = started_at.astimezone(_KYIV).date()
-        if reading.observed_at.astimezone(_KYIV).date() != day:
+        day = started_at.astimezone(self._time_zone).date()
+        if reading.observed_at.astimezone(self._time_zone).date() != day:
             return False
         # Serial reads arrive in acquisition order even after a clock correction.
         self._latest[day] = reading
-        if final and reading.observed_at.astimezone(UTC) >= _snapshot_deadline(day):
+        if final and reading.observed_at.astimezone(UTC) >= _snapshot_deadline(
+            day, self._time_zone
+        ):
             self._snapshots[day] = reading
         return True
 
@@ -177,18 +193,20 @@ class DailyHistory:
         self, now: datetime, *, yesterday: bool, periods: tuple[GridPeriod, ...]
     ) -> DailyStatistics:
         """
-        Select a Kyiv day and clip observed periods to its boundaries.
+        Select a local day and clip observed periods to its boundaries.
 
         :param now: Aware request time.
-        :param yesterday: Select the previous Kyiv calendar date.
+        :param yesterday: Select the previous local calendar date.
         :param periods: Current-run observed grid periods and gaps.
         :return: Available counters and independent grid coverage.
         """
-        local_now = now.astimezone(_KYIV)
+        local_now = now.astimezone(self._time_zone)
         day = local_now.date() - timedelta(days=int(yesterday))
-        start = datetime.combine(day, time(), _KYIV).astimezone(UTC)
+        start = datetime.combine(day, time(), self._time_zone).astimezone(UTC)
         end = min(
-            datetime.combine(day + timedelta(days=1), time(), _KYIV).astimezone(UTC),
+            datetime.combine(
+                day + timedelta(days=1), time(), self._time_zone
+            ).astimezone(UTC),
             now.astimezone(UTC),
         )
         final = self._snapshots.get(day)

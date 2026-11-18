@@ -38,6 +38,9 @@ updates, see [Manual deployment](deployment.md).
 
 - `YASNO_STREET` and `YASNO_HOUSE`: exact Kyiv street name and house number.
 - `NOTIFICATION_HISTORY_PATH`: absolute SQLite file path with an existing writable parent.
+- `TIME_ZONE`: optional IANA time zone for Telegram timestamps and Deye
+  calendar dates. Defaults to `Europe/Kyiv`. For Deye daily counters, use the
+  same time zone as the inverter clock. YASNO's published days use Kyiv time.
 
 `.env.example` contains example configuration, including the requested address.
 Token and recipient examples are fictional. The application does not
@@ -83,7 +86,7 @@ updates, and inline callbacks are rejected.
 - `/power_schedule`: the detailed YASNO view for today and tomorrow, including
   intervals, durations, and the last source check.
 - `/inverter`: cached local Deye measurements, their timestamp and freshness.
-- `/power_stats`: Deye counters and grid observations for the selected Kyiv date.
+- `/power_stats`: Deye counters and grid observations for the selected local date.
 - `/test`: a test notification per configured recipient, including the caller, followed by API-confirmed and unconfirmed/error counts. Arguments cannot add recipients.
 
 ### Delivery and failures
@@ -243,9 +246,11 @@ the selected group suspends reminders; an explicit applicable current-day
 schedule or NoOutages permits the corresponding return message.
 
 `/power_schedule` and schedule notifications use compact Telegram HTML with indented
-outage/electricity intervals and durations. Dates use `DD.MM.YYYY`; times use
-Europe/Kyiv. Electricity periods are derived from known schedule boundaries,
-not measurements. Unknown period boundaries and durations are omitted.
+outage/electricity intervals and durations. Dates use `DD.MM.YYYY` and timestamps
+use `TIME_ZONE`. Schedule sections retain their published Kyiv dates. When a
+displayed interval starts on a different date, its start includes that date.
+Electricity periods are derived from known schedule boundaries; unknown period
+boundaries and durations are omitted.
 In `/power_schedule`, an unpublished tomorrow schedule is mentioned only from 19:00
 Kyiv time. A published tomorrow schedule is shown immediately, and automatic
 publication notifications are not delayed until 19:00.
@@ -337,7 +342,7 @@ One local reader polls every 30 seconds, with a five-second read-cycle budget an
 no immediate retries. `/inverter` reads one cached snapshot, never the hardware.
 It shows measured load and signed grid power (positive import, negative export),
 battery SOC and charging/discharging power, and the last successful observation
-in Europe/Kyiv. Failed acquisition or 35 seconds without a successful observation
+in the configured time zone. Failed acquisition or 35 seconds without a successful observation
 marks retained values as stale. Freshness checks both monotonic elapsed time and
 the UTC age of the observation, including time spent suspended. An observation
 dated in the future after a backward clock adjustment is also treated as stale.
@@ -390,7 +395,7 @@ those counters. Coverage starts from this run's observations and missing coverag
 is marked as unknown. The report shows up to 40 recent periods to fit Telegram's
 message size and indicates when earlier periods are omitted.
 
-The monitor schedules one serialized reading at 23:59 Kyiv time. The report uses
+The monitor schedules one serialized reading at 23:59 local time. The report uses
 the observed timestamp. A missed or failed final sample uses the last suitable
 same-date reading and marks the summary incomplete. The final snapshot does not
 cover the remaining fraction of the day. A new run starts with empty local

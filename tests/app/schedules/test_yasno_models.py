@@ -1,11 +1,12 @@
 from datetime import date
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from app.schedules.yasno_models import decode_day
 
 
-def test_adjacent_outages_are_merged() -> None:
+def test_adjacent_outages_are_merged(kyiv_zone: ZoneInfo) -> None:
     day = decode_day(
         {
             "date": "2026-11-16T00:00:00+02:00",
@@ -17,6 +18,7 @@ def test_adjacent_outages_are_merged() -> None:
             ],
         },
         date(2026, 11, 16),
+        source_zone=kyiv_zone,
     )
     assert len(day.outages) == 1
     assert day.outages[0].end.hour == 2
@@ -42,7 +44,7 @@ def test_adjacent_outages_are_merged() -> None:
     ],
 )
 def test_dst_boundaries_are_not_guessed(
-    day: date, slots: list[dict[str, object]]
+    kyiv_zone: ZoneInfo, day: date, slots: list[dict[str, object]]
 ) -> None:
     with pytest.raises(ValueError):
         decode_day(
@@ -53,19 +55,23 @@ def test_dst_boundaries_are_not_guessed(
                 "slots": slots,
             },
             day,
+            source_zone=kyiv_zone,
         )
 
 
 @pytest.mark.parametrize("status", [None, "Unexpected"])
-def test_missing_or_unknown_status_is_not_normal(status: object) -> None:
+def test_missing_or_unknown_status_is_not_normal(
+    kyiv_zone: ZoneInfo, status: object
+) -> None:
     with pytest.raises(ValueError):
         decode_day(
             {"date": "2026-11-16T00:00:00+02:00", "status": status, "slots": []},
             date(2026, 11, 16),
+            source_zone=kyiv_zone,
         )
 
 
-def test_incomplete_coverage_is_not_no_outages() -> None:
+def test_incomplete_coverage_is_not_no_outages(kyiv_zone: ZoneInfo) -> None:
     with pytest.raises(ValueError):
         decode_day(
             {
@@ -74,18 +80,20 @@ def test_incomplete_coverage_is_not_no_outages() -> None:
                 "slots": [],
             },
             date(2026, 11, 16),
+            source_zone=kyiv_zone,
         )
 
 
-def test_wrong_date_cannot_resume_schedule() -> None:
+def test_wrong_date_cannot_resume_schedule(kyiv_zone: ZoneInfo) -> None:
     with pytest.raises(ValueError):
         decode_day(
             {"date": "2026-11-15T00:00:00+02:00", "status": "NoOutages", "slots": []},
             date(2026, 11, 16),
+            source_zone=kyiv_zone,
         )
 
 
-def test_midnight_is_retained_as_coverage_boundary() -> None:
+def test_midnight_is_retained_as_coverage_boundary(kyiv_zone: ZoneInfo) -> None:
     result = decode_day(
         {
             "date": "2026-11-16T00:00:00+02:00",
@@ -93,5 +101,6 @@ def test_midnight_is_retained_as_coverage_boundary() -> None:
             "slots": [{"start": 0, "end": 1440, "type": "Definite"}],
         },
         date(2026, 11, 16),
+        source_zone=kyiv_zone,
     )
     assert result.outages[0].end.date() == date(2026, 11, 17)

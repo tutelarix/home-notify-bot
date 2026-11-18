@@ -2,6 +2,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from _fixtures import bot_app as _bot_app  # noqa: F401 - register pytest fixture
@@ -139,20 +140,18 @@ async def test_ten_recipients_have_independent_results(bot_app: Any) -> None:
     ],
 )
 async def test_power_schedule_reads_monitor_snapshot_without_fetching(
-    bot_app: Any, monkeypatch: pytest.MonkeyPatch, mode: str
+    kyiv_zone: ZoneInfo, bot_app: Any, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     from dataclasses import replace
     from datetime import date, timedelta
     from unittest.mock import Mock, PropertyMock
-    from zoneinfo import ZoneInfo
 
     from app.bot.yasno_monitor import Monitor
     from app.schedules.yasno import YasnoClient
     from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
     app, calls, _ = bot_app
-    kyiv = ZoneInfo("Europe/Kyiv")
-    now = datetime(2026, 11, 16, 12, 40, tzinfo=kyiv)
+    now = datetime(2026, 11, 16, 12, 40, tzinfo=kyiv_zone)
     today = DaySchedule(
         date(2026, 11, 16),
         ScheduleStatus.APPLIES,
@@ -325,6 +324,7 @@ async def test_inverter_disabled_reports_configuration(bot_app: Any) -> None:
     ],
 )
 async def test_status_combines_only_relevant_cached_overview_lines(
+    kyiv_zone: ZoneInfo,
     bot_app: Any,
     monkeypatch: pytest.MonkeyPatch,
     yasno_state: str,
@@ -332,7 +332,6 @@ async def test_status_combines_only_relevant_cached_overview_lines(
 ) -> None:
     from datetime import timedelta
     from unittest.mock import AsyncMock, Mock, PropertyMock
-    from zoneinfo import ZoneInfo
 
     from app.bot.deye_monitor import InverterMonitor
     from app.bot.yasno_monitor import Monitor
@@ -342,7 +341,7 @@ async def test_status_combines_only_relevant_cached_overview_lines(
     from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
     app, calls, _ = bot_app
-    now = datetime(2026, 11, 16, 12, 40, tzinfo=ZoneInfo("Europe/Kyiv"))
+    now = datetime(2026, 11, 16, 12, 40, tzinfo=kyiv_zone)
     clock = Mock()
     clock.now.return_value = now
     monkeypatch.setattr("app.bot.handlers.datetime", clock)
@@ -411,19 +410,22 @@ async def test_status_combines_only_relevant_cached_overview_lines(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("day_count", "minutes"), [(2, 15), (1, 5)])
 async def test_power_schedule_sends_long_days_as_valid_ordered_html(
-    bot_app: Any, monkeypatch: pytest.MonkeyPatch, day_count: int, minutes: int
+    kyiv_zone: ZoneInfo,
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    day_count: int,
+    minutes: int,
 ) -> None:
     from datetime import timedelta
     from unittest.mock import Mock
     from xml.etree.ElementTree import fromstring
-    from zoneinfo import ZoneInfo
 
     from app.bot.yasno_formatting import format_intervals
     from app.bot.yasno_monitor import Monitor
     from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
     app, calls, _ = bot_app
-    now = datetime(2026, 11, 16, tzinfo=ZoneInfo("Europe/Kyiv"))
+    now = datetime(2026, 11, 16, tzinfo=kyiv_zone)
     days = []
     for index in range(day_count):
         midnight = now + timedelta(days=index)
@@ -457,7 +459,9 @@ async def test_power_schedule_sends_long_days_as_valid_ordered_html(
             line for line in rendered.splitlines() if line.startswith("    ")
         )
     assert intervals == [
-        row for day in days for row in format_intervals(day).splitlines()
+        row
+        for day in days
+        for row in format_intervals(day, source_zone=kyiv_zone).splitlines()
     ]
 
 
@@ -531,26 +535,46 @@ def _stats_callback(
 
 
 @pytest.mark.asyncio
-async def test_power_stats_owner_can_switch_kyiv_dates_using_cached_data(
+@pytest.mark.parametrize(
+    ("bot_app", "time_zone"),
+    [
+        (config, config.time_zone)
+        for config in (
+            Config("123456:FICTIONAL_TOKEN", (123,)),
+            Config(
+                "123456:FICTIONAL_TOKEN", (123,), time_zone=ZoneInfo("America/Toronto")
+            ),
+        )
+    ],
+    indirect=["bot_app"],
+)
+async def test_power_stats_owner_can_switch_local_dates_using_cached_data(
     bot_app: Any,
+    time_zone: ZoneInfo,
 ) -> None:
     from datetime import UTC, timedelta
     from unittest.mock import Mock
 
     from app.bot.deye_monitor import InverterMonitor
-    from app.inverter.deye_history import DailyStatistics, GridPeriod
+    from app.inverter.deye_history import DailyHistory, DailyStatistics, GridPeriod
     from app.inverter.deye_models import decode_reading
 
     app, calls, _ = bot_app
     monitor = Mock(spec=InverterMonitor)
-    checked = datetime(2026, 11, 17, 21, 57, 15, tzinfo=UTC)
+    stamp = datetime(2026, 11, 17, 23, 57, 15, tzinfo=time_zone)
+    checked = stamp.astimezone(UTC)
     counters = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
     counters.update({84: 112, 76: 101, 70: 44, 71: 55})
     reading = decode_reading(counters, observed_at=checked)
     period = GridPeriod(checked - timedelta(minutes=30), checked, None)
-    empty = DailyStatistics(checked.date() + timedelta(days=1), None, False, ())
-    previous = DailyStatistics(checked.date(), reading, True, (period,))
-    monitor.statistics.side_effect = [empty, previous, empty]
+    history = DailyHistory(time_zone=time_zone)
+    assert history.record(reading, started_at=checked, final=False)
+    today = stamp.replace(hour=0, minute=0, second=0) + timedelta(days=1)
+
+    def statistics(*, yesterday: bool = False) -> DailyStatistics:
+        return history.statistics(today, yesterday=yesterday, periods=(period,))
+
+    monitor.statistics.side_effect = statistics
     app.bot_data["inverter_monitor"] = monitor
 
     await app.process_update(make_update(app, "/power_stats"))

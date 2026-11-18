@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -12,8 +13,10 @@ def _at(seconds: int) -> datetime:
     return _NOW + timedelta(seconds=seconds)
 
 
-def test_baseline_and_transition_require_two_consecutive_observations() -> None:
-    planner = InverterPlanner()
+def test_baseline_and_transition_require_two_consecutive_observations(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    planner = InverterPlanner(time_zone=kyiv_zone)
     assert planner.reading(_at(0), grid_present=True) == ()
     assert planner.grid_present is None
     assert planner.reading(_at(30), grid_present=True) == ()
@@ -34,9 +37,10 @@ def test_baseline_and_transition_require_two_consecutive_observations() -> None:
 
 @pytest.mark.parametrize("previous", [True, False])
 def test_conflicting_sample_before_failure_does_not_extend_confirmed_period(
+    kyiv_zone: ZoneInfo,
     previous: bool,
 ) -> None:
-    planner = InverterPlanner()
+    planner = InverterPlanner(time_zone=kyiv_zone)
     planner.reading(_at(0), grid_present=previous)
     planner.reading(_at(30), grid_present=previous)
     assert planner.reading(_at(60), grid_present=not previous) == ()
@@ -59,8 +63,10 @@ def test_conflicting_sample_before_failure_does_not_extend_confirmed_period(
     )
 
 
-def test_unavailable_threshold_hourly_repeat_and_combined_recovery() -> None:
-    planner = InverterPlanner()
+def test_unavailable_threshold_hourly_repeat_and_combined_recovery(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    planner = InverterPlanner(time_zone=kyiv_zone)
     planner.reading(_at(0), grid_present=True)
     planner.reading(_at(30), grid_present=True)
     for elapsed in (60, 179):
@@ -85,8 +91,8 @@ def test_unavailable_threshold_hourly_repeat_and_combined_recovery() -> None:
     assert planner.reading(_at(4140), grid_present=False) == ()
 
 
-def test_health_recovers_without_a_verified_grid_signal() -> None:
-    planner = InverterPlanner()
+def test_health_recovers_without_a_verified_grid_signal(kyiv_zone: ZoneInfo) -> None:
+    planner = InverterPlanner(time_zone=kyiv_zone)
     assert planner.failure(_at(0), elapsed=0) == ()
     assert planner.reading(_at(30), grid_present=None) == ()
     assert planner.failure(_at(120), elapsed=120) == ()
@@ -99,8 +105,8 @@ def test_health_recovers_without_a_verified_grid_signal() -> None:
     assert all(period.present is None for period in planner.periods)
 
 
-def test_reading_recovers_while_relay_is_unconfirmed() -> None:
-    planner = InverterPlanner()
+def test_reading_recovers_while_relay_is_unconfirmed(kyiv_zone: ZoneInfo) -> None:
+    planner = InverterPlanner(time_zone=kyiv_zone)
     for elapsed in (0, 30):
         assert (
             planner.reading(_at(elapsed), grid_present=None, relay_connected=True) == ()

@@ -8,6 +8,26 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+_YASNO_SOURCE_TIME_ZONE = "Europe/Kyiv"
+_DEFAULT_TIME_ZONE = _YASNO_SOURCE_TIME_ZONE
+
+
+def _default_time_zone() -> ZoneInfo:
+    return ZoneInfo(_DEFAULT_TIME_ZONE)
+
+
+def yasno_source_zone(time_zone: ZoneInfo) -> ZoneInfo:
+    """
+    Resolve the source's schedule calendar when wiring the YASNO integration.
+
+    :param time_zone: Application time zone, reused when it matches the source.
+    :return: Zone used for YASNO calendar dates and interval boundaries.
+    """
+    if time_zone.key == _YASNO_SOURCE_TIME_ZONE:
+        return time_zone
+    return ZoneInfo(_YASNO_SOURCE_TIME_ZONE)
 
 
 class ConfigError(ValueError):
@@ -96,6 +116,7 @@ class Config:
     yasno_house: str = field(default="", repr=False)
     notification_history_path: Path | None = field(default=None, repr=False)
     deye: DeyeConfig | None = field(default=None, repr=False)
+    time_zone: ZoneInfo = field(default_factory=_default_time_zone, repr=False)
 
     @property
     def yasno(self) -> YasnoConfig | None:
@@ -143,6 +164,10 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         ids.append(number)
     if len(set(ids)) != len(ids):
         raise ConfigError("ALLOWED_TELEGRAM_USER_IDS: IDs must be different.")
+    try:
+        time_zone = ZoneInfo(env.get("TIME_ZONE", _DEFAULT_TIME_ZONE).strip())
+    except ZoneInfoNotFoundError, ValueError:
+        raise ConfigError("TIME_ZONE: a valid IANA time zone is required.") from None
     deye = _load_deye(env)
     street = env.get("YASNO_STREET", "").strip()
     house = env.get("YASNO_HOUSE", "").strip()
@@ -150,7 +175,7 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         env.get(key, "").strip()
         for key in ("YASNO_STREET", "YASNO_HOUSE", "NOTIFICATION_HISTORY_PATH")
     ):
-        return Config(token, tuple(ids), deye=deye)
+        return Config(token, tuple(ids), deye=deye, time_zone=time_zone)
     if not street or not house:
         raise ConfigError("YASNO_STREET and YASNO_HOUSE are required.")
     history = Path(env.get("NOTIFICATION_HISTORY_PATH", ""))
@@ -158,7 +183,9 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         raise ConfigError(
             "NOTIFICATION_HISTORY_PATH: an absolute file path is required."
         )
-    return Config(token, tuple(ids), street, house, history, deye=deye)
+    return Config(
+        token, tuple(ids), street, house, history, deye=deye, time_zone=time_zone
+    )
 
 
 def _load_deye(env: Mapping[str, str]) -> DeyeConfig | None:

@@ -15,7 +15,6 @@ from app.schedules.yasno_models import DaySchedule, decode_day
 _BASE_URL = "https://app.yasno.ua/api/blackout-service/public/shutdowns"
 _REQUEST_TIMEOUT_SECONDS = 10
 _CYCLE_TIMEOUT_SECONDS = 30
-_KYIV = ZoneInfo("Europe/Kyiv")
 
 
 class SourceError(Exception):
@@ -213,12 +212,15 @@ class YasnoClient:
         except ValueError, KeyError, TypeError, IndexError, OverflowError:
             raise SourceError("invalid_data") from None
 
-    async def fetch(self, address: Address, *, now: datetime) -> Snapshot:
+    async def fetch(
+        self, address: Address, *, now: datetime, source_zone: ZoneInfo
+    ) -> Snapshot:
         """
         Resolve the household and fetch evidence for its explicit group.
 
         :param address: Kyiv street and house as named by the source.
         :param now: Aware acquisition-start time used for date validation.
+        :param source_zone: Zone of the upstream calendar and slot boundaries.
         :return: Group snapshot, retaining independent day validation issues.
         :raises SourceError: If resolution, transport or shared schema fails.
         """
@@ -239,7 +241,7 @@ class YasnoClient:
                 updated = datetime.fromisoformat(raw["updatedOn"])
                 if updated.tzinfo is None:
                     raise ValueError("Invalid publication time.")
-                today = now.astimezone(_KYIV).date()
+                today = now.astimezone(source_zone).date()
                 days: list[DaySchedule | None] = []
                 issues = []
                 for name, expected in (
@@ -247,7 +249,9 @@ class YasnoClient:
                     ("tomorrow", today + timedelta(days=1)),
                 ):
                     try:
-                        days.append(decode_day(raw.get(name), expected))
+                        days.append(
+                            decode_day(raw.get(name), expected, source_zone=source_zone)
+                        )
                     except ValueError:
                         days.append(None)
                         issues.append(name)

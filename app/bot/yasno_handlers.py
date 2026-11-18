@@ -4,6 +4,7 @@ Handle schedule commands independently of general bot commands.
 
 from datetime import UTC, datetime
 from functools import partial
+from zoneinfo import ZoneInfo
 
 from telegram import Update
 from telegram.constants import MessageLimit
@@ -19,6 +20,16 @@ class ScheduleHandlers:
     """
     Render the existing schedule view from cached monitor evidence.
     """
+
+    def __init__(self, *, source_zone: ZoneInfo, time_zone: ZoneInfo) -> None:
+        """
+        Configure the schedule calendar and its display zone.
+
+        :param source_zone: Calendar zone of YASNO source data.
+        :param time_zone: Zone used for visible timestamps.
+        """
+        self._source_zone = source_zone
+        self._time_zone = time_zone
 
     async def power_schedule(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -36,6 +47,8 @@ class ScheduleHandlers:
                     monitor.status,
                     now=datetime.now(UTC),
                     max_text_length=MessageLimit.MAX_TEXT_LENGTH,
+                    source_zone=self._source_zone,
+                    time_zone=self._time_zone,
                 )
                 if isinstance(monitor, Monitor)
                 else (translate("schedule.not_configured"),)

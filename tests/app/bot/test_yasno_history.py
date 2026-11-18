@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from app.bot.delivery import DeliveryResult, DeliveryStatus
 from app.bot.yasno_history import History
@@ -23,6 +24,7 @@ def test_claim_survives_restart_and_is_per_recipient(tmp_path: Path) -> None:
 
 
 def test_restart_uses_fresh_schedule_but_history_prevents_duplicate(
+    kyiv_zone: ZoneInfo,
     tmp_path: Path,
 ) -> None:
     now = datetime(2026, 11, 16, 10, tzinfo=UTC)
@@ -31,13 +33,13 @@ def test_restart_uses_fresh_schedule_but_history_prevents_duplicate(
     snapshot = Snapshot("2.1", now, now, today, None, ())
     deadline = now + timedelta(minutes=30)
     path = tmp_path / "history.sqlite"
-    first = Planner("fictional-household")
+    first = Planner("fictional-household", source_zone=kyiv_zone)
     first.update(snapshot, now=now)
     notification = first.due(now=deadline)[0]
     with History(path) as history:
         assert history.claim(notification.identity, 123)
 
-    restarted = Planner("fictional-household")
+    restarted = Planner("fictional-household", source_zone=kyiv_zone)
     assert restarted.due(now=deadline) == ()
     restarted.update(snapshot, now=deadline)
     notification = restarted.due(now=deadline)[0]

@@ -2,6 +2,7 @@ import asyncio
 import logging
 from typing import Any
 from unittest.mock import AsyncMock, Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 from _fixtures import bot_app as _bot_app  # noqa: F401 - register pytest fixture
@@ -290,7 +291,7 @@ async def test_failed_start_does_not_report_ready(
 
 @pytest.mark.asyncio
 async def test_commands_remain_available_with_monitor_and_stop_closes_work(
-    bot_app: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    kyiv_zone: ZoneInfo, bot_app: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import httpx
 
@@ -312,6 +313,7 @@ async def test_commands_remain_available_with_monitor_and_stop_closes_work(
             recipient_ids=(123,),
             max_text_length=MessageLimit.MAX_TEXT_LENGTH,
             client=client,
+            source_zone=kyiv_zone,
         )
         await app.start()
         await app.process_update(make_update(app, "/status"))
@@ -324,15 +326,23 @@ async def test_commands_remain_available_with_monitor_and_stop_closes_work(
     assert calls[0]["text"] == translate("status.fresh_waiting")
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize(
+    ("enabled", "zone_name"),
+    [(False, "Europe/Kyiv"), (True, "Europe/Kyiv"), (True, "UTC")],
+)
 def test_optional_yasno_monitor_receives_source_config(
-    enabled: bool, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    kyiv_zone: ZoneInfo,
+    enabled: bool,
+    zone_name: str,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.core.config import load_config
 
     environment = {
         "TELEGRAM_BOT_TOKEN": "123456:FICTIONAL_TOKEN",
         "ALLOWED_TELEGRAM_USER_IDS": "123,456",
+        "TIME_ZONE": zone_name,
     }
     if enabled:
         environment.update(
@@ -350,7 +360,11 @@ def test_optional_yasno_monitor_receives_source_config(
             app.bot.send_message,
             recipient_ids=(123, 456),
             max_text_length=MessageLimit.MAX_TEXT_LENGTH,
+            source_zone=kyiv_zone,
+            time_zone=config.time_zone,
         )
+        if zone_name == "Europe/Kyiv":
+            assert factory.call_args.kwargs["source_zone"] is config.time_zone
         assert app.bot_data["schedule_monitor"] is factory.return_value
     else:
         factory.assert_not_called()
@@ -359,6 +373,7 @@ def test_optional_yasno_monitor_receives_source_config(
 
 @pytest.mark.asyncio
 async def test_deye_failure_keeps_commands_available_and_shutdown_closes_reader(
+    kyiv_zone: ZoneInfo,
     bot_app: Any,
 ) -> None:
     from app.bot.deye_monitor import InverterMonitor
@@ -377,7 +392,10 @@ async def test_deye_failure_keeps_commands_available_and_shutdown_closes_reader(
         await asyncio.Event().wait()
 
     monitor = InverterMonitor(
-        DeyeConfig("inverter.example.invalid"), client=client, sleep=sleep
+        DeyeConfig("inverter.example.invalid"),
+        client=client,
+        sleep=sleep,
+        time_zone=kyiv_zone,
     )
     app.bot_data["inverter_monitor"] = monitor
     schedule = Mock(spec=Monitor)
@@ -405,9 +423,15 @@ def test_optional_deye_monitor_receives_independent_settings(
     settings = DeyeConfig("inverter.example.invalid")
     factory = Mock()
     monkeypatch.setattr("app.bot.application.InverterMonitor", factory)
-    app = build_application(Config("123456:FICTIONAL_TOKEN", (123,), deye=settings))
+    config = Config(
+        "123456:FICTIONAL_TOKEN", (123,), deye=settings, time_zone=ZoneInfo("UTC")
+    )
+    app = build_application(config)
     factory.assert_called_once_with(
-        settings, send=app.bot.send_message, recipient_ids=(123,)
+        settings,
+        send=app.bot.send_message,
+        recipient_ids=(123,),
+        time_zone=config.time_zone,
     )
     assert app.bot_data["inverter_monitor"] is factory.return_value
     assert "schedule_monitor" not in app.bot_data
@@ -444,13 +468,13 @@ def test_optional_deye_monitor_receives_independent_settings(
     ],
 )
 async def test_deye_relay_notifications_through_application(
+    kyiv_zone: ZoneInfo,
     bot_app: Any,
     monkeypatch: pytest.MonkeyPatch,
     samples: tuple[int | None, ...],
     notices: dict[int, tuple[str, ...]],
 ) -> None:
     from datetime import UTC, datetime, timedelta
-    from zoneinfo import ZoneInfo
 
     from app.bot.deye_monitor import InverterMonitor
     from app.core.config import DeyeConfig
@@ -460,7 +484,6 @@ async def test_deye_relay_notifications_through_application(
     _, calls, _ = bot_app
     recipients = (123, 456)
     start = datetime(2026, 11, 18, 9, tzinfo=UTC)
-    kyiv = ZoneInfo("Europe/Kyiv")
     elapsed = 0.0
     sample_index = 0
     sleeping: asyncio.Queue[float] = asyncio.Queue()
@@ -506,7 +529,7 @@ async def test_deye_relay_notifications_through_application(
                     resume.release()
                 assert await asyncio.wait_for(sleeping.get(), 1) == 30
                 if parts := notices.get(sample_index):
-                    first = (clock() - timedelta(seconds=30)).astimezone(kyiv)
+                    first = (clock() - timedelta(seconds=30)).astimezone(kyiv_zone)
                     expected.append(
                         "\n".join(
                             translate("inverter.notice." + key).format(

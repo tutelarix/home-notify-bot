@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -16,14 +17,16 @@ _NOW = datetime(2026, 11, 17, 10, tzinfo=UTC)
     [(-2566, "inverter.charge"), (1200, "inverter.discharge"), (0, "inverter.idle")],
 )
 def test_cached_values_show_signed_power_and_unknown_physical_grid(
-    power: int, key: str
+    kyiv_zone: ZoneInfo, power: int, key: str
 ) -> None:
     registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
     registers[169], registers[178], registers[184], registers[194] = 500, 283, 85, 1
     reading = replace(
         decode_reading(registers, observed_at=_NOW), battery_power_w=power
     )
-    text = format_inverter(InverterSnapshot(reading, _NOW, stale=False))
+    text = format_inverter(
+        InverterSnapshot(reading, _NOW, stale=False), time_zone=kyiv_zone
+    )
     assert translate("inverter.grid_unknown") in text
     assert (
         translate("inverter.relay").format(state=translate("inverter.relay.connected"))
@@ -32,21 +35,23 @@ def test_cached_values_show_signed_power_and_unknown_physical_grid(
     assert translate(key).split("{power}")[0] in text
     assert "17.11.2026 о 12:00" in text
     assert translate("inverter.stale") not in text
-    stale = format_inverter(InverterSnapshot(reading, _NOW, failed=True))
+    stale = format_inverter(
+        InverterSnapshot(reading, _NOW, failed=True), time_zone=kyiv_zone
+    )
     assert (
         translate("inverter.stale") in stale and translate("inverter.failed") in stale
     )
     assert "17.11.2026 о 12:00" in stale
 
 
-def test_startup_has_no_fabricated_values() -> None:
-    text = format_inverter(InverterSnapshot())
+def test_startup_has_no_fabricated_values(kyiv_zone: ZoneInfo) -> None:
+    text = format_inverter(InverterSnapshot(), time_zone=kyiv_zone)
     assert translate("inverter.waiting") in text
     assert translate("inverter.grid_unknown") in text
     assert "0,00" not in text
 
 
-def test_dynamic_values_are_html_escaped() -> None:
+def test_dynamic_values_are_html_escaped(kyiv_zone: ZoneInfo) -> None:
     class _UntrustedInt(int):
         def __str__(self) -> str:
             return "<85>"
@@ -58,7 +63,8 @@ def test_dynamic_values_are_html_escaped() -> None:
     text = format_inverter(
         InverterSnapshot(
             replace(reading, battery_soc_percent=_UntrustedInt(85)), _NOW, stale=False
-        )
+        ),
+        time_zone=kyiv_zone,
     )
     assert "&lt;85&gt;" in text and "<85>" not in text
 

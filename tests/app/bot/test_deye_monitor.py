@@ -38,6 +38,7 @@ _NOW = datetime(2026, 11, 17, 10, tzinfo=UTC)
     ],
 )
 async def test_normalization_rechecks_latest_reading_for_each_recipient(
+    kyiv_zone: ZoneInfo,
     monkeypatch: pytest.MonkeyPatch,
     channel: Channel,
     register: int,
@@ -115,6 +116,7 @@ async def test_normalization_rechecks_latest_reading_for_each_recipient(
         clock=clock,
         monotonic=lambda: elapsed,
         sleep=sleep,
+        time_zone=kyiv_zone,
     )
     monitor.start()
     try:
@@ -167,6 +169,7 @@ async def test_normalization_rechecks_latest_reading_for_each_recipient(
 
 @pytest.mark.asyncio
 async def test_unattempted_normalization_survives_a_gap_until_reconfirmed(
+    kyiv_zone: ZoneInfo,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     elapsed = 0
@@ -228,6 +231,7 @@ async def test_unattempted_normalization_survives_a_gap_until_reconfirmed(
         clock=clock,
         monotonic=lambda: elapsed,
         sleep=sleep,
+        time_zone=kyiv_zone,
     )
     expected = [("grid", 123), ("grid", 456)]
     monitor.start()
@@ -257,7 +261,9 @@ async def test_unattempted_normalization_survives_a_gap_until_reconfirmed(
 
 
 @pytest.mark.asyncio
-async def test_polling_publishes_cached_values_and_retains_stale_evidence() -> None:
+async def test_polling_publishes_cached_values_and_retains_stale_evidence(
+    kyiv_zone: ZoneInfo,
+) -> None:
     elapsed = [0.0]
     sleeps: asyncio.Queue[float] = asyncio.Queue()
     resume = asyncio.Event()
@@ -282,6 +288,7 @@ async def test_polling_publishes_cached_values_and_retains_stale_evidence() -> N
         clock=lambda: _NOW + timedelta(seconds=elapsed[0]),
         monotonic=lambda: elapsed[0],
         sleep=sleep,
+        time_zone=kyiv_zone,
     )
     assert monitor.status.reading is None
     monitor.start()
@@ -314,6 +321,7 @@ async def test_polling_publishes_cached_values_and_retains_stale_evidence() -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["late", "malformed", "suspend", "clock_rollback"])
 async def test_late_or_malformed_read_is_not_published_as_fresh(
+    kyiv_zone: ZoneInfo,
     case: str,
 ) -> None:
     elapsed = [0.0]
@@ -347,6 +355,7 @@ async def test_late_or_malformed_read_is_not_published_as_fresh(
         clock=lambda: wall[0],
         monotonic=lambda: elapsed[0],
         sleep=sleep,
+        time_zone=kyiv_zone,
     )
     monitor.start()
     try:
@@ -358,7 +367,7 @@ async def test_late_or_malformed_read_is_not_published_as_fresh(
 
 
 @pytest.mark.asyncio
-async def test_stop_cancels_pending_read_and_closes_client() -> None:
+async def test_stop_cancels_pending_read_and_closes_client(kyiv_zone: ZoneInfo) -> None:
     entered = asyncio.Event()
     cancelled = asyncio.Event()
 
@@ -372,7 +381,9 @@ async def test_stop_cancels_pending_read_and_closes_client() -> None:
 
     client = AsyncMock(spec=DeyeClient)
     client.read.side_effect = read
-    monitor = InverterMonitor(DeyeConfig("inverter.example.invalid"), client=client)
+    monitor = InverterMonitor(
+        DeyeConfig("inverter.example.invalid"), client=client, time_zone=kyiv_zone
+    )
     monitor.start()
     await asyncio.wait_for(entered.wait(), 1)
     await asyncio.wait_for(monitor.stop(), 1)
@@ -393,6 +404,7 @@ async def test_stop_cancels_pending_read_and_closes_client() -> None:
     ],
 )
 async def test_freshness_accounts_for_suspend_and_wall_clock_changes(
+    kyiv_zone: ZoneInfo,
     wall_seconds: int,
     elapsed_seconds: int,
     stale: bool,
@@ -421,6 +433,7 @@ async def test_freshness_accounts_for_suspend_and_wall_clock_changes(
         clock=lambda: wall[0],
         monotonic=lambda: elapsed[0],
         sleep=sleep,
+        time_zone=kyiv_zone,
     )
     monitor.start()
     try:
@@ -458,16 +471,15 @@ async def test_freshness_accounts_for_suspend_and_wall_clock_changes(
     ],
 )
 async def test_grid_coverage_distinguishes_clock_jumps_from_dst(
-    start: datetime, adjustment: int
+    kyiv_zone: ZoneInfo, start: datetime, adjustment: int
 ) -> None:
-    kyiv = ZoneInfo("Europe/Kyiv")
     elapsed = 0
     sleeps: asyncio.Queue[float] = asyncio.Queue()
     resume = asyncio.Event()
 
     def clock() -> datetime:
         offset = adjustment if elapsed >= 90 else 0
-        return (start + timedelta(seconds=elapsed + offset)).astimezone(kyiv)
+        return (start + timedelta(seconds=elapsed + offset)).astimezone(kyiv_zone)
 
     async def read() -> Reading:
         registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
@@ -488,6 +500,7 @@ async def test_grid_coverage_distinguishes_clock_jumps_from_dst(
         clock=clock,
         monotonic=lambda: elapsed,
         sleep=sleep,
+        time_zone=kyiv_zone,
     )
     monitor.start()
     try:
@@ -499,7 +512,7 @@ async def test_grid_coverage_distinguishes_clock_jumps_from_dst(
                 assert monitor.status.grid_present is None
         end = clock().astimezone(UTC)
         if adjustment == 0:
-            assert start.astimezone(kyiv).utcoffset() != clock().utcoffset()
+            assert start.astimezone(kyiv_zone).utcoffset() != clock().utcoffset()
             assert end - start == timedelta(minutes=2)
             assert monitor.statistics().periods == (GridPeriod(start, end, True),)
         else:
@@ -520,6 +533,7 @@ async def test_grid_coverage_distinguishes_clock_jumps_from_dst(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verified_signal", [False, True])
 async def test_availability_notices_use_independent_delivery_cycles(
+    kyiv_zone: ZoneInfo,
     verified_signal: bool,
 ) -> None:
     from telegram.error import TelegramError
@@ -566,6 +580,7 @@ async def test_availability_notices_use_independent_delivery_cycles(
         clock=clock,
         monotonic=lambda: elapsed,
         sleep=sleep,
+        time_zone=kyiv_zone,
     )
 
     async def advance(seconds: int) -> None:
@@ -619,6 +634,7 @@ async def test_availability_notices_use_independent_delivery_cycles(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_failure_seconds", [5, 0])
 async def test_unavailable_deadline_is_checked_even_before_a_successful_poll(
+    kyiv_zone: ZoneInfo,
     first_failure_seconds: int,
 ) -> None:
     elapsed = 0
@@ -666,6 +682,7 @@ async def test_unavailable_deadline_is_checked_even_before_a_successful_poll(
         clock=clock,
         monotonic=lambda: elapsed,
         sleep=sleep,
+        time_zone=kyiv_zone,
     )
     monitor.start()
     try:
@@ -703,10 +720,14 @@ async def test_unavailable_deadline_is_checked_even_before_a_successful_poll(
 @pytest.mark.parametrize(
     "outcome", ["success", "failure", "crosses_midnight", "suspend"]
 )
+@pytest.mark.parametrize("zone_name", [None, "America/Toronto"])
 async def test_monitor_serializes_daily_snapshot_and_keeps_date_local(
+    kyiv_zone: ZoneInfo,
     outcome: str,
+    zone_name: str | None,
 ) -> None:
-    wall = datetime(2026, 11, 17, 23, 58, 45, tzinfo=ZoneInfo("Europe/Kyiv"))
+    time_zone = kyiv_zone if zone_name is None else ZoneInfo(zone_name)
+    wall = datetime(2026, 11, 17, 23, 58, 45, tzinfo=time_zone)
     elapsed = 0
     sleeps: asyncio.Queue[float] = asyncio.Queue()
     resume = asyncio.Event()
@@ -745,6 +766,7 @@ async def test_monitor_serializes_daily_snapshot_and_keeps_date_local(
         clock=lambda: wall,
         monotonic=lambda: elapsed,
         sleep=sleep,
+        time_zone=time_zone,
     )
     monitor.start()
     try:

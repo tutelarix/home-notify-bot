@@ -24,11 +24,25 @@ def test_load_config(ids: str, expected: tuple[int, ...], tmp_path: Path) -> Non
     assert config.telegram_bot_token == _TOKEN
     assert config.allowed_telegram_user_ids == expected
     assert config.deye is None
+    assert config.time_zone.key == "Europe/Kyiv"
     assert config.yasno == YasnoConfig(
         "Fictional Street", "7", tmp_path / "history.sqlite"
     )
     assert _TOKEN not in repr(config)
     assert _TOKEN not in str(config)
+
+
+def test_time_zone_accepts_an_iana_zone_and_rejects_an_unknown_zone() -> None:
+    env = {
+        "TELEGRAM_BOT_TOKEN": _TOKEN,
+        "ALLOWED_TELEGRAM_USER_IDS": "123",
+        "TIME_ZONE": " America/Toronto ",
+    }
+    assert load_config(env).time_zone.key == "America/Toronto"
+    unknown = "Invalid/Fictional_Zone"
+    with pytest.raises(ConfigError, match="TIME_ZONE") as error:
+        load_config({**env, "TIME_ZONE": unknown})
+    assert unknown not in str(error.value)
 
 
 @pytest.mark.parametrize("token", [None, "   "])

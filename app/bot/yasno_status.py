@@ -10,13 +10,13 @@ from zoneinfo import ZoneInfo
 from app.bot.yasno_formatting import (
     format_day_heading,
     format_intervals,
+    format_schedule_time,
     message_text_length,
     split_schedule_day,
 )
 from app.i18n.messages import translate
 from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
 
-_KYIV = ZoneInfo("Europe/Kyiv")
 _TOMORROW_WAITING_HOUR = 19
 
 
@@ -38,12 +38,17 @@ class StatusSnapshot:
 
 
 def _line(
-    day: DaySchedule | None, *, expected: date, tomorrow: bool, stale: bool = False
+    day: DaySchedule | None,
+    *,
+    expected: date,
+    tomorrow: bool,
+    source_zone: ZoneInfo,
+    time_zone: ZoneInfo,
+    stale: bool = False,
 ) -> str:
+    today = expected - timedelta(days=int(tomorrow))
     prefix = (
-        format_day_heading(
-            expected, today=expected - timedelta(days=1) if tomorrow else expected
-        )
+        format_day_heading(expected, today=today if source_zone == time_zone else None)
         + "\n"
     )
     if day is None:
@@ -70,12 +75,12 @@ def _line(
         prefix
         + translate("schedule.stale" if stale else "schedule.basis")
         + "\n"
-        + format_intervals(day)
+        + format_intervals(day, source_zone=source_zone, time_zone=time_zone)
     )
 
 
 def _next_event(
-    days: tuple[DaySchedule, ...], now: datetime
+    days: tuple[DaySchedule, ...], now: datetime, source_zone: ZoneInfo
 ) -> tuple[datetime, str] | None:
     known = {day.day: day for day in days}
     spans: list[Interval] = []
@@ -90,7 +95,7 @@ def _next_event(
     events = []
     for span in spans:
         for stamp, kind in ((span.start, "outage"), (span.end, "restoration")):
-            local = stamp.astimezone(_KYIV)
+            local = stamp.astimezone(source_zone)
             if local.time() == time():
                 neighbor = known.get(
                     local.date() - timedelta(days=1)
@@ -108,22 +113,27 @@ def _next_event(
 
 
 def _usable_event(
-    snapshot: StatusSnapshot, by_date: dict[date, DaySchedule], now: datetime
+    snapshot: StatusSnapshot,
+    by_date: dict[date, DaySchedule],
+    now: datetime,
+    source_zone: ZoneInfo,
 ) -> tuple[datetime, str] | None:
-    current = by_date.get(now.astimezone(_KYIV).date())
+    current = by_date.get(now.astimezone(source_zone).date())
     if (
         current is None
         or current.status not in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
         or snapshot.emergency
     ):
         return None
-    return _next_event(tuple(by_date.values()), now)
+    return _next_event(tuple(by_date.values()), now, source_zone)
 
 
-def _event_time(stamp: datetime, *, now: datetime) -> tuple[bool, str]:
-    local = stamp.astimezone(_KYIV)
-    dated = local.date() != now.astimezone(_KYIV).date()
-    return dated, local.strftime("%d.%m.%Y о %H:%M" if dated else "%H:%M")
+def _event_time(
+    stamp: datetime, *, now: datetime, time_zone: ZoneInfo
+) -> tuple[bool, str]:
+    local = stamp.astimezone(time_zone)
+    dated = local.date() != now.astimezone(time_zone).date()
+    return dated, format_schedule_time(local, dated=dated)
 
 
 def _display_days(snapshot: StatusSnapshot, today: date) -> dict[date, DaySchedule]:
@@ -145,12 +155,20 @@ def _confirmed_days(
     }
 
 
-def format_schedule_overview(snapshot: StatusSnapshot, *, now: datetime) -> str:
+def format_schedule_overview(
+    snapshot: StatusSnapshot,
+    *,
+    now: datetime,
+    source_zone: ZoneInfo,
+    time_zone: ZoneInfo | None = None,
+) -> str:
     """
     Render a planned transition and any relevant YASNO warnings.
 
     :param snapshot: Cached schedule evidence.
     :param now: Aware command time.
+    :param source_zone: Zone used for the schedule calendar and boundaries.
+    :param time_zone: Display zone for the next event, defaulting to the source zone.
     :return: Compact Ukrainian schedule status.
     """
     lines = []
@@ -158,7 +176,7 @@ def format_schedule_overview(snapshot: StatusSnapshot, *, now: datetime) -> str:
         lines.append(translate("status.monitor_unavailable"))
     elif snapshot.failed:
         lines.append(translate("status.check_failed"))
-    today = now.astimezone(_KYIV).date()
+    today = now.astimezone(source_zone).date()
     by_date = _display_days(snapshot, today)
     current = by_date.get(today)
     confirmed = _confirmed_days(snapshot, by_date)
@@ -173,19 +191,19 @@ def format_schedule_overview(snapshot: StatusSnapshot, *, now: datetime) -> str:
         return "\n".join([*lines, translate("overview.emergency_stale")])
     if snapshot.successful_at is None and not snapshot.days:
         return "\n".join(lines) or translate("status.fresh_waiting")
-    event = _usable_event(snapshot, confirmed, now)
+    event = _usable_event(snapshot, confirmed, now, source_zone)
     if event is None:
         return "\n".join(lines) or translate("overview.no_planned_event")
     stamp, kind = event
-    dated, when = _event_time(stamp, now=now)
+    dated, when = _event_time(stamp, now=now, time_zone=time_zone or source_zone)
     key = "overview.next_date." if dated else "overview.next."
     return "\n".join([*lines, translate(key + kind).format(time=when)])
 
 
 def _status_sections(
-    snapshot: StatusSnapshot, now: datetime
+    snapshot: StatusSnapshot, now: datetime, source_zone: ZoneInfo, time_zone: ZoneInfo
 ) -> tuple[str, str, str, str]:
-    local = now.astimezone(_KYIV)
+    local = now.astimezone(source_zone)
     today = local.date()
     tomorrow = today + timedelta(days=1)
     by_date = _display_days(snapshot, today)
@@ -213,6 +231,8 @@ def _status_sections(
         current,
         expected=today,
         tomorrow=False,
+        source_zone=source_zone,
+        time_zone=time_zone,
         stale=today not in confirmed
         or (
             snapshot.emergency
@@ -220,10 +240,10 @@ def _status_sections(
             and current.status is not ScheduleStatus.EMERGENCY
         ),
     )
-    event = _usable_event(snapshot, confirmed, now)
+    event = _usable_event(snapshot, confirmed, now, source_zone)
     if event is not None:
         stamp, kind = event
-        dated, when = _event_time(stamp, now=now)
+        dated, when = _event_time(stamp, now=now, time_zone=time_zone)
         key = "status.next_date." if dated else "status.next."
         today_text += "\n\n" + translate(key + kind).format(time=when)
     tomorrow_day = by_date.get(tomorrow)
@@ -237,6 +257,8 @@ def _status_sections(
             tomorrow_day,
             expected=tomorrow,
             tomorrow=True,
+            source_zone=source_zone,
+            time_zone=time_zone,
             stale=tomorrow not in confirmed,
         )
     if snapshot.successful_at:
@@ -245,27 +267,44 @@ def _status_sections(
             if snapshot.failed or snapshot.unavailable
             else "status.checked"
         ).format(
-            time=snapshot.successful_at.astimezone(_KYIV).strftime("%d.%m.%Y о %H:%M")
+            time=snapshot.successful_at.astimezone(time_zone).strftime(
+                "%d.%m.%Y о %H:%M"
+            )
         )
     else:
         closing = translate("status.never_checked")
     return opening, today_text, tomorrow_text, closing
 
 
-def format_status(snapshot: StatusSnapshot, *, now: datetime) -> str:
+def format_status(
+    snapshot: StatusSnapshot,
+    *,
+    now: datetime,
+    source_zone: ZoneInfo,
+    time_zone: ZoneInfo | None = None,
+) -> str:
     """
     Render current dated evidence with explicit uncertainty and outage labels.
 
     :param snapshot: One immutable monitor view, read once by the caller.
     :param now: Aware command time.
+    :param source_zone: Zone used for the schedule calendar and boundaries.
+    :param time_zone: Display zone for timestamps, defaulting to the source zone.
     :return: Ukrainian status text without performing I/O.
     """
-    opening, today, tomorrow, closing = _status_sections(snapshot, now)
+    opening, today, tomorrow, closing = _status_sections(
+        snapshot, now, source_zone, time_zone or source_zone
+    )
     return "\n\n".join(filter(None, (opening + today, tomorrow, closing)))
 
 
 def format_status_messages(
-    snapshot: StatusSnapshot, *, now: datetime, max_text_length: int
+    snapshot: StatusSnapshot,
+    *,
+    now: datetime,
+    max_text_length: int,
+    source_zone: ZoneInfo,
+    time_zone: ZoneInfo | None = None,
 ) -> tuple[str, ...]:
     """
     Format a schedule reply, splitting by date and then by complete rows.
@@ -273,9 +312,13 @@ def format_status_messages(
     :param snapshot: Cached monitor evidence.
     :param now: Aware command time.
     :param max_text_length: Maximum visible characters per message.
+    :param source_zone: Zone used for the schedule calendar and boundaries.
+    :param time_zone: Display zone for timestamps, defaulting to the source zone.
     :return: Ordered, self-contained HTML messages.
     """
-    opening, today, tomorrow, closing = _status_sections(snapshot, now)
+    opening, today, tomorrow, closing = _status_sections(
+        snapshot, now, source_zone, time_zone or source_zone
+    )
     text = "\n\n".join(filter(None, (opening + today, tomorrow, closing)))
     if message_text_length(text) <= max_text_length:
         return (text,)

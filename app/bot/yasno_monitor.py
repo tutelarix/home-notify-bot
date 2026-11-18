@@ -18,6 +18,7 @@ from app.bot.delivery import deliver_many
 from app.bot.yasno_formatting import (
     format_group_change_pages,
     format_notification,
+    format_schedule_change_pages,
     message_text_length,
 )
 from app.bot.yasno_history import History
@@ -50,6 +51,8 @@ class Monitor:
         *,
         recipient_ids: tuple[int, ...],
         max_text_length: int,
+        source_zone: ZoneInfo,
+        time_zone: ZoneInfo | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         """
@@ -59,9 +62,13 @@ class Monitor:
         :param send: Notification sender.
         :param recipient_ids: Independently configured notification recipients.
         :param max_text_length: Maximum visible characters accepted by the sender.
+        :param source_zone: Zone used for the YASNO calendar and slot boundaries.
+        :param time_zone: Display zone for timestamps, defaulting to the source zone.
         :param client: Optional externally owned HTTP client for offline tests.
         """
         self._config = config
+        self._source_zone = source_zone
+        self._time_zone = time_zone if time_zone is not None else source_zone
         self._recipient_ids = recipient_ids
         self._max_text_length = max_text_length
         self._send = send
@@ -112,11 +119,21 @@ class Monitor:
         history = self._history
         if history is None:
             return
+        render = partial(
+            format_notification,
+            source_zone=self._source_zone,
+            time_zone=self._time_zone,
+        )
         for message in messages:
             identity = message.identity
             scope = hashlib.sha256(
                 f"{self._config.street}:{self._config.house}".encode()
             ).hexdigest()
+            dated_change = message.key in (
+                "schedule.changed",
+                "schedule.tomorrow",
+                "schedule.group_changed",
+            )
             if message.key in (
                 "schedule.emergency",
                 "schedule.resumed",
@@ -128,11 +145,7 @@ class Monitor:
                     scope + ":state",
                     message.key + ":" + message.values.get("group", ""),
                 )
-            elif message.key in (
-                "schedule.changed",
-                "schedule.tomorrow",
-                "schedule.group_changed",
-            ):
+            elif dated_change:
                 identity = history.notification_identity(
                     scope + ":change:" + message.values.get("date", ""),
                     message.identity
@@ -140,8 +153,8 @@ class Monitor:
                     else message.values["revision"],
                 )
             text = (
-                format_notification(message)
-                if message.key in ("schedule.group_changed", "schedule.resumed")
+                render(message)
+                if dated_change or message.key == "schedule.resumed"
                 else None
             )
             includes_tomorrow = message.values.get("tomorrow_status") in (
@@ -155,9 +168,9 @@ class Monitor:
             ):
                 # Leave tomorrow's own notification eligible for delivery.
                 includes_tomorrow = False
-                text = format_notification(replace(message, days=message.days[:1]))
+                text = render(replace(message, days=message.days[:1]))
                 if message_text_length(text) > self._max_text_length:
-                    text = format_notification(replace(message, days=()))
+                    text = render(replace(message, days=()))
             state_covers: tuple[str, ...] = ()
             if message.key == "schedule.group_changed":
                 state_key = _STATE_NOTIFICATION_KEYS.get(message.values["today_status"])
@@ -179,14 +192,26 @@ class Monitor:
                 )
                 tomorrow_covers = (tomorrow_identity,)
             if (
-                message.key == "schedule.group_changed"
+                dated_change
                 and text is not None
                 and message_text_length(text) > self._max_text_length
             ):
-                today_pages, tomorrow_pages = format_group_change_pages(
-                    message, max_text_length=self._max_text_length
-                )
-                pages = today_pages + tomorrow_pages
+                if message.key == "schedule.group_changed":
+                    today_pages, tomorrow_pages = format_group_change_pages(
+                        message,
+                        max_text_length=self._max_text_length,
+                        source_zone=self._source_zone,
+                        time_zone=self._time_zone,
+                    )
+                    pages = today_pages + tomorrow_pages
+                else:
+                    # Pending reminders keep their own claims on a split schedule.
+                    pages = format_schedule_change_pages(
+                        message,
+                        max_text_length=self._max_text_length,
+                        source_zone=self._source_zone,
+                        time_zone=self._time_zone,
+                    )
                 for number, page in enumerate(pages, start=1):
                     part = identity if number == 1 else f"{identity}:part:{number}"
                     covers = state_covers if number == 1 else ()
@@ -197,7 +222,7 @@ class Monitor:
             await self._deliver_part(
                 history,
                 identity,
-                text if text is not None else partial(format_notification, message),
+                text if text is not None else partial(render, message),
                 covers=message.covers + state_covers + tomorrow_covers,
             )
 
@@ -249,7 +274,7 @@ class Monitor:
     def _publish_status(
         self, snapshot: Snapshot, now: datetime, *, current_valid: bool
     ) -> None:
-        today = now.astimezone(ZoneInfo("Europe/Kyiv")).date()
+        today = now.astimezone(self._source_zone).date()
         tomorrow = today + timedelta(days=1)
         prior_days = (
             {day.day: day for day in self._status.days if day.day >= today}
@@ -295,7 +320,7 @@ class Monitor:
         )
         current_valid = (
             snapshot.today is not None
-            and snapshot.today.day == now.astimezone(ZoneInfo("Europe/Kyiv")).date()
+            and snapshot.today.day == now.astimezone(self._source_zone).date()
         )
         if regressing:
             raise SourceError("regressing_data")
@@ -396,7 +421,12 @@ class Monitor:
                 f"Київ:{self._config.street}:{self._config.house}".encode()
             ).hexdigest()
             marker = namespace + ":emergency"
-            planner = Planner(namespace, emergency=history.marker(marker) == "true")
+            planner = Planner(
+                namespace,
+                source_zone=self._source_zone,
+                time_zone=self._time_zone,
+                emergency=history.marker(marker) == "true",
+            )
             source = YasnoClient(client)
             loop = asyncio.get_running_loop()
             next_refresh = loop.time()
@@ -408,6 +438,7 @@ class Monitor:
                         source.fetch(
                             Address(self._config.street, self._config.house),
                             now=now,
+                            source_zone=self._source_zone,
                         )
                     )
                 if refresh is not None and refresh.done():
