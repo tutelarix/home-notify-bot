@@ -101,6 +101,8 @@
   "inverter.notice.recovered": "✅ <b>Дані Deye знову доступні</b>",
   "inverter.notice.grid_lost": "🔴 <b>Мережа зникла</b>",
   "inverter.notice.grid_restored": "🟢 <b>Мережа відновилася</b>",
+  "inverter.notice.relay_disconnected": "🔌 <b>Інвертор відключився від мережі</b>",
+  "inverter.notice.relay_connected": "🔗 <b>Інвертор підключився до мережі</b>",
   "inverter.notice.time_unknown": "Час переходу невідомий через перерву в спостереженнях.",
   "inverter.notice.observed": "Вперше зафіксовано: {time}",
   "inverter.failed": "⚠️ Остання перевірка Deye не вдалася",
