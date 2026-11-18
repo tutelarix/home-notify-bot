@@ -170,7 +170,12 @@ async def test_power_schedule_reads_monitor_snapshot_without_fetching(
             "empty": ScheduleStatus.APPLIES,
         }[mode]
         today = DaySchedule(today.day, status, ())
-        view = replace(view, days=(today, tomorrow), emergency=mode == "emergency")
+        view = replace(
+            view,
+            days=(today, tomorrow),
+            emergency=mode == "emergency",
+            confirmed_today=today.day,
+        )
     if mode == "failed":
         view = replace(view, failed=True)
     if mode == "startup":

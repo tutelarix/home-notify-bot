@@ -55,6 +55,26 @@ def test_reminders_and_metadata_only_refresh(kyiv_zone: ZoneInfo) -> None:
     assert len(at) == 1 and at[0].key == "schedule.at"
 
 
+def test_older_current_schedule_cannot_restore_cancelled_reminders(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    from dataclasses import replace
+
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    planned = snapshot()
+    cancelled = _NOW + timedelta(minutes=10)
+    revised = replace(snapshot(ScheduleStatus.NO_OUTAGES), updated_at=cancelled)
+    older = replace(planned, updated_at=cancelled - timedelta(minutes=1))
+
+    planner.update(planned, now=_NOW)
+    assert [message.key for message in planner.update(revised, now=cancelled)] == [
+        "schedule.changed"
+    ]
+    assert planner.update(older, now=cancelled + timedelta(minutes=1)) == ()
+    assert planner.due(now=_NOW + timedelta(minutes=30)) == ()
+    assert planner.due(now=_NOW + timedelta(hours=1)) == ()
+
+
 def test_synthetic_emergency_requires_positive_resumption(kyiv_zone: ZoneInfo) -> None:
     planner = Planner("fictional-household", source_zone=kyiv_zone)
     assert (
@@ -323,6 +343,370 @@ def test_refresh_preserves_known_event_during_timer_grace(kyiv_zone: ZoneInfo) -
     late = _NOW + timedelta(hours=1, seconds=1)
     planner.update(snapshot(), now=late)
     assert planner.due(now=late)[0].key == "schedule.at"
+
+
+@pytest.mark.parametrize("known_before_midnight", [False, True])
+def test_rollover_emergency_forecast_cannot_confirm_midnight_restoration(
+    kyiv_zone: ZoneInfo, known_before_midnight: bool
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(hours=2)
+    revised = DaySchedule(
+        initial.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(midnight - timedelta(hours=1), midnight),),
+    )
+    last_day = (
+        revised
+        if known_before_midnight
+        else DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    )
+    current = DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    planner.update(
+        Snapshot("2.1", initial, initial, last_day, current, ()), now=initial
+    )
+    forecast = DaySchedule(midnight.date(), ScheduleStatus.EMERGENCY, ())
+    crossed = Snapshot(
+        "2.1", midnight - timedelta(seconds=1), midnight, revised, forecast, ()
+    )
+    assert planner.update(crossed, now=midnight) == ()
+    assert planner.due(now=midnight) == ()
+    assert not planner.emergency
+    one_second_later = midnight + timedelta(seconds=1)
+    older = Snapshot("2.1", crossed.retrieved_at, initial, last_day, current, ())
+    planner.update(older, now=one_second_later)
+    assert planner.due(now=one_second_later) == ()
+
+    two_seconds_later = midnight + timedelta(seconds=2)
+    confirmed = Snapshot("2.1", crossed.retrieved_at, midnight, revised, current, ())
+    planner.update(confirmed, now=two_seconds_later)
+    notices = planner.due(now=two_seconds_later)
+    if known_before_midnight:
+        (notice,) = notices
+        assert notice.key == "schedule.at" and notice.values["kind"] == "restoration"
+    else:
+        assert notices == ()
+
+
+def test_newer_emergency_forecast_is_not_evidence_for_a_midnight_boundary(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(hours=2)
+    published = midnight - timedelta(hours=1)
+    previous = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    today = DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
+    emergency = DaySchedule(midnight.date(), ScheduleStatus.EMERGENCY, ())
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    planner.update(
+        Snapshot("2.1", initial, initial, previous, None, ("tomorrow",)), now=initial
+    )
+    planner.update(
+        Snapshot("2.1", published, published, None, emergency, ("today",)),
+        now=published,
+    )
+    confirmed = Snapshot(
+        "2.1", midnight, initial + timedelta(minutes=30), today, None, ("tomorrow",)
+    )
+    planner.update(confirmed, now=midnight)
+    revised = DaySchedule(
+        initial.date(), ScheduleStatus.APPLIES, (Interval(published, midnight),)
+    )
+    crossed = Snapshot(
+        "2.1",
+        midnight - timedelta(seconds=1),
+        initial + timedelta(minutes=45),
+        revised,
+        emergency,
+        (),
+    )
+    planner.update(crossed, now=midnight)
+    assert planner.due(now=midnight) == ()
+    assert not planner.emergency
+
+
+@pytest.mark.parametrize("has_known_start", [True, False])
+def test_partial_check_keeps_known_outage_duration_across_midnight(
+    kyiv_zone: ZoneInfo, has_known_start: bool
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    start = midnight - timedelta(hours=1)
+    end = midnight + timedelta(hours=1)
+    initial = start - timedelta(hours=1)
+    previous = (
+        DaySchedule(start.date(), ScheduleStatus.APPLIES, (Interval(start, midnight),))
+        if has_known_start
+        else None
+    )
+    continues = DaySchedule(
+        end.date(), ScheduleStatus.APPLIES, (Interval(midnight, end),)
+    )
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    first = Snapshot(
+        "2.1",
+        initial,
+        initial,
+        previous,
+        continues,
+        () if has_known_start else ("today",),
+    )
+    planner.update(first, now=initial)
+    checked = midnight + timedelta(minutes=1)
+    partial = Snapshot("2.1", checked, checked, None, None, ("today", "tomorrow"))
+    planner.reconcile(partial, now=checked, elapsed=60)
+
+    (notice,) = planner.due(now=end)
+    assert notice.key == "schedule.at" and notice.values["kind"] == "restoration"
+    assert notice.stale
+    assert notice.values.get("previous") == (
+        start.isoformat() if has_known_start else None
+    )
+
+
+def test_unconfirmed_midnight_start_cannot_use_an_unrelated_previous_outage(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    end = midnight + timedelta(hours=1)
+    initial = midnight - timedelta(hours=3)
+    earlier_outage = DaySchedule(
+        initial.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(initial + timedelta(hours=1), midnight - timedelta(hours=1)),),
+    )
+    today = DaySchedule(end.date(), ScheduleStatus.APPLIES, (Interval(midnight, end),))
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    first = Snapshot("2.1", initial, initial, earlier_outage, today, ())
+    planner.update(first, now=initial)
+    crossed = Snapshot(
+        "2.1", midnight - timedelta(seconds=1), midnight, None, today, ("today",)
+    )
+    planner.reconcile(crossed, now=midnight, elapsed=1)
+    assert planner.due(now=midnight) == ()
+
+    (notice,) = planner.due(now=end)
+    assert notice.key == "schedule.at" and notice.values["kind"] == "restoration"
+    assert "previous" not in notice.values
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize("period", ["outage", "electricity", "same_day"])
+def test_event_duration_requires_confirmation_inside_the_period(
+    kyiv_zone: ZoneInfo, confirmed: bool, period: str
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    previous_start = midnight - timedelta(hours=2)
+    initial = previous_start - timedelta(minutes=20)
+    requested = midnight - timedelta(seconds=1)
+    received = midnight + timedelta(seconds=8)
+    event = midnight + timedelta(hours=1)
+    previous_end = midnight if period == "outage" else midnight - timedelta(hours=1)
+    start, end = {
+        "outage": (midnight, event),
+        "electricity": (event, event + timedelta(hours=1)),
+        "same_day": (midnight + timedelta(minutes=30), event),
+    }[period]
+    previous = DaySchedule(
+        previous_start.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(previous_start, previous_end),),
+    )
+    current = DaySchedule(event.date(), ScheduleStatus.APPLIES, (Interval(start, end),))
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    planner.update(
+        Snapshot("2.1", initial, initial, previous, current, ()), now=initial
+    )
+    crossed = Snapshot(
+        "2.1",
+        requested,
+        requested,
+        previous if confirmed else None,
+        current,
+        () if confirmed else ("today",),
+    )
+    planner.reconcile(crossed, now=received, elapsed=0)
+    (notice,) = planner.due(now=event)
+    kind = "outage" if period == "electricity" else "restoration"
+    assert notice.key == "schedule.at" and notice.values["kind"] == kind
+    expected_start = {
+        "outage": previous_start,
+        "electricity": previous_end,
+        "same_day": start,
+    }[period]
+    assert notice.values.get("previous") == (
+        expected_start.isoformat() if confirmed or period == "same_day" else None
+    )
+
+
+def test_retained_previous_day_cannot_replay_midnight_restoration(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    start = midnight - timedelta(hours=1)
+    initial = start - timedelta(hours=1)
+    previous = DaySchedule(
+        start.date(), ScheduleStatus.APPLIES, (Interval(start, midnight),)
+    )
+    today = DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    planner.update(Snapshot("2.1", initial, initial, previous, today, ()), now=initial)
+    late = midnight + timedelta(seconds=6)
+    planner.update(
+        Snapshot("2.1", late, late, None, None, ("today", "tomorrow")), now=late
+    )
+    assert planner.due(now=late) == ()
+
+
+def test_new_day_response_does_not_invalidate_yesterday_when_state_regresses(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(minutes=40)
+    latest = midnight - timedelta(minutes=10)
+    requested = midnight - timedelta(seconds=1)
+    received = midnight + timedelta(seconds=1)
+    previous = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    today = DaySchedule(
+        midnight.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(midnight, midnight + timedelta(hours=1)),),
+    )
+    next_day = DaySchedule(
+        midnight.date() + timedelta(days=1), ScheduleStatus.WAITING, ()
+    )
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    planner.update(Snapshot("2.1", initial, initial, previous, today, ()), now=initial)
+    planner.update(
+        Snapshot("2.1", latest, latest, previous, None, ("tomorrow",)), now=latest
+    )
+    response = Snapshot(
+        "2.1", requested, latest - timedelta(minutes=1), today, next_day, ()
+    )
+    accepted, _ = planner.reconcile(response, now=received, elapsed=1)
+    assert "regressing_state" in accepted.issues
+
+    (notice,) = planner.due(now=received)
+    assert (notice.key, notice.values["kind"], notice.values["time"]) == (
+        "schedule.at",
+        "outage",
+        "00:00",
+    )
+
+
+@pytest.mark.parametrize(
+    ("yesterday_confirmed", "current_is_fresh"),
+    [(True, True), (False, True), (True, False)],
+)
+def test_later_check_confirms_midnight_only_with_evidence_for_both_days(
+    kyiv_zone: ZoneInfo, yesterday_confirmed: bool, current_is_fresh: bool
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(hours=2)
+    requested = midnight - timedelta(seconds=1)
+    checked = midnight + timedelta(minutes=10)
+    end = midnight + timedelta(hours=2)
+    previous = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    today = DaySchedule(end.date(), ScheduleStatus.APPLIES, (Interval(midnight, end),))
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    first = Snapshot("2.1", initial, initial, previous, None, ("tomorrow",))
+    planner.update(first, now=initial)
+    crossed = Snapshot(
+        "2.1",
+        requested,
+        requested,
+        previous if yesterday_confirmed else None,
+        None,
+        ("tomorrow",) if yesterday_confirmed else ("today", "tomorrow"),
+    )
+    planner.reconcile(crossed, now=midnight, elapsed=0)
+    assert planner.due(now=midnight) == ()
+
+    version = checked if current_is_fresh else initial + timedelta(minutes=1)
+    next_check = Snapshot("2.1", checked, version, today, None, ("tomorrow",))
+    assert planner.update(next_check, now=checked) == ()
+    assert planner.due(now=checked) == ()
+
+    (notice,) = planner.due(now=end)
+    assert notice.key == "schedule.at" and notice.values["kind"] == "restoration"
+    expected_start = (
+        midnight.isoformat() if yesterday_confirmed and current_is_fresh else None
+    )
+    assert notice.values.get("previous") == expected_start
+
+
+@pytest.mark.parametrize("previous_check", ["missing", "network", "confirmed", "older"])
+def test_morning_check_does_not_confirm_an_unverified_previous_day(
+    kyiv_zone: ZoneInfo, previous_check: str
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(hours=2)
+    before_midnight = midnight - timedelta(minutes=5)
+    morning = midnight + timedelta(minutes=10)
+    end = midnight + timedelta(hours=1)
+    previous = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    today = DaySchedule(end.date(), ScheduleStatus.APPLIES, (Interval(midnight, end),))
+    tomorrow = DaySchedule(end.date() + timedelta(days=1), ScheduleStatus.WAITING, ())
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    planner.update(Snapshot("2.1", initial, initial, previous, today, ()), now=initial)
+    if previous_check == "network":
+        planner.failed(now=before_midnight, elapsed=0)
+    else:
+        observed = previous_check == "confirmed"
+        version = (
+            initial - timedelta(minutes=1)
+            if previous_check == "older"
+            else before_midnight
+        )
+        planner.reconcile(
+            Snapshot(
+                "2.1",
+                before_midnight,
+                version,
+                previous if observed else None,
+                None,
+                ("tomorrow",) if observed else ("today", "tomorrow"),
+            ),
+            now=before_midnight,
+            elapsed=0,
+        )
+    planner.reconcile(
+        Snapshot("2.1", morning, morning, today, tomorrow, ()), now=morning, elapsed=60
+    )
+    assert planner.due(now=morning) == ()
+    (notice,) = planner.due(now=end)
+    assert notice.key == "schedule.at" and notice.values["kind"] == "restoration"
+    assert notice.values.get("previous") == (
+        midnight.isoformat() if previous_check in ("confirmed", "older") else None
+    )
+
+
+def test_late_rollover_updates_duration_without_replaying_midnight(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    start = midnight - timedelta(hours=2)
+    end = midnight + timedelta(hours=1)
+    initial = start - timedelta(minutes=10)
+    previous = DaySchedule(
+        start.date(), ScheduleStatus.APPLIES, (Interval(start, midnight),)
+    )
+    corrected = DaySchedule(start.date(), ScheduleStatus.NO_OUTAGES, ())
+    today = DaySchedule(end.date(), ScheduleStatus.APPLIES, (Interval(midnight, end),))
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
+    planner.update(Snapshot("2.1", initial, initial, previous, today, ()), now=initial)
+    requested = midnight - timedelta(seconds=1)
+    received = midnight + timedelta(seconds=8)
+    newer = Snapshot("2.1", requested, requested, corrected, today, ())
+    older = Snapshot("2.1", requested, initial, previous, today, ())
+    planner.reconcile(newer, now=received, elapsed=0)
+    assert planner.due(now=received) == ()
+    planner.reconcile(older, now=received + timedelta(seconds=1), elapsed=1)
+    assert planner.due(now=received + timedelta(seconds=1)) == ()
+
+    (notice,) = planner.due(now=end)
+    assert notice.key == "schedule.at" and notice.values["kind"] == "restoration"
+    assert notice.values["previous"] == midnight.isoformat()
 
 
 def test_midnight_refresh_keeps_known_restoration_with_short_delay(

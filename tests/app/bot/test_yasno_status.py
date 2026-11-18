@@ -124,6 +124,56 @@ def test_emergency_requires_confirmed_cancellation_before_claiming_next_event(
         assert event in render(fresh, now=schedule_now, source_zone=kyiv_zone)
 
 
+def test_yesterdays_forecast_does_not_establish_current_emergency(
+    kyiv_zone: ZoneInfo, schedule_now: datetime
+) -> None:
+    yesterday = schedule_now - timedelta(days=1)
+    previous = DaySchedule(yesterday.date(), ScheduleStatus.NO_OUTAGES, ())
+    forecast = DaySchedule(schedule_now.date(), ScheduleStatus.EMERGENCY, ())
+    snapshot = StatusSnapshot(
+        "2.1",
+        (previous, forecast),
+        yesterday,
+        yesterday,
+        confirmed_today=previous.day,
+        confirmed_tomorrow=forecast.day,
+    )
+    for render in (format_schedule_overview, format_status):
+        text = render(snapshot, now=schedule_now, source_zone=kyiv_zone)
+        assert translate("status.emergency") not in text
+        assert translate("overview.emergency_stale") not in text
+
+
+@pytest.mark.parametrize(
+    "confirmation", ["forecast", "current", "current_with_partial_failure"]
+)
+def test_emergency_is_current_only_after_confirmation_for_today(
+    kyiv_zone: ZoneInfo, schedule_now: datetime, confirmation: str
+) -> None:
+    now = schedule_now.replace(hour=0, minute=10)
+    yesterday = now - timedelta(days=1)
+    previous = DaySchedule(yesterday.date(), ScheduleStatus.EMERGENCY, ())
+    current = DaySchedule(now.date(), ScheduleStatus.EMERGENCY, ())
+    current_confirmed = confirmation != "forecast"
+    view = StatusSnapshot(
+        group="2.1",
+        days=(previous, current),
+        checked_at=now if current_confirmed else yesterday,
+        successful_at=yesterday,
+        failed=confirmation == "current_with_partial_failure",
+        emergency=True,
+        confirmed_today=current.day if current_confirmed else previous.day,
+        confirmed_tomorrow=None if current_confirmed else current.day,
+    )
+    expected = "status.emergency" if current_confirmed else "overview.emergency_stale"
+    unexpected = "overview.emergency_stale" if current_confirmed else "status.emergency"
+    for render in (format_schedule_overview, format_status):
+        text = render(view, now=now, source_zone=kyiv_zone)
+        assert text.count(translate(expected)) == 1
+        assert translate(unexpected) not in text
+        _assert_no_next_event(text)
+
+
 def test_next_outage_and_no_past_event(
     kyiv_zone: ZoneInfo, schedule_now: datetime
 ) -> None:
@@ -207,7 +257,7 @@ def test_emergency_is_not_duplicated_or_resumed_by_waiting(
 ) -> None:
     day = DaySchedule(schedule_now.date(), ScheduleStatus.EMERGENCY, ())
     text = format_status(
-        StatusSnapshot("2.1", (day,), emergency=True),
+        StatusSnapshot("2.1", (day,), emergency=True, confirmed_today=day.day),
         now=schedule_now,
         source_zone=kyiv_zone,
     )

@@ -138,7 +138,16 @@ def _event_time(
 
 def _display_days(snapshot: StatusSnapshot, today: date) -> dict[date, DaySchedule]:
     tomorrow = today + timedelta(days=1)
-    return {day.day: day for day in snapshot.days if day.day in (today, tomorrow)}
+    return {
+        day.day: day
+        for day in snapshot.days
+        if day.day in (today, tomorrow)
+        and (
+            day.day != today
+            or day.status is not ScheduleStatus.EMERGENCY
+            or snapshot.emergency
+        )
+    }
 
 
 def _confirmed_days(
@@ -153,6 +162,14 @@ def _confirmed_days(
         for day in (snapshot.confirmed_today, snapshot.confirmed_tomorrow)
         if day is not None and day in days
     }
+
+
+def _emergency_is_current(snapshot: StatusSnapshot, today: date) -> bool:
+    return (
+        snapshot.emergency
+        and snapshot.confirmed_today == today
+        and not snapshot.unavailable
+    )
 
 
 def format_schedule_overview(
@@ -181,8 +198,9 @@ def format_schedule_overview(
     current = by_date.get(today)
     confirmed = _confirmed_days(snapshot, by_date)
     if current is not None and current.status is ScheduleStatus.EMERGENCY:
-        key = "status.emergency" if today in confirmed else "overview.emergency_stale"
-        if today not in confirmed and snapshot.group is not None:
+        active = _emergency_is_current(snapshot, today)
+        key = "status.emergency" if active else "overview.emergency_stale"
+        if not active and snapshot.group is not None:
             lines.insert(
                 0, translate("status.location").format(group=escape(snapshot.group))
             )
@@ -209,6 +227,9 @@ def _status_sections(
     by_date = _display_days(snapshot, today)
     current = by_date.get(today)
     confirmed = _confirmed_days(snapshot, by_date)
+    current_emergency = (
+        current is not None and current.status is ScheduleStatus.EMERGENCY
+    )
     lines = [
         translate("status.location").format(
             group=escape(snapshot.group or translate("status.group_unknown"))
@@ -220,9 +241,7 @@ def _status_sections(
         lines.append(translate("status.monitor_unavailable"))
     if snapshot.successful_at is None and not snapshot.days:
         lines.append(translate("status.fresh_waiting"))
-    if snapshot.emergency and (
-        current is None or current.status is not ScheduleStatus.EMERGENCY
-    ):
+    if snapshot.emergency and not current_emergency:
         lines.append(translate("overview.emergency_stale"))
     if snapshot.failed:
         lines.append("")
@@ -233,11 +252,10 @@ def _status_sections(
         tomorrow=False,
         source_zone=source_zone,
         time_zone=time_zone,
-        stale=today not in confirmed
-        or (
-            snapshot.emergency
-            and current is not None
-            and current.status is not ScheduleStatus.EMERGENCY
+        stale=(
+            not _emergency_is_current(snapshot, today)
+            if current_emergency
+            else today not in confirmed or snapshot.emergency
         ),
     )
     event = _usable_event(snapshot, confirmed, now, source_zone)

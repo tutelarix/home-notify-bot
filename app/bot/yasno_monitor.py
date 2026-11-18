@@ -79,8 +79,6 @@ class Monitor:
         self._deliveries: set[asyncio.Task[None]] = set()
         self._storage_failed = False
         self._status = StatusSnapshot()
-        self._last_group: str | None = None
-        self._last_updated: datetime | None = None
 
     @property
     def status(self) -> StatusSnapshot:
@@ -97,8 +95,6 @@ class Monitor:
         """
         if self._task is None:
             self._status = StatusSnapshot()
-            self._last_group = None
-            self._last_updated = None
             self._task = asyncio.create_task(self._run())
 
     async def stop(self) -> None:
@@ -313,35 +309,28 @@ class Monitor:
         now: datetime,
         elapsed: float,
     ) -> None:
-        regressing = (
-            self._last_group == snapshot.group
-            and self._last_updated is not None
-            and snapshot.updated_at < self._last_updated
-        )
+        snapshot, messages = planner.reconcile(snapshot, now=now, elapsed=elapsed)
         current_valid = (
-            snapshot.today is not None
-            and snapshot.today.day == now.astimezone(self._source_zone).date()
+            snapshot.today is not None and "regressing_state" not in snapshot.issues
         )
-        if regressing:
-            raise SourceError("regressing_data")
         self._publish_status(snapshot, now, current_valid=current_valid)
+        self._status = replace(self._status, emergency=planner.emergency)
         if not current_valid:
-            planner.failed(now=now, elapsed=elapsed)
-            self._enqueue(planner.update(snapshot, now=now))
+            self._enqueue(messages)
             _LOGGER.warning(
-                "YASNO refresh failed (category=invalid_current_date, next_check_seconds=%s).",
+                "YASNO refresh failed (category=%s, next_check_seconds=%s).",
+                "regressing_data"
+                if "regressing_today" in snapshot.issues
+                or "regressing_state" in snapshot.issues
+                else "invalid_current_date",
                 planner.next_refresh_seconds,
             )
             return
-        self._last_group, self._last_updated = snapshot.group, snapshot.updated_at
         if snapshot.issues:
-            planner.failed(now=now, elapsed=elapsed)
             _LOGGER.warning(
                 "YASNO refresh failed (category=partial_data, next_check_seconds=%s).",
                 planner.next_refresh_seconds,
             )
-        messages = planner.update(snapshot, now=now)
-        self._status = replace(self._status, emergency=planner.emergency)
         state_value = "true" if planner.emergency else "false"
         state_key = _STATE_NOTIFICATION_KEYS.get(
             snapshot.today.status.value if snapshot.today is not None else ""

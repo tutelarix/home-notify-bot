@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -17,6 +18,7 @@ from app.core.config import Config
 async def bot_app(
     monkeypatch: Any,
     request: pytest.FixtureRequest,
+    tmp_path: Path,
 ) -> AsyncIterator[
     tuple[Any, list[dict[str, Any]], dict[tuple[int, str], list[Exception | None]]]
 ]:
@@ -24,7 +26,8 @@ async def bot_app(
     Provide an initialized application with mocked Telegram transport.
 
     :param monkeypatch: Pytest fixture used to replace HTTP transport.
-    :param request: Optional configuration or recipient IDs supplied by the test.
+    :param request: Optional configuration, configuration factory, or recipient IDs.
+    :param tmp_path: Temporary directory for configured integrations.
     :yields: Application, captured parameters, and outcomes by recipient and text.
     """
     calls: list[dict[str, Any]] = []
@@ -64,6 +67,8 @@ async def bot_app(
 
     monkeypatch.setattr(HTTPXRequest, "do_request", _request)
     settings = getattr(request, "param", (123, 456))
+    if callable(settings):
+        settings = settings(tmp_path)
     config = (
         settings
         if isinstance(settings, Config)

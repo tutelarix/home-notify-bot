@@ -91,13 +91,18 @@ class Planner:
         self._group: str | None = None
         self._pending_group_change = False
         self._days: dict[date, DaySchedule] = {}
+        self._summary_days: dict[date, DaySchedule] = {}
+        self._day_versions: dict[tuple[str, date], datetime] = {}
+        self._emergency_forecast_versions: dict[tuple[str, date], datetime] = {}
+        self._state_versions: dict[str, datetime] = {}
+        self._midnight_missing_days: dict[date, dict[date, datetime]] = {}
+        self._unconfirmed_schedule_days: dict[date, datetime | None] = {}
         self._reminders: tuple[_Reminder, ...] = ()
         self._emitted: set[str] = set()
         self._stale = False
         self._failure_start: float | None = None
         self._failure_identity = ""
         self._warned = False
-        self._updated: datetime | None = None
         self._tomorrow_seen: set[date] = set()
 
     @property
@@ -137,8 +142,10 @@ class Planner:
             )
             self._group = group
             self._days.clear()
+            self._summary_days.clear()
+            self._midnight_missing_days.clear()
+            self._unconfirmed_schedule_days.clear()
             self._reminders = ()
-            self._updated = None
 
     def failed(self, *, now: datetime, elapsed: float) -> None:
         """
@@ -147,10 +154,27 @@ class Planner:
         :param now: Aware wall time identifying this failure episode.
         :param elapsed: Monotonic clock reading in seconds.
         """
+        self._unconfirmed_schedule_days.setdefault(
+            now.astimezone(self._source_zone).date(), None
+        )
+        self._mark_stale(now=now, elapsed=elapsed)
+
+    def _mark_stale(self, *, now: datetime, elapsed: float) -> None:
         self._stale = True
         if self._failure_start is None:
             self._failure_start = elapsed
             self._failure_identity = now.isoformat()
+
+    def _record_schedule_check(
+        self, day: date, version: datetime, confirmed: bool
+    ) -> None:
+        unconfirmed_at = self._unconfirmed_schedule_days.get(day)
+        if unconfirmed_at is not None and version < unconfirmed_at:
+            return
+        if confirmed:
+            self._unconfirmed_schedule_days.pop(day, None)
+        else:
+            self._unconfirmed_schedule_days[day] = version
 
     def health(self, *, elapsed: float) -> tuple[Notification, ...]:
         """
@@ -199,11 +223,18 @@ class Planner:
                 events.append((span.end, "restoration"))
         return events
 
+    def _is_unconfirmed_midnight(self, event: datetime) -> bool:
+        day = event.astimezone(self._source_zone).date()
+        return day in self._midnight_missing_days and event == _midnight(
+            day, self._source_zone
+        )
+
     def _rebuild(self, *, now: datetime) -> None:
         known_at = {item.identity: item.known_at for item in self._reminders}
         reminders = []
         if not self._emergency and self._group:
             for event, kind in self._events():
+                unconfirmed = self._is_unconfirmed_midnight(event)
                 for phase, when in (
                     (
                         "before",
@@ -214,6 +245,8 @@ class Planner:
                     identity = _digest(
                         f"{self._namespace}:{self._group}:{kind}:{event.isoformat()}:{phase}"
                     )
+                    if unconfirmed and identity not in known_at:
+                        continue
                     reminders.append(
                         _Reminder(
                             identity,
@@ -226,6 +259,121 @@ class Planner:
                     )
         self._reminders = tuple(sorted(reminders, key=lambda item: item.when))
 
+    def _forecast_version(self, key: tuple[str, date], fallback: datetime) -> datetime:
+        return max(
+            self._day_versions.get(key, fallback),
+            self._emergency_forecast_versions.get(key, fallback),
+        )
+
+    def _accept_snapshot(
+        self, snapshot: Snapshot, today: date, *, include_yesterday: bool
+    ) -> tuple[Snapshot, set[date]]:
+        yesterday = today - timedelta(days=1)
+        self._day_versions = {
+            key: version
+            for key, version in self._day_versions.items()
+            if key[1] >= yesterday
+        }
+        self._emergency_forecast_versions = {
+            key: version
+            for key, version in self._emergency_forecast_versions.items()
+            if key[1] >= today
+        }
+        version = snapshot.updated_at.astimezone(UTC)
+        # Only dated schedules can carry evidence across an older rollover response.
+        ignored_dates = (
+            {
+                day
+                for day in (yesterday, today)
+                if version < self._day_versions.get((snapshot.group, day), version)
+            }
+            if include_yesterday
+            else set()
+        )
+        current_dates = (today, yesterday) if include_yesterday else (today,)
+        issues = list(snapshot.issues)
+        accepted: list[DaySchedule | None] = []
+        for name, day, valid_dates in (
+            ("today", snapshot.today, current_dates),
+            # A request started yesterday can supply a dated fallback for today.
+            ("tomorrow", snapshot.tomorrow, (today, today + timedelta(days=1))),
+        ):
+            if day is not None and day.day in valid_dates and name not in issues:
+                key = snapshot.group, day.day
+                current_emergency = (
+                    day.day == today and day.status is ScheduleStatus.EMERGENCY
+                )
+                dated_version = (
+                    self._forecast_version(key, version)
+                    if name == "tomorrow"
+                    else self._day_versions.get(key, version)
+                )
+                if current_emergency:
+                    # Only a current observation can change the emergency state.
+                    # Its freshness is checked against the group's state below.
+                    if name == "today":
+                        accepted.append(day)
+                        continue
+                elif version >= dated_version:
+                    accepted.append(day)
+                    continue
+                elif name == "today" and day.day == today:
+                    issues.append("regressing_today")
+            accepted.append(None)
+            if name not in issues:
+                issues.append(name)
+        current, tomorrow = accepted
+        if current is not None and current.day == today:
+            # A new calendar date does not reset the group's current-state version.
+            if version < self._state_versions.get(snapshot.group, version):
+                issues.append("regressing_state")
+                if current.status is ScheduleStatus.EMERGENCY:
+                    current = None
+            else:
+                self._state_versions[snapshot.group] = version
+        for day in (current, tomorrow):
+            if day is not None:
+                key = snapshot.group, day.day
+                # Emergency forecasts order later forecasts for that date only.
+                versions = (
+                    self._emergency_forecast_versions
+                    if day.day > today and day.status is ScheduleStatus.EMERGENCY
+                    else self._day_versions
+                )
+                versions[key] = max(version, versions.get(key, version))
+        return (
+            replace(snapshot, today=current, tomorrow=tomorrow, issues=tuple(issues)),
+            ignored_dates,
+        )
+
+    def _reconcile_midnight(
+        self, snapshot: Snapshot, today: date, ignored_dates: set[date]
+    ) -> None:
+        yesterday = today - timedelta(days=1)
+        left, right = snapshot.today, snapshot.tomorrow
+        if left is not None and left.day == yesterday:
+            self._days[yesterday] = left
+        missing = self._midnight_missing_days.get(today, {})
+        version = snapshot.updated_at.astimezone(UTC)
+        for day, schedule in ((yesterday, left), (today, right)):
+            if day in ignored_dates or version < missing.get(day, version):
+                continue
+            if (
+                schedule is not None
+                and schedule.day == day
+                and schedule.status
+                in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
+            ):
+                missing.pop(day, None)
+                if day == yesterday:
+                    self._record_schedule_check(day, version, confirmed=True)
+            else:
+                missing[day] = version
+        if missing:
+            self._midnight_missing_days[today] = missing
+        else:
+            self._midnight_missing_days.pop(today, None)
+
     def update(self, snapshot: Snapshot, *, now: datetime) -> tuple[Notification, ...]:
         """
         Apply explicit current evidence and replace obsolete future reminders.
@@ -234,20 +382,82 @@ class Planner:
         :param now: Aware decision time.
         :return: Immediate transition/change/publication notifications.
         """
+        _, messages = self.reconcile(snapshot, now=now)
+        return messages
+
+    def reconcile(
+        self, snapshot: Snapshot, *, now: datetime, elapsed: float | None = None
+    ) -> tuple[Snapshot, tuple[Notification, ...]]:
+        """
+        Apply the snapshot and return the evidence accepted for each date.
+
+        :param snapshot: Address-resolved source evidence.
+        :param now: Aware decision time.
+        :param elapsed: Optional monotonic clock time to track partial failures.
+        :return: Accepted evidence and immediate notifications.
+        """
         today = now.astimezone(self._source_zone).date()
-        if (
-            self._group == snapshot.group
-            and self._updated is not None
-            and snapshot.updated_at < self._updated
-        ):
-            return ()
+        yesterday = today - timedelta(days=1)
+        # A rollover response may already use the new day's slot labels.
+        has_new_day_slots = (
+            snapshot.today is not None and snapshot.today.day == today
+        ) or (
+            snapshot.tomorrow is not None
+            and snapshot.tomorrow.day == today + timedelta(days=1)
+        )
+        uses_previous_day = (
+            snapshot.retrieved_at.astimezone(self._source_zone).date() == yesterday
+            and not has_new_day_slots
+        )
+        snapshot, ignored_dates = self._accept_snapshot(
+            snapshot, today, include_yesterday=uses_previous_day
+        )
+        version = snapshot.updated_at.astimezone(UTC)
         current = snapshot.today
-        if current is None or current.day != today:
+        current_valid = current is not None and current.day == today
+        if elapsed is not None and (snapshot.issues or not current_valid):
+            self._mark_stale(now=now, elapsed=elapsed)
+        self._days = {
+            day: value for day, value in self._days.items() if day >= yesterday
+        }
+        self._summary_days = {
+            day: value for day, value in self._summary_days.items() if day >= today
+        }
+        self._midnight_missing_days = {
+            day: missing
+            for day, missing in self._midnight_missing_days.items()
+            if day >= yesterday
+        }
+        self._unconfirmed_schedule_days = {
+            day: version
+            for day, version in self._unconfirmed_schedule_days.items()
+            if day >= yesterday
+        }
+        if (
+            current is None
+            or current.day != today
+            or "regressing_state" in snapshot.issues
+        ):
             self.resolve_group(snapshot.group)
+            if (
+                not uses_previous_day
+                and not current_valid
+                and version >= self._day_versions.get((snapshot.group, today), version)
+            ):
+                self._record_schedule_check(today, version, confirmed=False)
+            tomorrow = snapshot.tomorrow
+            dated_today = current if current_valid else tomorrow
+            if dated_today is not None and dated_today.day == today:
+                # Update dated reminders without confirming the current state.
+                self._days[today] = dated_today
+            if uses_previous_day:
+                self._reconcile_midnight(snapshot, today, ignored_dates)
             messages = self._update_tomorrow(
-                snapshot.tomorrow, today=today, now=now, group_changed=False
+                tomorrow, today=today, now=now, group_changed=False
             )
-            return self._finish_update(messages, now=now)
+            if not current_valid:
+                snapshot = replace(snapshot, today=None)
+            return snapshot, self._finish_update(messages, now=now)
         messages = []
         if not snapshot.issues:
             if self._warned:
@@ -260,29 +470,30 @@ class Planner:
             self._warned = False
             self._stale = False
         old_group = self._group
-        old_day = self._days.get(today)
-        old_signatures = {
-            day: _signature(value, now) for day, value in self._days.items()
-        }
+        old_day = self._summary_days.get(today)
         if old_group != snapshot.group:
             self._days.clear()
+            self._summary_days.clear()
+            self._midnight_missing_days.clear()
+            self._unconfirmed_schedule_days.clear()
         self._group = snapshot.group
-        self._updated = snapshot.updated_at
-        self._days = {
-            day: value
-            for day, value in self._days.items()
-            if day >= today
-            or (
-                day == today - timedelta(days=1)
-                and any(
-                    0
-                    <= (now.astimezone(UTC) - span.end.astimezone(UTC)).total_seconds()
-                    <= _EVENT_GRACE_SECONDS
-                    for span in value.outages
-                )
+        if version >= self._day_versions[snapshot.group, today]:
+            self._days[today] = current
+            self._summary_days[today] = current
+            applicable = current.status in (
+                ScheduleStatus.APPLIES,
+                ScheduleStatus.NO_OUTAGES,
             )
-        }
-        self._days[today] = current
+            self._record_schedule_check(today, version, confirmed=applicable)
+            missing = self._midnight_missing_days.get(today)
+            if (
+                missing is not None
+                and version >= missing.get(today, version)
+                and applicable
+            ):
+                missing.pop(today, None)
+                if not missing:
+                    del self._midnight_missing_days[today]
         tomorrow = snapshot.tomorrow
         group_changed = self._pending_group_change or (
             old_group is not None and old_group != snapshot.group
@@ -334,7 +545,7 @@ class Planner:
             messages.append(message)
         elif (
             old_day is not None
-            and old_signatures.get(today) != _signature(current, now)
+            and _signature(old_day, now) != _signature(current, now)
             and current.status in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES)
         ):
             messages.append(
@@ -346,7 +557,7 @@ class Planner:
             )
         )
         self._pending_group_change = False
-        return self._finish_update(messages, now=now)
+        return snapshot, self._finish_update(messages, now=now)
 
     def _update_tomorrow(
         self,
@@ -358,8 +569,9 @@ class Planner:
     ) -> list[Notification]:
         if tomorrow is None or tomorrow.day != today + timedelta(days=1):
             return []
-        previous = self._days.get(tomorrow.day)
+        previous = self._summary_days.get(tomorrow.day)
         self._days[tomorrow.day] = tomorrow
+        self._summary_days[tomorrow.day] = tomorrow
         if tomorrow.status not in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES):
             return []
         first = tomorrow.day not in self._tomorrow_seen
@@ -482,7 +694,11 @@ class Planner:
             return ()
         messages = []
         for reminder in self._reminders:
-            if reminder.identity in self._emitted or reminder.when > now:
+            if (
+                reminder.identity in self._emitted
+                or reminder.when > now
+                or self._is_unconfirmed_midnight(reminder.event)
+            ):
                 continue
             at_event = reminder.when == reminder.event
             if at_event:
@@ -547,18 +763,25 @@ class Planner:
             != now.astimezone(self._time_zone).date()
             else "",
         }
+        uncertain_midnights = self._midnight_missing_days.keys() | {
+            day + timedelta(days=1) for day in self._unconfirmed_schedule_days
+        }
         for field, stamp in (
             ("previous", max(earlier) if earlier else None),
             ("end", min(later) if later else None),
         ):
             if stamp is None:
                 continue
-            start, end = sorted((stamp, event))
+            start, end = sorted((stamp.astimezone(UTC), event.astimezone(UTC)))
+            # The paired transitions must have confirmed coverage across midnight.
+            if any(
+                start <= _midnight(day, self._source_zone).astimezone(UTC) <= end
+                for day in uncertain_midnights
+            ):
+                continue
             day = start.astimezone(self._source_zone).date()
             last = (
-                (end.astimezone(UTC) - timedelta(microseconds=1))
-                .astimezone(self._source_zone)
-                .date()
+                (end - timedelta(microseconds=1)).astimezone(self._source_zone).date()
             )
             while day <= last:
                 known = self._days.get(day)
@@ -583,7 +806,9 @@ class Planner:
             (
                 item.when
                 for item in self._reminders
-                if item.identity not in self._emitted and item.when > now
+                if item.identity not in self._emitted
+                and item.when > now
+                and not self._is_unconfirmed_midnight(item.event)
             ),
             default=None,
         )

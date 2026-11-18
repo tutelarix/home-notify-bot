@@ -2,11 +2,14 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from _fixtures import bot_app as _bot_app  # noqa: F401 - register pytest fixture
+from telegram import Update
 
 from app.bot.delivery import DeliveryResult, DeliveryStatus
 from app.bot.yasno_monitor import Monitor
@@ -15,10 +18,11 @@ from app.bot.yasno_status import (
     format_status,
     format_status_messages,
 )
-from app.core.config import YasnoConfig
+from app.core.config import Config, YasnoConfig
 from app.i18n.messages import translate
 
 _MAX_TEXT_LENGTH = 4096
+_REAL_SLEEP = asyncio.sleep
 
 
 @pytest.mark.asyncio
@@ -589,6 +593,7 @@ async def _run_notification_sequence(
     kyiv_zone: ZoneInfo,
     time_zone: ZoneInfo | None = None,
     reject: Callable[[int, str], bool] | None = None,
+    defer_refresh_at: datetime | None = None,
 ) -> tuple[list[tuple[int, str]], object]:
     from unittest.mock import Mock, PropertyMock
 
@@ -601,6 +606,7 @@ async def _run_notification_sequence(
     monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
     count = 0
     calls: list[tuple[int, str]] = []
+    timer_sent = asyncio.Event()
 
     async def _fetch(
         address: object, *, now: datetime, source_zone: ZoneInfo
@@ -609,6 +615,8 @@ async def _run_notification_sequence(
         stamp, evidence = sequence[min(count, len(sequence) - 1)]
         count += 1
         clock.now.return_value = stamp
+        if stamp == defer_refresh_at:
+            await timer_sent.wait()
         if isinstance(evidence, Exception):
             raise evidence
         return evidence
@@ -616,6 +624,8 @@ async def _run_notification_sequence(
     async def _send(recipient: int, *, text: str, parse_mode: str) -> DeliveryResult:
         assert parse_mode == "HTML"
         calls.append((recipient, text))
+        if clock.now.return_value == defer_refresh_at:
+            timer_sent.set()
         status = (
             DeliveryStatus.REJECTED
             if reject is not None and reject(recipient, text)
@@ -662,10 +672,421 @@ async def _run_notification_sequence(
 
 
 @pytest.mark.asyncio
-async def test_dense_tomorrow_publication_and_revision_split_in_display_zone(
+@pytest.mark.parametrize(
+    ("mode", "timer_first"),
+    [
+        ("confirmed", False),
+        ("confirmed", True),
+        ("cancelled", False),
+        ("continuous", False),
+        ("rollover_continuous", False),
+        ("rollover_partial", False),
+        ("rollover_missing_new_day", False),
+        ("rollover_confirmed", False),
+        ("rollover_older", False),
+        ("rollover_older_missing_previous", False),
+        ("rollover_newer_previous", False),
+        ("rollover_newer_current", False),
+    ],
+)
+async def test_midnight_outage_requires_a_confirmed_transition(
     kyiv_zone: ZoneInfo,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    timer_first: bool,
+) -> None:
+    from dataclasses import replace
+
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(minutes=45)
+    reminder = midnight - timedelta(minutes=30)
+    previous = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    if mode == "continuous":
+        previous = DaySchedule(
+            initial.date(),
+            ScheduleStatus.APPLIES,
+            (Interval(initial - timedelta(hours=1), midnight),),
+        )
+    upcoming = DaySchedule(
+        midnight.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(midnight, midnight + timedelta(hours=2)),),
+    )
+    current = (
+        DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
+        if mode == "cancelled"
+        else upcoming
+    )
+    earlier = Snapshot("2.1", initial, initial, previous, upcoming, ())
+    at_reminder = earlier
+    if mode == "rollover_newer_previous":
+        at_reminder = replace(
+            earlier, updated_at=reminder, today=None, issues=("today",)
+        )
+    if mode == "rollover_newer_current":
+        at_reminder = replace(
+            earlier, updated_at=reminder, tomorrow=None, issues=("tomorrow",)
+        )
+    refreshed = Snapshot("2.1", midnight, midnight, current, None, ("tomorrow",))
+    if mode.startswith("rollover"):
+        yesterday = previous
+        missing_previous = mode in (
+            "rollover_partial",
+            "rollover_older_missing_previous",
+        )
+        missing_current = mode == "rollover_missing_new_day"
+        mixed_versions = mode in ("rollover_newer_previous", "rollover_newer_current")
+        if mode == "rollover_continuous" or mixed_versions:
+            yesterday = DaySchedule(
+                initial.date(),
+                ScheduleStatus.APPLIES,
+                (Interval(initial, midnight),),
+            )
+        revision = midnight
+        if "older" in mode:
+            revision = initial - timedelta(minutes=1)
+        elif mixed_versions:
+            revision = initial + timedelta(minutes=1)
+        refreshed = Snapshot(
+            "2.1",
+            midnight - timedelta(seconds=1),
+            revision,
+            None if missing_previous else yesterday,
+            None if missing_current else upcoming,
+            ("today",)
+            if missing_previous
+            else ("tomorrow",)
+            if missing_current
+            else (),
+        )
+    calls, _ = await _run_notification_sequence(
+        tmp_path,
+        monkeypatch,
+        [
+            (initial, earlier),
+            (reminder, at_reminder),
+            (midnight, refreshed),
+            (midnight + timedelta(seconds=1), refreshed),
+        ],
+        kyiv_zone=kyiv_zone,
+        defer_refresh_at=midnight if timer_first else None,
+    )
+    kind = translate("schedule.label.outage")
+    before = translate("schedule.before").format(kind=kind, minutes="30")
+    at = translate("schedule.at").format(icon="🔴", time="00:00", kind=kind.lower())
+    for recipient in (123, 456):
+        events = [
+            label
+            for target, text in calls
+            if target == recipient
+            for label in (before, at)
+            if label in text
+        ]
+        expected = {
+            "confirmed": [before, at],
+            "cancelled": [before],
+            "continuous": [],
+            "rollover_continuous": [before],
+            "rollover_partial": [before],
+            "rollover_missing_new_day": [before],
+            "rollover_confirmed": [before, at],
+            "rollover_older": [before, at],
+            "rollover_older_missing_previous": [before, at],
+            "rollover_newer_previous": [before],
+            "rollover_newer_current": [before, at],
+        }
+        assert events == expected[mode]
+
+
+@pytest.mark.asyncio
+async def test_refresh_crossing_midnight_keeps_dated_schedule_as_unconfirmed(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.bot.yasno_status import StatusSnapshot
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    started = midnight - timedelta(seconds=1)
+    finished = midnight + timedelta(seconds=1)
+    previous = DaySchedule(started.date(), ScheduleStatus.EMERGENCY, ())
+    start = midnight.replace(hour=8)
+    upcoming = DaySchedule(
+        midnight.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(start, start + timedelta(hours=2)),),
+    )
+    first = Snapshot("2.1", started, started, previous, None, ("tomorrow",))
+    crossed = Snapshot("2.1", started, started, previous, upcoming, ())
+    calls, view = await _run_notification_sequence(
+        tmp_path,
+        monkeypatch,
+        [(started, first), (finished, crossed)],
+        kyiv_zone=kyiv_zone,
+    )
+
+    assert isinstance(view, StatusSnapshot)
+    (text,) = format_status_messages(
+        view,
+        now=finished,
+        max_text_length=_MAX_TEXT_LENGTH,
+        source_zone=kyiv_zone,
+    )
+    assert view.checked_at == finished
+    assert view.confirmed_today is None and view.emergency
+    assert translate("schedule.stale") in text and "08:00–10:00" in text
+    assert translate("overview.emergency_stale") in text
+    expected = (
+        translate("status.location").format(group="2.1")
+        + "\n"
+        + translate("schedule.emergency")
+    )
+    assert calls == [(123, expected), (456, expected)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("follow_up", ["older_cancelled", "older_planned", "confirmed"])
+async def test_cancellation_received_across_midnight_removes_pending_reminders(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    follow_up: str,
+) -> None:
+    from app.bot.yasno_status import StatusSnapshot
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(minutes=5)
+    checked = midnight + timedelta(minutes=1)
+    start = midnight + timedelta(minutes=45)
+    due = start - timedelta(minutes=30)
+    previous = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    outage = DaySchedule(
+        midnight.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(start, start + timedelta(hours=2)),),
+    )
+    cancelled = DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
+    first = Snapshot("2.1", initial, initial, previous, outage, ())
+    crossed = Snapshot(
+        "2.1", midnight - timedelta(seconds=1), midnight, previous, cancelled, ()
+    )
+    confirmed = follow_up == "confirmed"
+    next_snapshot = Snapshot(
+        "2.1",
+        checked,
+        checked if confirmed else midnight - timedelta(minutes=1),
+        outage if follow_up == "older_planned" else cancelled,
+        None,
+        ("tomorrow",),
+    )
+    calls, view = await _run_notification_sequence(
+        tmp_path,
+        monkeypatch,
+        [
+            (initial, first),
+            (midnight, crossed),
+            (checked, next_snapshot),
+            (due, next_snapshot),
+            (start, next_snapshot),
+        ],
+        kyiv_zone=kyiv_zone,
+    )
+
+    assert isinstance(view, StatusSnapshot)
+    assert view.days == (cancelled,)
+    assert (view.confirmed_today == cancelled.day) is confirmed
+    changed = translate("schedule.changed").splitlines()[0]
+    for recipient in (123, 456):
+        texts = [text for target, text in calls if target == recipient]
+        assert len(texts) == (2 if confirmed else 1)
+        assert "00:45–02:45" in texts[0]
+        if confirmed:
+            assert changed in texts[1]
+            assert translate("status.no_outages") in texts[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("correct_date", "category"),
+    [(True, "regressing_data"), (False, "invalid_current_date")],
+)
+async def test_monitor_distinguishes_older_current_data_from_wrong_date(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    correct_date: bool,
+    category: str,
+) -> None:
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, ScheduleStatus
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    initial = datetime(2026, 11, 17, 12, tzinfo=kyiv_zone)
+    checked = initial + timedelta(minutes=1)
+    adjacent = timedelta(days=1)
+    current = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    waiting = DaySchedule(initial.date() + adjacent, ScheduleStatus.WAITING, ())
+    candidate = (
+        current
+        if correct_date
+        else DaySchedule(initial.date() - adjacent, ScheduleStatus.NO_OUTAGES, ())
+    )
+    fresh = Snapshot("2.1", initial, initial, current, waiting, ())
+    rejected = Snapshot(
+        "2.1", checked, initial - timedelta(minutes=1), candidate, waiting, ()
+    )
+    await _run_notification_sequence(
+        tmp_path,
+        monkeypatch,
+        [(initial, fresh), (checked, rejected)],
+        kyiv_zone=kyiv_zone,
+    )
+
+    refresh_failures = [
+        item.getMessage()
+        for item in caplog.records
+        if item.getMessage().startswith("YASNO refresh failed")
+    ]
+    assert refresh_failures
+    assert all(f"category={category}," in message for message in refresh_failures)
+
+
+def _yasno_app_config(tmp_path: Path) -> Config:
+    return Config(
+        "123456:FICTIONAL_TOKEN",
+        (123, 456),
+        yasno_street="Fictional Street",
+        yasno_house="7",
+        notification_history_path=tmp_path / "history.sqlite",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_app", [_yasno_app_config], indirect=True)
+@pytest.mark.parametrize("newer_cancels", [False, True])
+async def test_older_tomorrow_preserves_reminder_and_power_schedule(
+    bot_app: Any,
+    kyiv_zone: ZoneInfo,
+    monkeypatch: pytest.MonkeyPatch,
+    newer_cancels: bool,
+) -> None:
+    from unittest.mock import Mock, PropertyMock
+
+    from app.schedules.yasno import Address, Snapshot, YasnoClient
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+    from app.schedules.yasno_planner import Planner
+
+    monkeypatch.setattr(asyncio, "sleep", _REAL_SLEEP)
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
+    initial = datetime(2026, 11, 17, 12, tzinfo=kyiv_zone)
+    start = datetime(2026, 11, 18, 0, 10, tzinfo=kyiv_zone)
+    due = start - timedelta(minutes=30)
+    today_start = initial.replace(hour=23)
+    today = DaySchedule(
+        initial.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(today_start, today_start + timedelta(minutes=50)),),
+    )
+    outage = DaySchedule(
+        start.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(start, start + timedelta(hours=2)),),
+    )
+    no_outages = DaySchedule(start.date(), ScheduleStatus.NO_OUTAGES, ())
+    checked = initial + timedelta(minutes=1)
+    older = Snapshot(
+        "2.1", checked, initial - timedelta(minutes=1), today, no_outages, ()
+    )
+    sequence = [
+        (initial, Snapshot("2.1", initial, initial, None, outage, ("today",))),
+        (checked, older),
+    ]
+    latest = older
+    if newer_cancels:
+        cancelled = checked + timedelta(minutes=1)
+        latest = Snapshot("2.1", cancelled, cancelled, today, no_outages, ())
+        sequence.append((cancelled, latest))
+    sequence.append((due, latest))
+    after_reminder = due + timedelta(seconds=1)
+    responses = iter(sequence)
+    clock = Mock()
+    clock.now.return_value = initial
+    monkeypatch.setattr("app.bot.yasno_monitor.datetime", clock)
+    monkeypatch.setattr("app.bot.yasno_handlers.datetime", clock)
+
+    def _fetch(address: Address, *, now: datetime, source_zone: ZoneInfo) -> Snapshot:
+        assert address == Address("Fictional Street", "7") and source_zone == kyiv_zone
+        stamp, evidence = next(responses, (after_reminder, latest))
+        clock.now.return_value = stamp
+        return evidence
+
+    monkeypatch.setattr(YasnoClient, "fetch", AsyncMock(side_effect=_fetch))
+    app, calls, _ = bot_app
+    monitor = app.bot_data["schedule_monitor"]
+    assert isinstance(monitor, Monitor)
+    update = Update.de_json(
+        {
+            "update_id": 1,
+            "message": {
+                "message_id": 1,
+                "date": 1,
+                "chat": {"id": 123, "type": "private"},
+                "from": {"id": 123, "is_bot": False, "first_name": "Example"},
+                "text": "/power_schedule",
+                "entities": [{"type": "bot_command", "offset": 0, "length": 15}],
+            },
+        },
+        app.bot,
+    )
+    await app.start()
+    try:
+        async with asyncio.timeout(2):
+            while monitor.status.checked_at != after_reminder:
+                await asyncio.sleep(0.01)
+        notifications = calls.copy()
+        calls.clear()
+        await app.process_update(update)
+    finally:
+        await app.stop()
+    (reply,) = calls
+    today_text, tomorrow_text = reply["text"].split("🗓", 1)
+    assert "23:00–23:50" in today_text
+    assert ("00:10–02:10" in tomorrow_text) is not newer_cancels
+    assert (translate("status.no_outages") in tomorrow_text) is newer_cancels
+    before = translate("schedule.before").format(
+        kind=translate("schedule.label.outage"), minutes="30"
+    )
+    reminder_attempts = [
+        int(call["chat_id"]) for call in notifications if before in call["text"]
+    ]
+    assert sorted(reminder_attempts) == ([] if newer_cancels else [123, 456])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("slot_minutes", "display_zone", "page_count"),
+    [(5, None, 2), (10, "America/Toronto", 2), (60, None, 1)],
+)
+async def test_tomorrow_publication_and_revision_respect_message_limit(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    slot_minutes: int,
+    display_zone: str | None,
+    page_count: int,
 ) -> None:
     import hashlib
     import json
@@ -677,20 +1098,24 @@ async def test_dense_tomorrow_publication_and_revision_split_in_display_zone(
     from app.schedules.yasno_models import DaySchedule, ScheduleStatus, decode_day
 
     monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
-    time_zone = ZoneInfo("America/Toronto")
+    time_zone = ZoneInfo(display_zone) if display_zone else kyiv_zone
     initial = datetime(2026, 11, 17, 12, tzinfo=kyiv_zone)
     tomorrow = (initial + timedelta(days=1)).replace(hour=0)
     today = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
-    heading = format_day_heading(tomorrow.date(), today=None)
+    heading = format_day_heading(
+        tomorrow.date(), today=None if display_zone else initial.date()
+    )
 
     def _snapshot(at: datetime, first_outage: int) -> Snapshot:
         slots = [
             {
                 "start": offset,
-                "end": offset + 10,
-                "type": "Definite" if offset % 20 == first_outage else "NotPlanned",
+                "end": offset + slot_minutes,
+                "type": "Definite"
+                if offset % (2 * slot_minutes) == first_outage
+                else "NotPlanned",
             }
-            for offset in range(0, 24 * 60, 10)
+            for offset in range(0, 24 * 60, slot_minutes)
         ]
         schedule = decode_day(
             {"date": tomorrow.isoformat(), "status": "ScheduleApplies", "slots": slots},
@@ -701,30 +1126,33 @@ async def test_dense_tomorrow_publication_and_revision_split_in_display_zone(
 
     changed = initial + timedelta(minutes=1)
     unchanged = changed + timedelta(minutes=1)
-    published, revised = _snapshot(initial, 0), _snapshot(changed, 10)
+    published, revised = _snapshot(initial, 0), _snapshot(changed, slot_minutes)
     sequence = [(initial, published), (changed, revised), (unchanged, revised)]
+    final_row = "16:50–17:00" if display_zone else "23:55–00:00"
     calls, _ = await _run_notification_sequence(
         tmp_path,
         monkeypatch,
         sequence,
         kyiv_zone=kyiv_zone,
         time_zone=time_zone,
-        reject=lambda recipient, text: recipient == 456 and "16:50–17:00" in text,
+        reject=lambda recipient, text: recipient == 456 and final_row in text,
     )
 
     expected_rows: list[str] = []
     for snapshot in (published, revised):
         assert snapshot.tomorrow is not None
-        expected_rows.extend(
-            format_intervals(
-                snapshot.tomorrow, source_zone=kyiv_zone, time_zone=time_zone
-            ).splitlines()
+        intervals = format_intervals(
+            snapshot.tomorrow, source_zone=kyiv_zone, time_zone=time_zone
         )
+        assert (len(intervals) > _MAX_TEXT_LENGTH) is (page_count > 1)
+        expected_rows.extend(intervals.splitlines())
     title = translate("schedule.changed").splitlines()[0]
     for recipient in (123, 456):
         pages = [text for target, text in calls if target == recipient]
-        assert len(pages) == 4
-        assert [title in page for page in pages] == [False, False, True, False]
+        assert len(pages) == 2 * page_count
+        assert [index for index, page in enumerate(pages) if title in page] == [
+            page_count
+        ]
         rows: list[str] = []
         for page in pages:
             assert heading in page
@@ -746,8 +1174,9 @@ async def test_dense_tomorrow_publication_and_revision_split_in_display_zone(
             == history.outcome(identity, 456)
             == "confirmed"
         )
-        assert history.outcome(f"{identity}:part:2", 123) == "confirmed"
-        assert history.outcome(f"{identity}:part:2", 456) == "rejected"
+        if page_count == 2:
+            assert history.outcome(f"{identity}:part:2", 123) == "confirmed"
+            assert history.outcome(f"{identity}:part:2", 456) == "rejected"
 
     restarted, _ = await _run_notification_sequence(
         tmp_path,
@@ -1125,6 +1554,322 @@ async def test_overview_distinguishes_partial_yasno_response_from_transport_fail
         assert translate("overview.emergency_stale") in overview
     else:
         assert translate("overview.next.outage").format(time="09:00") in overview
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crosses_midnight", [False, True])
+async def test_rejected_emergency_keeps_the_known_schedule_and_reminders(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    crosses_midnight: bool,
+) -> None:
+    from app.bot.yasno_status import StatusSnapshot
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(hours=2)
+    latest = midnight - timedelta(hours=1)
+    checked = midnight + timedelta(seconds=1)
+    event = midnight.replace(hour=8)
+    due = event - timedelta(minutes=30)
+    previous = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    today = DaySchedule(
+        event.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(event, event + timedelta(hours=2)),),
+    )
+    emergency = DaySchedule(event.date(), ScheduleStatus.EMERGENCY, ())
+    published = Snapshot("2.1", initial, initial, previous, today, ())
+    confirmed = Snapshot("2.1", latest, latest, previous, None, ("tomorrow",))
+    older_version = initial + timedelta(minutes=30)
+    older = (
+        Snapshot(
+            "2.1",
+            midnight - timedelta(seconds=1),
+            older_version,
+            previous,
+            emergency,
+            (),
+        )
+        if crosses_midnight
+        else Snapshot("2.1", checked, older_version, emergency, None, ("tomorrow",))
+    )
+    sequence = [
+        (initial, published),
+        (latest, confirmed),
+        (checked, older),
+        (due, older),
+        (event, older),
+    ]
+    calls, view = await _run_notification_sequence(
+        tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+    )
+
+    assert isinstance(view, StatusSnapshot)
+    assert not view.emergency and view.days == (today,)
+    for render in (format_schedule_overview, format_status):
+        text = render(view, now=event, source_zone=kyiv_zone)
+        assert translate("overview.emergency_stale") not in text
+        assert translate("status.emergency") not in text
+    kind = translate("schedule.label.outage")
+    before = translate("schedule.before").format(kind=kind, minutes="30")
+    at = translate("schedule.at").format(icon="🔴", time="08:00", kind=kind.lower())
+    for recipient in (123, 456):
+        texts = [text for target, text in calls if target == recipient]
+        assert len(texts) == 3
+        assert "08:00–10:00" in texts[0]
+        assert before in texts[1] and at in texts[2]
+
+
+@pytest.mark.asyncio
+async def test_confirmed_emergency_takes_effect_despite_newer_forecast(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+
+    from app.bot.yasno_history import History
+    from app.bot.yasno_status import StatusSnapshot
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(hours=2)
+    published = midnight - timedelta(hours=1)
+    checked = midnight + timedelta(minutes=5)
+    event = midnight.replace(hour=8)
+    previous = DaySchedule(initial.date(), ScheduleStatus.NO_OUTAGES, ())
+    planned = DaySchedule(
+        event.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(event, event + timedelta(hours=2)),),
+    )
+    emergency = DaySchedule(event.date(), ScheduleStatus.EMERGENCY, ())
+    baseline = Snapshot("2.1", initial, initial, previous, None, ("tomorrow",))
+    forecast = Snapshot("2.1", published, published, None, planned, ("today",))
+    current = Snapshot(
+        "2.1", checked, initial + timedelta(minutes=30), emergency, None, ("tomorrow",)
+    )
+    checked_again = checked + timedelta(minutes=1)
+    older_schedule = Snapshot(
+        "2.1",
+        checked_again,
+        initial + timedelta(minutes=35),
+        DaySchedule(event.date(), ScheduleStatus.NO_OUTAGES, ()),
+        None,
+        ("tomorrow",),
+    )
+    calls, view = await _run_notification_sequence(
+        tmp_path,
+        monkeypatch,
+        [
+            (initial, baseline),
+            (published, forecast),
+            (checked, current),
+            (checked_again, older_schedule),
+            (event - timedelta(minutes=30), current),
+            (event, current),
+        ],
+        kyiv_zone=kyiv_zone,
+    )
+
+    assert isinstance(view, StatusSnapshot)
+    assert view.emergency and view.confirmed_today == emergency.day
+    assert translate("status.emergency") in format_schedule_overview(
+        view, now=event, source_zone=kyiv_zone
+    )
+    for recipient in (123, 456):
+        details, alert = [text for target, text in calls if target == recipient]
+        assert "08:00–10:00" in details
+        assert translate("schedule.emergency") in alert
+
+    namespace = hashlib.sha256("Київ:Fictional Street:7".encode()).hexdigest()
+    scope = hashlib.sha256(b"Fictional Street:7").hexdigest()
+    with History(tmp_path / "history.sqlite") as history:
+        assert history.marker(namespace + ":emergency") == "true"
+        marker = history.marker(scope + ":state")
+        assert marker is not None
+        state, _ = json.loads(marker)
+        assert state == "schedule.emergency:2.1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_outages", [False, True])
+async def test_confirmed_recovery_takes_effect_despite_newer_emergency_forecast(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    no_outages: bool,
+) -> None:
+    import hashlib
+    import json
+
+    from app.bot.yasno_history import History
+    from app.bot.yasno_status import StatusSnapshot
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(hours=2)
+    published = midnight - timedelta(hours=1)
+    checked = midnight.replace(hour=6)
+    initial_emergency = DaySchedule(initial.date(), ScheduleStatus.EMERGENCY, ())
+    emergency_forecast = DaySchedule(midnight.date(), ScheduleStatus.EMERGENCY, ())
+    yesterday = Snapshot(
+        "2.1", initial, initial, initial_emergency, None, ("tomorrow",)
+    )
+    forecast = Snapshot(
+        "2.1", published, published, None, emergency_forecast, ("today",)
+    )
+    event = (
+        midnight + timedelta(days=1, minutes=10)
+        if no_outages
+        else midnight.replace(hour=8)
+    )
+    planned = DaySchedule(
+        event.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(event, event + timedelta(hours=2)),),
+    )
+    previous_forecast = DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
+    delivered_late = published + timedelta(minutes=1)
+    outdated_forecast = Snapshot(
+        "2.1",
+        delivered_late,
+        initial + timedelta(minutes=15),
+        None,
+        previous_forecast,
+        ("today",),
+    )
+    recovery = Snapshot(
+        "2.1",
+        checked,
+        initial + timedelta(minutes=30),
+        previous_forecast if no_outages else planned,
+        planned if no_outages else None,
+        () if no_outages else ("tomorrow",),
+    )
+    due = event - timedelta(minutes=30)
+    calls, view = await _run_notification_sequence(
+        tmp_path,
+        monkeypatch,
+        [
+            (initial, yesterday),
+            (published, forecast),
+            (delivered_late, outdated_forecast),
+            (checked, recovery),
+            (due, recovery),
+        ],
+        kyiv_zone=kyiv_zone,
+    )
+
+    assert isinstance(view, StatusSnapshot)
+    assert not view.emergency and view.confirmed_today == midnight.date()
+    kind = translate("schedule.label.outage")
+    before = translate("schedule.before").format(kind=kind, minutes="30")
+    key = "schedule.no_outages" if no_outages else "schedule.resumed"
+    for recipient in (123, 456):
+        texts = [text for target, text in calls if target == recipient]
+        assert translate("schedule.emergency") in texts[0]
+        assert translate(key) in texts[1]
+        assert sum(translate(key) in text for text in texts) == 1
+        assert sum(before in text for text in texts) == 1
+
+    namespace = hashlib.sha256("Київ:Fictional Street:7".encode()).hexdigest()
+    scope = hashlib.sha256(b"Fictional Street:7").hexdigest()
+    with History(tmp_path / "history.sqlite") as history:
+        assert history.marker(namespace + ":emergency") == "false"
+        marker = history.marker(scope + ":state")
+        assert marker is not None
+        state, _ = json.loads(marker)
+        assert state == f"{key}:2.1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_recovery", [False, True])
+async def test_older_publication_after_midnight_keeps_emergency_latched(
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fresh_recovery: bool,
+) -> None:
+    import hashlib
+    import json
+
+    from app.bot.yasno_history import History
+    from app.bot.yasno_status import StatusSnapshot
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
+    initial = midnight - timedelta(minutes=10)
+    checked = midnight.replace(hour=6)
+    event = checked.replace(hour=8)
+    due = event - timedelta(minutes=30)
+    resume = due + timedelta(minutes=10)
+    emergency = DaySchedule(initial.date(), ScheduleStatus.EMERGENCY, ())
+    today = DaySchedule(
+        event.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(event, event + timedelta(hours=2)),),
+    )
+    tomorrow_event = event + timedelta(days=1, hours=1)
+    tomorrow = DaySchedule(
+        tomorrow_event.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(tomorrow_event, tomorrow_event + timedelta(hours=2)),),
+    )
+    previous = Snapshot("2.1", initial, initial, emergency, None, ("tomorrow",))
+    older = Snapshot(
+        "2.1", checked, initial - timedelta(minutes=1), today, tomorrow, ()
+    )
+    sequence = [(initial, previous), (checked, older), (due, older)]
+    final = older
+    if fresh_recovery:
+        final = Snapshot("2.1", resume, resume, today, tomorrow, ())
+        sequence.append((resume, final))
+    sequence.append((event, final))
+    calls, view = await _run_notification_sequence(
+        tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+    )
+
+    assert isinstance(view, StatusSnapshot)
+    assert view.emergency is not fresh_recovery
+    assert view.confirmed_tomorrow == tomorrow.day
+    assert (view.confirmed_today == today.day) is fresh_recovery
+    assert view.days == (today, tomorrow)
+    kind = translate("schedule.label.outage")
+    before = translate("schedule.before").format(kind=kind, minutes="30")
+    at = translate("schedule.at").format(icon="🔴", time="08:00", kind=kind.lower())
+    resumed = translate("schedule.resumed")
+    for recipient in (123, 456):
+        texts = [text for target, text in calls if target == recipient]
+        assert translate("schedule.emergency") in texts[0]
+        assert "09:00–11:00" in texts[1]
+        assert all(before not in text for text in texts)
+        assert sum(resumed in text for text in texts) == int(fresh_recovery)
+        assert sum(at in text for text in texts) == int(fresh_recovery)
+
+    namespace = hashlib.sha256("Київ:Fictional Street:7".encode()).hexdigest()
+    scope = hashlib.sha256(b"Fictional Street:7").hexdigest()
+    with History(tmp_path / "history.sqlite") as history:
+        assert history.marker(namespace + ":emergency") == (
+            "false" if fresh_recovery else "true"
+        )
+        marker = history.marker(scope + ":state")
+        assert marker is not None
+        transition, _ = json.loads(marker)
+        assert transition == (
+            "schedule.resumed:2.1" if fresh_recovery else "schedule.emergency:2.1"
+        )
 
 
 @pytest.mark.asyncio

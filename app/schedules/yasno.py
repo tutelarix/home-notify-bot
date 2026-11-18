@@ -4,7 +4,7 @@ Acquire explicit address-resolved YASNO group evidence with bounded requests.
 
 import asyncio
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
@@ -116,6 +116,23 @@ def _unique(rows: object, name: str) -> dict[str, object]:
     return matches[0]
 
 
+def _decode_schedule_days(
+    raw: dict[str, object], today: date, source_zone: ZoneInfo
+) -> tuple[DaySchedule | None, DaySchedule | None, tuple[str, ...]]:
+    days: list[DaySchedule | None] = []
+    issues = []
+    for name, expected in (
+        ("today", today),
+        ("tomorrow", today + timedelta(days=1)),
+    ):
+        try:
+            days.append(decode_day(raw.get(name), expected, source_zone=source_zone))
+        except ValueError:
+            days.append(None)
+            issues.append(name)
+    return days[0], days[1], tuple(issues)
+
+
 class YasnoClient:
     """
     Use an externally owned async HTTP client, including mocked transports.
@@ -219,7 +236,7 @@ class YasnoClient:
         Resolve the household and fetch evidence for its explicit group.
 
         :param address: Kyiv street and house as named by the source.
-        :param now: Aware acquisition-start time used for date validation.
+        :param now: Aware acquisition-start time used to identify a date rollover.
         :param source_zone: Zone of the upstream calendar and slot boundaries.
         :return: Group snapshot, retaining independent day validation issues.
         :raises SourceError: If resolution, transport or shared schema fails.
@@ -233,6 +250,7 @@ class YasnoClient:
                 payload = await self._get(
                     f"/regions/{params['regionId']}/dsos/{params['dsoId']}/planned-outages"
                 )
+                received = datetime.now(UTC).astimezone(source_zone).date()
                 if not isinstance(payload, dict) or not isinstance(
                     payload.get(key), dict
                 ):
@@ -241,21 +259,25 @@ class YasnoClient:
                 updated = datetime.fromisoformat(raw["updatedOn"])
                 if updated.tzinfo is None:
                     raise ValueError("Invalid publication time.")
+                updated = updated.astimezone(UTC)
                 today = now.astimezone(source_zone).date()
-                days: list[DaySchedule | None] = []
-                issues = []
-                for name, expected in (
-                    ("today", today),
-                    ("tomorrow", today + timedelta(days=1)),
-                ):
-                    try:
-                        days.append(
-                            decode_day(raw.get(name), expected, source_zone=source_zone)
+                current, tomorrow, issues = _decode_schedule_days(
+                    raw, today, source_zone
+                )
+                if received == today + timedelta(days=1):
+                    # Keep both slots on one calendar, preferring an explicit current day.
+                    new_current, new_tomorrow, new_issues = _decode_schedule_days(
+                        raw, received, source_zone
+                    )
+                    if new_current is not None or (
+                        current is None and new_tomorrow is not None
+                    ):
+                        current, tomorrow, issues = (
+                            new_current,
+                            new_tomorrow,
+                            new_issues,
                         )
-                    except ValueError:
-                        days.append(None)
-                        issues.append(name)
-                return Snapshot(key, now, updated, days[0], days[1], tuple(issues))
+                return Snapshot(key, now, updated, current, tomorrow, issues)
         except SourceError as error:
             raise SourceError(
                 error.category,
