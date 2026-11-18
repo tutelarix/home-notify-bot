@@ -52,7 +52,13 @@ def test_library_diagnostics_are_suppressed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     configure_logging(tmp_path)
-    for name in ("telegram.ext", "httpx", "httpcore.connection"):
+    for name in (
+        "telegram.ext",
+        "httpx",
+        "httpcore.connection",
+        "pymodbus",
+        "pymodbus.logging",
+    ):
         logger = logging.getLogger(name)
         logger.setLevel(logging.DEBUG)
         try:
