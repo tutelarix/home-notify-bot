@@ -14,6 +14,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.core.config import load_config
+
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts/deploy.py"
 _TOKEN = "123456:FICTIONAL_DEPLOY_TOKEN"
 _IDS = "111111111,222222222"
@@ -64,6 +66,8 @@ def deployment(
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/fictional/external/environment")
     monkeypatch.setenv("VIRTUAL_ENV", "/fictional/active/environment")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "INHERITED_MUST_NOT_BE_USED")
+    for key in ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.chdir(tmp_path)
 
     logger = logging.getLogger("home_notify_bot.deployment")
@@ -85,7 +89,7 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
     local = project / ".env.local"
     local.write_text("fictional local configuration\n")
     before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
-    for _ in range(2):
+    for host in ("logger.example.invalid", ""):
         _enter(
             monkeypatch,
             "1",
@@ -93,6 +97,7 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
             "Fictional Street",
             "7",
             "",
+            host,
         )
         assert module.main() == 0
     assert installer.call_count == 4
@@ -119,6 +124,11 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
     )
     assert launch.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == _TOKEN
     assert launch.kwargs["env"]["ALLOWED_TELEGRAM_USER_IDS"] == _IDS
+    assert (
+        launcher.call_args_list[0].kwargs["env"]["DEYE_HOST"]
+        == "logger.example.invalid"
+    )
+    assert "DEYE_HOST" not in launch.kwargs["env"]
     assert not (project / ".git").exists()
     assert before == {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
     assert _TOKEN not in caplog.text
@@ -140,6 +150,7 @@ def test_failed_sync_never_starts_and_can_be_retried(
         "Fictional Street",
         "7",
         str(Path.cwd() / "history.sqlite"),
+        "",
     )
     assert module.main() == 0
     assert installer.call_count == 3
@@ -174,6 +185,7 @@ def test_bot_exit_and_graceful_interrupt_are_propagated(
         "Fictional Street",
         "7",
         str(Path.cwd() / "history.sqlite"),
+        "",
     )
     assert module.main() == exit_code
     assert process.wait.call_count == (2 if interrupted else 1)
@@ -201,6 +213,7 @@ def test_hidden_input_failure_never_starts_and_can_be_retried(
         "Fictional Street",
         "7",
         str(Path.cwd() / "history.sqlite"),
+        "",
     )
     assert module.main() == 0
 
@@ -250,6 +263,7 @@ def test_invalid_tokens_are_retried_without_exposure(
         "Fictional Street",
         "7",
         str(Path.cwd() / "history.sqlite"),
+        "",
     )
     assert module.main() == 0
     assert reader.call_count == len(invalid) + 1
@@ -283,6 +297,7 @@ def test_deployment_reports_stages_and_process_exit(
         "Fictional Street",
         "7",
         str(Path.cwd() / "history.sqlite"),
+        "",
     )
     assert module.main() == 7
     messages = [record.getMessage() for record in caplog.records]
@@ -317,6 +332,7 @@ def test_address_retry_does_not_send_credentials_to_checker(
         "Fictional Street",
         "8",
         str(Path.cwd() / "history.sqlite"),
+        "",
     )
     assert module.main() == 0
     for call in runner.call_args_list[1:]:
@@ -351,7 +367,7 @@ def test_setup_without_yasno(
     deployment: _Deployment, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module, _, installer, launcher, _ = deployment
-    monkeypatch.setattr("builtins.input", Mock(side_effect=["1", _IDS, "n"]))
+    monkeypatch.setattr("builtins.input", Mock(side_effect=["1", _IDS, "n", ""]))
     assert module.main() == 0
     assert installer.call_count == 1
     assert "YASNO_STREET" not in launcher.call_args.kwargs["env"]
@@ -365,10 +381,10 @@ def test_invalid_yasno_choice_repeats_without_address_input(
     answer: str,
 ) -> None:
     module, _, installer, launcher, _ = deployment
-    reader = Mock(side_effect=["1", _IDS, answer, "n"])
+    reader = Mock(side_effect=["1", _IDS, answer, "n", ""])
     monkeypatch.setattr("builtins.input", reader)
     assert module.main() == 0
-    assert reader.call_args_list[-1] == reader.call_args_list[-2]
+    assert reader.call_args_list[2] == reader.call_args_list[3]
     assert installer.call_count == 1
     environment = launcher.call_args.kwargs["env"]
     assert all(
@@ -386,8 +402,86 @@ def test_valid_yasno_choice_enables_address_input(
     module, _, installer, launcher, _ = deployment
     monkeypatch.setattr(
         "builtins.input",
-        Mock(side_effect=["1", _IDS, answer, "Fictional Street", "7", ""]),
+        Mock(side_effect=["1", _IDS, answer, "Fictional Street", "7", "", ""]),
     )
     assert module.main() == 0
     assert installer.call_count == 2
     assert launcher.call_args.kwargs["env"]["YASNO_STREET"] == "Fictional Street"
+
+
+@pytest.mark.parametrize(
+    ("inherited", "entered", "expected", "enable_yasno"),
+    [
+        pytest.param(None, " 192.0.2.10 ", "192.0.2.10", False, id="new-ip"),
+        pytest.param(
+            None,
+            "logger.example.invalid",
+            "logger.example.invalid",
+            True,
+            id="with-yasno",
+        ),
+        pytest.param(None, " ", None, False, id="skip"),
+        pytest.param("", "", None, False, id="skip-empty-environment"),
+        pytest.param(
+            "old.example.invalid", "", "old.example.invalid", False, id="accept"
+        ),
+        pytest.param(
+            "old.example.invalid",
+            "new.example.invalid",
+            "new.example.invalid",
+            False,
+            id="replace",
+        ),
+        pytest.param(
+            "https://fictional-user:FICTIONAL_PASSWORD@logger.example.invalid",
+            "new.example.invalid",
+            "new.example.invalid",
+            False,
+            id="replace-invalid-inherited-value",
+        ),
+    ],
+)
+def test_deye_prompt_configures_only_the_bot_launch(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    inherited: str | None,
+    entered: str,
+    expected: str | None,
+    enable_yasno: bool,
+) -> None:
+    module, _, installer, launcher, _ = deployment
+    if inherited is not None:
+        monkeypatch.setenv("DEYE_HOST", inherited)
+    monkeypatch.setenv("DEYE_PORT", "1502")
+    monkeypatch.setenv("DEYE_UNIT_ID", "7")
+    yasno_answers = ["y", "Fictional Street", "7", ""] if enable_yasno else ["n"]
+    reader = Mock(side_effect=["1", _IDS, *yasno_answers, entered])
+    monkeypatch.setattr("builtins.input", reader)
+
+    assert module.main() == 0
+    assert reader.call_count == 3 + len(yasno_answers)
+    prompt = reader.call_args.args[0]
+    if inherited:
+        assert prompt == (
+            "Deye logger IP or hostname (Enter to accept configured address): "
+        )
+    else:
+        assert prompt == "Deye logger IP or hostname (Enter to skip): "
+
+    launcher.assert_called_once()
+    environment = launcher.call_args.kwargs["env"]
+    config = load_config(environment)
+    assert installer.call_count == (2 if enable_yasno else 1)
+    assert (config.yasno is not None) is enable_yasno
+    if expected is None:
+        assert config.deye is None
+        assert all(
+            key not in environment for key in ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID")
+        )
+    else:
+        assert config.deye is not None
+        assert (config.deye.host, config.deye.port, config.deye.unit_id) == (
+            expected,
+            1502,
+            7,
+        )

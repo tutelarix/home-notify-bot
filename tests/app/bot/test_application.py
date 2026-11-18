@@ -77,7 +77,9 @@ def test_polling_options(monkeypatch: Any) -> None:
     )
     run_bot(Config("123456:FAKE", (123,)))
     application.run_polling.assert_called_once_with(
-        drop_pending_updates=True, allowed_updates=["message"], bootstrap_retries=0
+        drop_pending_updates=True,
+        allowed_updates=["message", "callback_query"],
+        bootstrap_retries=0,
     )
 
 
@@ -353,3 +355,186 @@ def test_optional_yasno_monitor_receives_source_config(
     else:
         factory.assert_not_called()
         assert "schedule_monitor" not in app.bot_data
+
+
+@pytest.mark.asyncio
+async def test_deye_failure_keeps_commands_available_and_shutdown_closes_reader(
+    bot_app: Any,
+) -> None:
+    from app.bot.deye_monitor import InverterMonitor
+    from app.bot.yasno_monitor import Monitor
+    from app.bot.yasno_status import StatusSnapshot
+    from app.core.config import DeyeConfig
+    from app.inverter.deye_client import DeyeClient, DeyeReadError
+
+    app, calls, _ = bot_app
+    client = AsyncMock(spec=DeyeClient)
+    client.read.side_effect = DeyeReadError("fictional")
+    polled = asyncio.Event()
+
+    async def sleep(delay: float) -> None:
+        polled.set()
+        await asyncio.Event().wait()
+
+    monitor = InverterMonitor(
+        DeyeConfig("inverter.example.invalid"), client=client, sleep=sleep
+    )
+    app.bot_data["inverter_monitor"] = monitor
+    schedule = Mock(spec=Monitor)
+    schedule.status = StatusSnapshot()
+    app.bot_data["schedule_monitor"] = schedule
+    await app.start()
+    try:
+        await asyncio.wait_for(polled.wait(), 1)
+        await app.process_update(make_update(app, "/inverter"))
+        await app.process_update(make_update(app, "/status"))
+        assert translate("inverter.failed") in calls[0]["text"]
+        assert translate("status.fresh_waiting") in calls[1]["text"]
+        schedule.start.assert_called_once()
+    finally:
+        await app.stop()
+    client.close.assert_awaited_once()
+    schedule.stop.assert_awaited_once()
+
+
+def test_optional_deye_monitor_receives_independent_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import DeyeConfig
+
+    settings = DeyeConfig("inverter.example.invalid")
+    factory = Mock()
+    monkeypatch.setattr("app.bot.application.InverterMonitor", factory)
+    app = build_application(Config("123456:FICTIONAL_TOKEN", (123,), deye=settings))
+    factory.assert_called_once_with(
+        settings, send=app.bot.send_message, recipient_ids=(123,)
+    )
+    assert app.bot_data["inverter_monitor"] is factory.return_value
+    assert "schedule_monitor" not in app.bot_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("samples", "notices"),
+    [
+        pytest.param(
+            (1, 1, 0, 0, 1, 1, 1),
+            {
+                3: ("relay_disconnected", "observed"),
+                5: ("relay_connected", "observed"),
+            },
+            id="both-transitions",
+        ),
+        pytest.param((0, 0, 0), {}, id="disconnected-baseline"),
+        pytest.param((1, 1, 0, 1, 1, 1), {}, id="transient-and-stable"),
+        pytest.param((0, 0, None, 0, 0), {}, id="short-gap-without-change"),
+        pytest.param(
+            (1, 1, 0, None, 0, 0),
+            {5: ("relay_disconnected", "time_unknown")},
+            id="short-gap-resets-confirmation",
+        ),
+        pytest.param(
+            (1, 1, None, None, None, None, None, 0, 0, 0),
+            {
+                6: ("unavailable",),
+                8: ("recovered", "relay_disconnected", "time_unknown"),
+            },
+            id="combined-recovery",
+        ),
+    ],
+)
+async def test_deye_relay_notifications_through_application(
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    samples: tuple[int | None, ...],
+    notices: dict[int, tuple[str, ...]],
+) -> None:
+    from datetime import UTC, datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.core.config import DeyeConfig
+    from app.inverter.deye_client import DeyeClient, DeyeReadError
+    from app.inverter.deye_models import Reading, decode_reading
+
+    _, calls, _ = bot_app
+    recipients = (123, 456)
+    start = datetime(2026, 11, 18, 9, tzinfo=UTC)
+    kyiv = ZoneInfo("Europe/Kyiv")
+    elapsed = 0.0
+    sample_index = 0
+    sleeping: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+
+    def clock() -> datetime:
+        return start + timedelta(seconds=elapsed)
+
+    async def sleep(delay: float) -> None:
+        sleeping.put_nowait(delay)
+        await resume.acquire()
+
+    async def read() -> Reading:
+        relay = samples[sample_index]
+        if relay is None:
+            raise DeyeReadError("Fictional read failure.")
+        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190), 0)
+        registers[194] = relay
+        return decode_reading(registers, observed_at=clock())
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(
+                config, clock=clock, monotonic=lambda: elapsed, sleep=sleep, **kwargs
+            )
+
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    monkeypatch.setattr(DeyeClient, "read", AsyncMock(side_effect=read))
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            recipients,
+            deye=DeyeConfig("inverter.example.invalid"),
+        )
+    )
+    expected: list[str] = []
+    async with app:
+        await app.start()
+        try:
+            for sample_index in range(len(samples)):
+                if sample_index:
+                    elapsed += 30
+                    resume.release()
+                assert await asyncio.wait_for(sleeping.get(), 1) == 30
+                if parts := notices.get(sample_index):
+                    first = (clock() - timedelta(seconds=30)).astimezone(kyiv)
+                    expected.append(
+                        "\n".join(
+                            translate("inverter.notice." + key).format(
+                                time=first.strftime("%d.%m.%Y о %H:%M")
+                            )
+                            for key in parts
+                        )
+                    )
+                for _ in range(3):
+                    await _REAL_SLEEP(0)
+                for recipient in recipients:
+                    assert [
+                        call["text"]
+                        for call in calls
+                        if int(call["chat_id"]) == recipient
+                    ] == expected
+                assert all(call["parse_mode"] == "HTML" for call in calls)
+
+            await app.process_update(make_update(app, "/status"))
+            await app.process_update(make_update(app, "/inverter"))
+            assert translate("inverter.grid_unknown") in calls[-2]["text"]
+            assert translate("inverter.grid_unknown") in calls[-1]["text"]
+            relay_key = "connected" if samples[-1] else "disconnected"
+            assert (
+                translate("inverter.relay").format(
+                    state=translate("inverter.relay." + relay_key)
+                )
+                in calls[-1]["text"]
+            )
+        finally:
+            await app.stop()

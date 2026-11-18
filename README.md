@@ -8,7 +8,11 @@ A personal Telegram bot project for home notifications.
 
 The application runs a private long-polling Telegram bot:
 
-- `/start` explains available commands; `/status` reports application capabilities.
+- `/start` explains available commands. `/status` summarizes configured sources.
+- `/power_schedule` shows the detailed YASNO schedule. `/inverter` shows cached Deye measurements.
+- `/power_stats` shows Deye energy counters and grid coverage for today or yesterday.
+- Deye alerts report inverter grid connection changes, extended read failures,
+  and sustained high grid import or battery discharge.
 - `/test` sends a notification per configured recipient and reports API-confirmed and unconfirmed counts.
 - Outbound messages retry transient failures, with at most three attempts and a 30-second budget per recipient. Duplicates remain possible.
 - Access requires an allowed sender in their own private chat.
@@ -23,9 +27,9 @@ Install uv and Python 3.14, then run from the repository root:
 uv sync --locked
 ```
 
-Set `TELEGRAM_BOT_TOKEN`, `ALLOWED_TELEGRAM_USER_IDS`, `YASNO_STREET`,
-`YASNO_HOUSE` and `NOTIFICATION_HISTORY_PATH` as shown in the
-[configuration guide](docs/usage.md#configuration), then run:
+Set `TELEGRAM_BOT_TOKEN` and `ALLOWED_TELEGRAM_USER_IDS` as shown in the
+[configuration guide](docs/usage.md#configuration). Configure YASNO schedules
+or [local Deye measurements](docs/usage.md#local-deye-measurements) as needed, then run:
 
 ```text
 uv run python -m app
@@ -42,9 +46,10 @@ For setup from a tagged checkout or source archive and manual version updates, s
 
 ## Layout
 
-- `app/bot/`: commands, access checks, and bounded message delivery.
+- `app/bot/`: commands, access checks, message delivery, and integration monitors.
 - `app/core/`: configuration.
-- `app/schedules/`: YASNO acquisition, schedule decisions, history and monitoring.
+- `app/schedules/`: YASNO acquisition, schedule models, and planning.
+- `app/inverter/`: Deye acquisition, data models, and statistics.
 - `app/utils/`: shared utilities, including logging.
 - `app/i18n/`: message lookup and translation catalogs.
 - `tests/app/`: tests mirroring the application package layout.

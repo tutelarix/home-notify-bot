@@ -63,8 +63,8 @@ computers or set an external `UV_PROJECT_ENVIRONMENT`.
      `notification-history.sqlite` in this project's root, or enter an absolute
      database path with an existing writable parent directory.
    - **`n`** starts without YASNO. No address or history path is requested.
-     `/status` reports that monitoring is not configured; `/start` and `/test`
-     remain available.
+     Check `/status` for the configured sources. `/start` and `/test` remain available.
+7. Enter the logger address or skip Deye at the [Deye prompt](#local-deye-setup).
 
 The script then starts `uv run --locked --no-dev python -m app`.
 
@@ -96,6 +96,22 @@ Logs are in that version's `logs/`; see [Operational logs](usage.md#operational-
 Check `/status` and `/test` manually after launch. Each recipient must first open
 a private chat with the bot and send `/start`.
 
+### Local Deye setup
+
+Run `uv run --no-project scripts/deploy.py` from the project directory in the
+macOS or Ubuntu terminal or in Windows PowerShell. After the YASNO step, the script
+asks for the Deye logger's local address, including when YASNO was skipped.
+
+- At `Deye logger IP or hostname (Enter to skip):`, enter the logger's IP address
+  or hostname to enable Deye, or press Enter to skip it.
+- If your terminal already has `DEYE_HOST` set, the prompt offers to use the
+  configured address. Press Enter to accept it or type a replacement. Unset
+  `DEYE_HOST` before launching the script if you want to skip Deye.
+
+The selected address applies to the current launch. The bot uses its standard
+port and unit ID unless `DEYE_PORT` or `DEYE_UNIT_ID` is already set in the terminal.
+See [Local Deye measurements](usage.md#local-deye-measurements) for details.
+
 ## Update to a newer version
 
 1. Stop the old process with Ctrl+C and wait for exit.
@@ -108,9 +124,9 @@ a private chat with the bot and send `/start`.
 5. When enabling YASNO, preserve history across version directories by entering
    the previous database's absolute path, or copy it into the new project's root
    as `notification-history.sqlite` while both processes are stopped and accept
-   the default. Disabling YASNO does not clear that database. Without YASNO,
-   `/status` reports that monitoring is not configured; `/start` and `/test`
-   remain available. Check logs, `/status`, and `/test` after starting.
+   the default. Disabling YASNO does not clear that database.
+6. Answer the [Deye prompt](#local-deye-setup) to choose the logger address for
+   this launch or skip Deye. After startup, check the logs, `/status`, and `/test`.
 
 To return to the previous version, stop the new process and run the script from
 the preserved old directory. It synchronizes that version's dependencies before

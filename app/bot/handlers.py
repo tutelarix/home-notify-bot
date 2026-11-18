@@ -5,14 +5,40 @@ Handle general private bot commands.
 from datetime import UTC, datetime
 from functools import partial
 
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import ContextTypes
 
 from app.bot.delivery import DeliveryStatus, deliver, deliver_many
+from app.bot.deye_formatting import (
+    format_inverter,
+    format_inverter_overview,
+    format_power_stats,
+)
+from app.bot.deye_monitor import InverterMonitor
 from app.bot.yasno_monitor import Monitor
 from app.bot.yasno_status import format_schedule_overview
 from app.core.config import Config
 from app.i18n.messages import translate
+
+_STATS_TODAY = "power_stats:today"
+_STATS_YESTERDAY = "power_stats:yesterday"
+POWER_STATS_CALLBACK_PATTERN = r"\Apower_stats:(today|yesterday)\Z"
+
+
+def _stats_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    translate("inverter.stats.today"), callback_data=_STATS_TODAY
+                ),
+                InlineKeyboardButton(
+                    translate("inverter.stats.yesterday"),
+                    callback_data=_STATS_YESTERDAY,
+                ),
+            ]
+        ]
+    )
 
 
 class CommandHandlers:
@@ -28,6 +54,7 @@ class CommandHandlers:
         """
         self._recipient_ids = config.allowed_telegram_user_ids
         self._schedule_enabled = config.yasno is not None
+        self._inverter_enabled = config.deye is not None
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """
@@ -40,22 +67,30 @@ class CommandHandlers:
             text = translate("commands.start")
             if self._schedule_enabled:
                 text += "\n" + translate("commands.start.power_schedule")
+            if self._inverter_enabled:
+                text += "\n" + translate("commands.start.inverter")
+                text += "\n" + translate("commands.start.power_stats")
             await deliver(partial(update.message.reply_text, text))
 
     async def status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """
-        Summarize the cached schedule for the configured address.
+        Summarize the configured sources using their cached observations.
 
         :param update: Authorized update.
         :param context: Telegram callback context.
         """
         if update.message:
-            schedule = context.application.bot_data.get("schedule_monitor")
-            text = (
-                format_schedule_overview(schedule.status, now=datetime.now(UTC))
-                if isinstance(schedule, Monitor)
-                else translate("status.not_configured")
-            )
+            data = context.application.bot_data
+            inverter = data.get("inverter_monitor")
+            schedule = data.get("schedule_monitor")
+            sections = []
+            if isinstance(inverter, InverterMonitor):
+                sections.append(format_inverter_overview(inverter.status))
+            if isinstance(schedule, Monitor):
+                sections.append(
+                    format_schedule_overview(schedule.status, now=datetime.now(UTC))
+                )
+            text = "\n\n".join(sections) or translate("status.not_configured")
             await deliver(partial(update.message.reply_text, text, parse_mode="HTML"))
 
     async def test(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -82,5 +117,88 @@ class CommandHandlers:
                         confirmed=confirmed,
                         unconfirmed=len(self._recipient_ids) - confirmed,
                     ),
+                )
+            )
+
+    async def inverter(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """
+        Reply with cached inverter measurements without performing hardware reads.
+
+        :param update: Authorized private message.
+        :param context: Telegram callback context.
+        """
+        if update.message:
+            monitor = context.application.bot_data.get("inverter_monitor")
+            text = (
+                format_inverter(monitor.status)
+                if isinstance(monitor, InverterMonitor)
+                else translate("inverter.not_configured")
+            )
+            await deliver(partial(update.message.reply_text, text, parse_mode="HTML"))
+
+    async def power_stats(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """
+        Reply with today's cached Deye statistics and a day selector.
+
+        :param update: Authorized private message.
+        :param context: Telegram callback context.
+        """
+        if update.message is None:
+            return
+        monitor = context.application.bot_data.get("inverter_monitor")
+        if not isinstance(monitor, InverterMonitor):
+            await deliver(
+                partial(update.message.reply_text, translate("inverter.not_configured"))
+            )
+            return
+        await deliver(
+            partial(
+                update.message.reply_text,
+                format_power_stats(monitor.statistics()),
+                parse_mode="HTML",
+                reply_markup=_stats_keyboard(),
+            )
+        )
+
+    async def power_stats_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """
+        Acknowledge the day selection and replace its statistics only in the owner chat.
+
+        :param update: Authorized private callback.
+        :param context: Telegram callback context.
+        """
+        query = update.callback_query
+        if query is None or query.data not in (_STATS_TODAY, _STATS_YESTERDAY):
+            return
+        message = query.message
+        if (
+            not isinstance(message, Message)
+            or message.from_user is None
+            or message.from_user.id != context.bot.id
+        ):
+            return
+        await deliver(query.answer)
+        monitor = context.application.bot_data.get("inverter_monitor")
+        if not isinstance(monitor, InverterMonitor):
+            text = translate("inverter.not_configured")
+            markup = None
+        else:
+            text = format_power_stats(
+                monitor.statistics(yesterday=query.data == _STATS_YESTERDAY)
+            )
+            markup = _stats_keyboard()
+        if message.text_html != text or message.reply_markup != markup:
+            await deliver(
+                partial(
+                    query.edit_message_text,
+                    text,
+                    parse_mode="HTML",
+                    reply_markup=markup,
                 )
             )

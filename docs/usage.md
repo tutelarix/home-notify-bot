@@ -73,10 +73,17 @@ The runtime checks the token with Telegram; environment validation alone does no
 
 Each intended recipient must first open a private chat with the bot and send
 `/start`. Only configured user IDs in their own private chats can run commands.
-Groups, edited messages, business updates, callbacks, and inline updates are rejected.
+Commands are accepted in the owner’s private chat. Statistics buttons require an
+accessible bot message in the same owner chat. Groups, edited messages, business
+updates, and inline callbacks are rejected.
 
 - `/start`: help for the caller.
-- `/status`: confirmation that the bot is processing commands.
+- `/status`: a compact overview of configured sources. It shows Deye grid uncertainty
+  and battery charge, the next planned YASNO transition, and relevant source warnings.
+- `/power_schedule`: the detailed YASNO view for today and tomorrow, including
+  intervals, durations, and the last source check.
+- `/inverter`: cached local Deye measurements, their timestamp and freshness.
+- `/power_stats`: Deye counters and grid observations for the selected Kyiv date.
 - `/test`: a test notification per configured recipient, including the caller, followed by API-confirmed and unconfirmed/error counts. Arguments cannot add recipients.
 
 ### Delivery and failures
@@ -112,8 +119,8 @@ restart. Retries use the same alert event and do not reserve another cooldown.
 An alert reports rejected access,
 not proof of a successful intrusion.
 
-Polling discards pending updates at startup and subscribes only to ordinary
-messages; local authorization still applies. Source acquisition at startup can produce schedule notifications.
+Polling discards pending updates at startup and subscribes to ordinary messages
+and callback queries. Local authorization applies to both. Source acquisition at startup can produce schedule notifications.
 
 ### Shutdown and restart
 
@@ -235,11 +242,11 @@ the schedule, not measured electricity supply. Explicit emergency status for
 the selected group suspends reminders; an explicit applicable current-day
 schedule or NoOutages permits the corresponding return message.
 
-`/status` and schedule notifications use compact Telegram HTML with indented
+`/power_schedule` and schedule notifications use compact Telegram HTML with indented
 outage/electricity intervals and durations. Dates use `DD.MM.YYYY`; times use
 Europe/Kyiv. Electricity periods are derived from known schedule boundaries,
 not measurements. Unknown period boundaries and durations are omitted.
-In `/status`, an unpublished tomorrow schedule is mentioned only from 19:00
+In `/power_schedule`, an unpublished tomorrow schedule is mentioned only from 19:00
 Kyiv time. A published tomorrow schedule is shown immediately, and automatic
 publication notifications are not delayed until 19:00.
 
@@ -291,5 +298,111 @@ resolved again during normal monitoring and are not saved as configuration.
 YASNO monitoring is optional. Omit `YASNO_STREET`, `YASNO_HOUSE`, and
 `NOTIFICATION_HISTORY_PATH` together to run without it. Partial configuration
 is rejected. Deployment asks whether to enable YASNO before requesting its address
-and history path. Without a configured monitor, `/status` reports that monitoring
-is not configured; `/start` and `/test` remain available.
+and history path. `/status` only includes configured sources and reports when neither
+is configured. If only tomorrow's YASNO data fails validation, `/status` shows
+the warning alongside a confirmed event within today's schedule, when available.
+After a failed check without fresh data for today, `/status` labels a cached
+emergency state as last known. `/power_schedule` can still display eligible
+last-known schedule intervals with their staleness label.
+`/start` lists the detailed commands for the configured sources.
+
+
+## Local Deye measurements
+
+Deye is independent of YASNO. For an interactive launch, enter the local logger
+hostname or IP address at the [Deye prompt](deployment.md#local-deye-setup).
+When launching the bot directly, set `DEYE_HOST` in the terminal.
+`DEYE_PORT` defaults to 502 and `DEYE_UNIT_ID` defaults to 1. Omit all three
+variables to disable Deye on a direct launch. The bot rejects partial or invalid
+endpoint settings.
+No username, password or cloud account is used. Enable Modbus TCP on the logger
+before starting; the bot issues holding-register reads only.
+
+macOS, zsh/bash (fictional endpoint):
+
+```sh
+export DEYE_HOST='inverter.example.invalid'
+uv run --locked python -m app
+```
+
+Windows PowerShell (fictional endpoint):
+
+```powershell
+$env:DEYE_HOST = 'inverter.example.invalid'
+uv run --locked python -m app
+```
+
+Keep the required Telegram settings from Configuration. YASNO settings are optional.
+One local reader polls every 30 seconds, with a five-second read-cycle budget and
+no immediate retries. `/inverter` reads one cached snapshot, never the hardware.
+It shows measured load and signed grid power (positive import, negative export),
+battery SOC and charging/discharging power, and the last successful observation
+in Europe/Kyiv. Failed acquisition or 35 seconds without a successful observation
+marks retained values as stale. Freshness checks both monotonic elapsed time and
+the UTC age of the observation, including time spent suspended. An observation
+dated in the future after a backward clock adjustment is also treated as stale.
+Before the first success it shows waiting rather
+than fabricated zero values. Pending reads are cancelled and the connection is
+closed on shutdown.
+
+After two minutes of continuously unsuccessful reads, the bot sends a Deye
+availability warning to configured recipients. It repeats the warning hourly
+during continued failure. Two consecutive successful reads confirm recovery.
+Recovery is sent to recipients for whom a warning was attempted. The bot uses the
+same bounded Telegram delivery policy for each independent notice.
+
+The bot sends a connection or disconnection notice after two consecutive
+successful readings of relay register 194 agree. The first confirmed state sets
+the baseline. During continuous observation, the notice shows when the new state
+was first observed. After a read failure, two fresh matching readings are needed
+and a changed state is reported with an unknown transition time. The bot reports
+recovery after two successful reads to recipients for whom an unavailability
+warning was attempted. A relay transition confirmed on the second read appears
+in the same message. A later confirmation appears as a separate notice.
+
+The relay reports the inverter's connection. Physical utility presence remains
+explicitly unconfirmed in `/status` and `/inverter`.
+The integration has offline tests; new Deye hardware operation and Windows runtime
+acceptance must be checked separately. Deye endpoint details are suppressed in
+library diagnostics; application failures use fixed safe messages.
+
+
+### High consumption warnings
+
+Grid import and battery discharge are checked independently. A warning requires
+three consecutive readings over at least 60 seconds above 4.5 kW from the grid
+or above 1.0 kW from the batteries. A reading in the hysteresis band interrupts
+high confirmation without ending an active episode. Normalization requires the
+same consecutive readings at or below 4.2 kW or 0.9 kW respectively.
+
+One warning per channel and recipient can be attempted every 30 minutes, including
+during a new episode within that interval. Continued high values qualify for a
+reminder after the interval. A failed check breaks confirmation. Normalization
+messages go to recipients for whom the bot attempted a warning in that episode.
+Measured grid import, house load, and charging power are presented separately.
+
+### Daily energy and grid coverage
+
+Open `/power_stats` in your private chat and use the day buttons. The report shows
+the inverter's daily counters in kWh as of the displayed time, which can include
+energy accumulated before this bot run. Grid coverage is shown separately from
+those counters. Coverage starts from this run's observations and missing coverage
+is marked as unknown. The report shows up to 40 recent periods to fit Telegram's
+message size and indicates when earlier periods are omitted.
+
+The monitor schedules one serialized reading at 23:59 Kyiv time. The report uses
+the observed timestamp. A missed or failed final sample uses the last suitable
+same-date reading and marks the summary incomplete. The final snapshot does not
+cover the remaining fraction of the day. A new run starts with empty local
+history, so yesterday becomes unavailable. A read crossing midnight is discarded.
+
+### Manual acceptance on macOS and Windows
+
+- Configure the local Deye reader, verify the first read with `/inverter`, and match
+  its values with the inverter screen. Compare positive battery discharge when observed.
+- Check `/status`, `/power_schedule`, and the two `/power_stats` buttons in the owner
+  chat. Check the 23:59 timestamp and next-day fallback when observable.
+- Observe Deye unavailability and recovery when they occur. Check that a stop
+  closes the reader and that a restart has empty local statistics history.
+- During a natural disconnection and reconnection, compare the relay notices with
+  the inverter screen.

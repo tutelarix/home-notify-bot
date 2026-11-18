@@ -62,6 +62,21 @@ def _read_token() -> str:
             return token
 
 
+def _configure_deye(environment: dict[str, str]) -> None:
+    default_host = environment.get("DEYE_HOST", "").strip()
+    prompt = (
+        "Deye logger IP or hostname (Enter to accept configured address): "
+        if default_host
+        else "Deye logger IP or hostname (Enter to skip): "
+    )
+    host = input(prompt).strip() or default_host
+    if host:
+        environment["DEYE_HOST"] = host
+    else:
+        for key in ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID"):
+            environment.pop(key, None)
+
+
 def _start(directory: Path, environment: dict[str, str], uv: str) -> int:
     _LOGGER.info("Installing runtime dependencies...")
     subprocess.run(
@@ -137,6 +152,7 @@ def _start(directory: Path, environment: dict[str, str], uv: str) -> int:
         runtime_environment.update(
             YASNO_STREET=street, YASNO_HOUSE=house, NOTIFICATION_HISTORY_PATH=history
         )
+    _configure_deye(runtime_environment)
     _LOGGER.info(
         "Launching bot. Waiting for Telegram startup. Logs: %s", directory / "logs"
     )

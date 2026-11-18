@@ -9,7 +9,7 @@ from telegram import Update
 from telegram.error import TimedOut
 
 from app.bot.yasno_status import StatusSnapshot
-from app.core.config import Config
+from app.core.config import Config, DeyeConfig
 from app.i18n.messages import translate
 
 
@@ -258,6 +258,157 @@ async def test_power_schedule_reads_monitor_snapshot_without_fetching(
 
 
 @pytest.mark.asyncio
+async def test_inverter_uses_cached_snapshot_and_replies_only_to_caller(
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, Mock, PropertyMock
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.inverter.deye_client import DeyeClient
+    from app.inverter.deye_models import InverterSnapshot
+
+    app, calls, _ = bot_app
+    monitor = Mock(spec=InverterMonitor)
+    type(monitor).status = PropertyMock(return_value=InverterSnapshot())
+    read = AsyncMock(side_effect=AssertionError("Commands must not read hardware"))
+    monkeypatch.setattr(DeyeClient, "read", read)
+    app.bot_data["inverter_monitor"] = monitor
+    for _ in range(2):
+        await app.process_update(make_update(app, "/inverter"))
+    assert len(calls) == 2
+    assert all(
+        int(item["chat_id"]) == 123 and item["parse_mode"] == "HTML" for item in calls
+    )
+    assert all(translate("inverter.waiting") in item["text"] for item in calls)
+    monitor.start.assert_not_called()
+    read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["foreign", "group", "mismatch", "business"])
+async def test_inverter_preserves_authorization(bot_app: Any, kind: str) -> None:
+    app, calls, _ = bot_app
+    update = make_update(
+        app,
+        "/inverter",
+        789 if kind == "foreign" else 123,
+        chat_type="group" if kind == "group" else "private",
+        chat_id=456 if kind == "mismatch" else None,
+    )
+    if kind == "business":
+        data = update.to_dict()
+        data["business_message"] = data.pop("message")
+        update = Update.de_json(data, app.bot)
+    await app.process_update(update)
+    assert all("Deye" not in item["text"] for item in calls)
+    assert all(int(item["chat_id"]) in (123, 456) for item in calls)
+
+
+@pytest.mark.asyncio
+async def test_inverter_disabled_reports_configuration(bot_app: Any) -> None:
+    app, calls, _ = bot_app
+    await app.process_update(make_update(app, "/inverter"))
+    assert calls[0]["text"] == translate("inverter.not_configured")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("yasno_state", "deye_state"),
+    [
+        ("current", "current"),
+        ("current", "failed"),
+        ("failed", "current"),
+        ("finished", "disabled"),
+        ("disabled", "stale"),
+        ("disabled", "waiting"),
+    ],
+)
+async def test_status_combines_only_relevant_cached_overview_lines(
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    yasno_state: str,
+    deye_state: str,
+) -> None:
+    from datetime import timedelta
+    from unittest.mock import AsyncMock, Mock, PropertyMock
+    from zoneinfo import ZoneInfo
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.bot.yasno_monitor import Monitor
+    from app.inverter.deye_client import DeyeClient
+    from app.inverter.deye_models import InverterSnapshot, decode_reading
+    from app.schedules.yasno import YasnoClient
+    from app.schedules.yasno_models import DaySchedule, Interval, ScheduleStatus
+
+    app, calls, _ = bot_app
+    now = datetime(2026, 11, 16, 12, 40, tzinfo=ZoneInfo("Europe/Kyiv"))
+    clock = Mock()
+    clock.now.return_value = now
+    monkeypatch.setattr("app.bot.handlers.datetime", clock)
+    fetch = AsyncMock(side_effect=AssertionError("Overview must not fetch"))
+    read = AsyncMock(side_effect=AssertionError("Overview must not read hardware"))
+    monkeypatch.setattr(YasnoClient, "fetch", fetch)
+    monkeypatch.setattr(DeyeClient, "read", read)
+    expected = []
+    if deye_state != "disabled":
+        reading = None
+        if deye_state != "waiting":
+            registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
+            registers.update({184: 85, 194: 1})
+            observed_at = now if deye_state == "current" else now - timedelta(hours=2)
+            reading = decode_reading(registers, observed_at=observed_at)
+        monitor = Mock(spec=InverterMonitor)
+        type(monitor).status = PropertyMock(
+            return_value=InverterSnapshot(
+                reading,
+                now,
+                failed=deye_state == "failed",
+                stale=deye_state != "current",
+            )
+        )
+        app.bot_data["inverter_monitor"] = monitor
+        lines = [translate("inverter.grid_unknown")]
+        if deye_state == "waiting":
+            lines.extend(
+                (translate("overview.soc_unknown"), translate("inverter.waiting"))
+            )
+        else:
+            key = "inverter.soc" if deye_state == "current" else "overview.soc_stale"
+            lines.append(translate(key).format(soc=85))
+        if deye_state == "failed":
+            lines.append(translate("inverter.failed"))
+        if deye_state in ("failed", "stale"):
+            lines.append(
+                translate("inverter.checked").format(time="16.11.2026 о 10:40")
+            )
+        expected.append("\n".join(lines))
+    if yasno_state != "disabled":
+        start = now - timedelta(hours=1)
+        end = now.replace(hour=13, minute=0) if yasno_state != "finished" else now
+        day = DaySchedule(now.date(), ScheduleStatus.APPLIES, (Interval(start, end),))
+        schedule = Mock(spec=Monitor)
+        type(schedule).status = PropertyMock(
+            return_value=StatusSnapshot(
+                "2.1", (day,), now, now, failed=yasno_state == "failed"
+            )
+        )
+        app.bot_data["schedule_monitor"] = schedule
+        if yasno_state == "current":
+            expected.append(translate("overview.next.restoration").format(time="13:00"))
+        elif yasno_state == "failed":
+            expected.append(translate("status.check_failed"))
+        else:
+            expected.append(translate("overview.no_planned_event"))
+    await app.process_update(make_update(app, "/status"))
+    assert len(calls) == 1
+    assert int(calls[0]["chat_id"]) == 123 and calls[0]["parse_mode"] == "HTML"
+    assert calls[0]["text"] == "\n\n".join(expected)
+    fetch.assert_not_awaited()
+    read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("day_count", "minutes"), [(2, 15), (1, 5)])
 async def test_power_schedule_sends_long_days_as_valid_ordered_html(
     bot_app: Any, monkeypatch: pytest.MonkeyPatch, day_count: int, minutes: int
@@ -328,13 +479,133 @@ async def test_power_schedule_without_yasno_reports_configuration(bot_app: Any) 
             "Fictional Street",
             "7",
             Path("history.sqlite"),
+            deye=DeyeConfig("inverter.example.invalid"),
         )
     ],
     indirect=True,
 )
-async def test_start_lists_schedule_for_configured_address(bot_app: Any) -> None:
+async def test_start_lists_both_configured_source_commands(bot_app: Any) -> None:
     app, calls, _ = bot_app
     await app.process_update(make_update(app, "/start"))
     assert len(calls) == 1
     assert translate("commands.start.power_schedule") in calls[0]["text"]
-    assert translate("commands.start.inverter") not in calls[0]["text"]
+    assert translate("commands.start.inverter") in calls[0]["text"]
+
+
+def _stats_callback(
+    app: Any, *, selection: str = "power_stats:yesterday", case: str = "valid"
+) -> Update:
+    query: dict[str, Any] = {
+        "id": "fictional-selection",
+        "from": {"id": 123, "is_bot": False, "first_name": "Owner"},
+        "chat_instance": "fictional-chat",
+        "data": selection,
+        "message": {
+            "message_id": 7,
+            "date": 1,
+            "chat": {"id": 123, "type": "private"},
+            "from": {"id": 999, "is_bot": True, "first_name": "Test"},
+            "text": "Cached statistics",
+        },
+    }
+    if case == "foreign":
+        query["from"]["id"] = 456  # Allowed user, wrong private chat.
+    elif case == "unauthorized":
+        query["from"]["id"] = 789
+        query["message"]["chat"]["id"] = 789
+    elif case == "group":
+        query["message"]["chat"]["type"] = "group"
+    elif case == "missing":
+        del query["message"]
+    elif case == "inaccessible":
+        query["message"]["date"] = 0
+    elif case == "business":
+        query["message"]["business_connection_id"] = "fictional-business"
+    elif case == "inline":
+        query["inline_message_id"] = "fictional-inline"
+    elif case == "wrong_bot":
+        query["message"]["from"]["id"] = 998
+    elif case == "unknown":
+        query["data"] += ":extra"
+    return Update.de_json({"update_id": 2, "callback_query": query}, app.bot)
+
+
+@pytest.mark.asyncio
+async def test_power_stats_owner_can_switch_kyiv_dates_using_cached_data(
+    bot_app: Any,
+) -> None:
+    from datetime import UTC, timedelta
+    from unittest.mock import Mock
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.inverter.deye_history import DailyStatistics, GridPeriod
+    from app.inverter.deye_models import decode_reading
+
+    app, calls, _ = bot_app
+    monitor = Mock(spec=InverterMonitor)
+    checked = datetime(2026, 11, 17, 21, 57, 15, tzinfo=UTC)
+    counters = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
+    counters.update({84: 112, 76: 101, 70: 44, 71: 55})
+    reading = decode_reading(counters, observed_at=checked)
+    period = GridPeriod(checked - timedelta(minutes=30), checked, None)
+    empty = DailyStatistics(checked.date() + timedelta(days=1), None, False, ())
+    previous = DailyStatistics(checked.date(), reading, True, (period,))
+    monitor.statistics.side_effect = [empty, previous, empty]
+    app.bot_data["inverter_monitor"] = monitor
+
+    await app.process_update(make_update(app, "/power_stats"))
+    assert int(calls[0]["chat_id"]) == 123
+    assert "18.11.2026" in calls[0]["text"]
+    assert translate("inverter.stats.unavailable") in calls[0]["text"]
+    assert {
+        button["callback_data"]
+        for button in calls[0]["reply_markup"]["inline_keyboard"][0]
+    } == {
+        "power_stats:today",
+        "power_stats:yesterday",
+    }
+    await app.process_update(_stats_callback(app))
+    assert calls[1]["callback_query_id"] == "fictional-selection"
+    assert int(calls[2]["chat_id"]) == 123 and calls[2]["message_id"] == 7
+    assert translate("inverter.stats.partial") in calls[2]["text"]
+    assert "17.11.2026 о 23:57:15" in calls[2]["text"]
+    assert translate("inverter.stats.load").format(energy="11,2") in calls[2]["text"]
+    assert translate("inverter.stats.charge").format(energy="4,4") in calls[2]["text"]
+    assert translate("inverter.stats.unknown") in calls[2]["text"]
+    assert "23:27–23:57" in calls[2]["text"]
+
+    await app.process_update(_stats_callback(app, selection="power_stats:today"))
+    assert calls[3]["callback_query_id"] == "fictional-selection"
+    assert "18.11.2026" in calls[4]["text"]
+    monitor.statistics.assert_any_call(yesterday=True)
+    monitor.statistics.assert_called_with(yesterday=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "foreign",
+        "unauthorized",
+        "group",
+        "missing",
+        "inaccessible",
+        "business",
+        "inline",
+        "wrong_bot",
+        "unknown",
+    ],
+)
+async def test_power_stats_rejects_callbacks_without_disclosure(
+    bot_app: Any, case: str
+) -> None:
+    from unittest.mock import Mock
+
+    from app.bot.deye_monitor import InverterMonitor
+
+    app, calls, _ = bot_app
+    monitor = Mock(spec=InverterMonitor)
+    app.bot_data["inverter_monitor"] = monitor
+    await app.process_update(_stats_callback(app, case=case))
+    assert calls == []
+    monitor.statistics.assert_not_called()

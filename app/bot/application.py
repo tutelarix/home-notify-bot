@@ -13,6 +13,7 @@ from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     TypeHandler,
@@ -20,7 +21,8 @@ from telegram.ext import (
 
 from app.bot.access import is_allowed
 from app.bot.delivery import deliver_many
-from app.bot.handlers import CommandHandlers
+from app.bot.deye_monitor import InverterMonitor
+from app.bot.handlers import POWER_STATS_CALLBACK_PATTERN, CommandHandlers
 from app.bot.yasno_handlers import ScheduleHandlers
 from app.bot.yasno_monitor import Monitor
 from app.core.config import Config
@@ -41,6 +43,9 @@ class _Application(Application[Any, Any, Any, Any, Any, Any]):
         monitor = self.bot_data.get("schedule_monitor")
         if isinstance(monitor, Monitor):
             monitor.start()
+        inverter = self.bot_data.get("inverter_monitor")
+        if isinstance(inverter, InverterMonitor):
+            inverter.start()
         logging.getLogger(LOGGER_NAME).info(
             "Bot is ready. Waiting for commands. Stop with Ctrl+C."
         )
@@ -54,6 +59,9 @@ class _Application(Application[Any, Any, Any, Any, Any, Any]):
         monitor = self.bot_data.get("schedule_monitor")
         if isinstance(monitor, Monitor):
             await monitor.stop()
+        inverter = self.bot_data.get("inverter_monitor")
+        if isinstance(inverter, InverterMonitor):
+            await inverter.stop()
         await super().stop()
 
 
@@ -82,6 +90,12 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
             application.bot.send_message,
             recipient_ids=config.allowed_telegram_user_ids,
             max_text_length=MessageLimit.MAX_TEXT_LENGTH,
+        )
+    if config.deye is not None:
+        application.bot_data["inverter_monitor"] = InverterMonitor(
+            config.deye,
+            send=application.bot.send_message,
+            recipient_ids=config.allowed_telegram_user_ids,
         )
     handlers = CommandHandlers(config)
     next_alert = 0.0
@@ -118,10 +132,15 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
 
     application.add_handler(TypeHandler(Update, _guard, block=True), group=-1)
 
-    for command in ("start", "status", "test"):
+    for command in ("start", "status", "test", "inverter", "power_stats"):
         application.add_handler(CommandHandler(command, getattr(handlers, command)))
     application.add_handler(
         CommandHandler("power_schedule", ScheduleHandlers().power_schedule)
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            handlers.power_stats_callback, pattern=POWER_STATS_CALLBACK_PATTERN
+        )
     )
     application.add_error_handler(_error)
     return application
@@ -137,6 +156,6 @@ def run_bot(config: Config) -> None:
     logging.getLogger(LOGGER_NAME).info("Connecting to Telegram...")
     build_application(config).run_polling(
         drop_pending_updates=True,
-        allowed_updates=["message"],
+        allowed_updates=["message", "callback_query"],
         bootstrap_retries=0,
     )
