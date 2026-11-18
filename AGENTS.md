@@ -2,11 +2,12 @@
 
 ## Purpose and current behavior
 
-home-notify-bot is a personal Telegram bot project for home notifications.
-The application validates configuration and runs a private long-polling Telegram
-bot with `/start`, `/status`, and `/test`. Private commands from unauthorized
-senders generate alerts to configured recipients, limited globally to once per
-300 seconds. Other rejected updates produce no replies or alerts.
+home-notify-bot is a private Telegram bot for home notifications. It validates
+configuration at startup and uses long polling. See
+[Commands and access](docs/usage.md#commands-and-access) for the current commands.
+Private commands from unauthorized senders generate alerts to configured
+recipients, limited globally to once per 300 seconds.
+Other rejected updates produce no replies or alerts.
 Outbound messages use independent per-recipient delivery with up to three attempts
 and a 30-second total budget. See [Delivery and failures](docs/usage.md#delivery-and-failures)
 for retry policy, ambiguous outcomes, and shutdown behavior.
@@ -92,6 +93,12 @@ avoid network requests. After changing
 translation resources or package layout, build a wheel with `uv build --wheel`
 and verify that translation lookup works from the built package.
 
+Run reusable component tests with their own dependencies and use domain data
+and results in their assertions. Keep Telegram-specific tests with the bot and
+delivery code. When testing how components are connected, create the bot
+through its normal application factory and substitute the source readers and
+Telegram transport.
+
 ## Code conventions
 
 - Replace numeric literals that encode behavior or policy with descriptive named
@@ -115,6 +122,18 @@ and verify that translation lookup works from the built package.
   Keep types in annotations.
 - Put the opening `"""` on its own line, start the text on the next line, and
   put the closing `"""` on its own line. Use this layout for all docstrings.
+
+## Component boundaries
+
+- Design existing and future components for independent use. Keep their clients,
+  models, and domain logic importable and testable on their own so they can be
+  packaged for other projects. YASNO and Deye are examples of this rule.
+- Keep dependencies pointing from the application to the reusable components.
+  Connect components at the application boundary and pass configuration and
+  services through explicit parameters or small interfaces. Keep Telegram and
+  bot-specific formatting, translations, and delivery at that boundary.
+- Reuse shared utilities when they can stay independent of the components that
+  use them.
 
 ## Languages and logging
 
@@ -142,8 +161,10 @@ Keep Telegram setup instructions platform-neutral and separate shell-specific
 commands for macOS and Windows.
 
 Never include tokens, raw configuration values, or entire configuration objects
-in diagnostics or logs. Exclude the token field from configuration string
-representations. The logger does not automatically redact arbitrary messages.
+in terminal prompts, diagnostics, or logs. Indicate whether an inherited setting
+is configured without echoing its value. Exclude the token field from
+configuration string representations. The logger does not automatically redact
+arbitrary messages.
 Keep credentials and real user IDs out of source, documentation, and tests.
 Local `.env` variants, `.venv`, logs, caches, and build outputs are ignored;
 `.env.example` remains eligible for tracking.
@@ -157,6 +178,11 @@ Local `.env` variants, `.venv`, logs, caches, and build outputs are ignored;
   because they are in a corresponding test or resource file.
 - Leave unrelated changes untouched, including changes already staged. Exclude
   them from the requested commit and preserve their staging state.
+- Verify the exact content intended for each commit. For a partial commit from a
+  mixed working tree, run the relevant checks on an isolated copy of the
+  candidate applied to its parent. Include required dependencies and, when
+  moving files, include the new paths, removal of the old paths, and updated
+  imports in the same commit.
 - Amend or rewrite an earlier commit only when explicitly requested by the user.
 - The user performs all pushes. Do not run `git push`.
 
