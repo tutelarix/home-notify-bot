@@ -1,8 +1,8 @@
 """
-Authorize ordinary private Telegram messages.
+Authorize private Telegram commands and their interactive controls.
 """
 
-from telegram import Update
+from telegram import Message, Update
 
 
 def is_allowed(update: Update, allowed_user_ids: tuple[int, ...]) -> bool:
@@ -13,6 +13,19 @@ def is_allowed(update: Update, allowed_user_ids: tuple[int, ...]) -> bool:
     :param allowed_user_ids: Configured user identifiers.
     :return: Whether command processing is authorized.
     """
+    if (query := update.callback_query) is not None:
+        source = query.message
+        return bool(
+            not query.inline_message_id
+            and isinstance(source, Message)
+            and source.is_accessible
+            and not source.business_connection_id
+            and source.from_user
+            and source.from_user.is_bot
+            and source.chat.type == "private"
+            and source.chat.id == query.from_user.id
+            and query.from_user.id in allowed_user_ids
+        )
     message = update.message
     return bool(
         message
