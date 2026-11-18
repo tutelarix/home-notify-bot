@@ -356,17 +356,21 @@ during continued failure. Two consecutive successful reads confirm recovery.
 Recovery is sent to recipients for whom a warning was attempted. The bot uses the
 same bounded Telegram delivery policy for each independent notice.
 
-The bot sends a connection or disconnection notice after two consecutive
-successful readings of relay register 194 agree. The first confirmed state sets
-the baseline. During continuous observation, the notice shows when the new state
-was first observed. After a read failure, two fresh matching readings are needed
-and a changed state is reported with an unknown transition time. The bot reports
-recovery after two successful reads to recipients for whom an unavailability
-warning was attempted. A relay transition confirmed on the second read appears
-in the same message. A later confirmation appears as a separate notice.
+The bot watches two signals in each poll. Register 79 reports grid frequency
+in steps of 0.01 Hz. On the supported 50 Hz grid, 45–55 Hz means the inverter
+detects the grid and 0 Hz means it does not. Register 194 reports whether the
+inverter relay connects the home to the grid. Other values leave the respective
+signal unknown. Zero grid import does not determine either state.
 
-The relay reports the inverter's connection. Physical utility presence remains
-explicitly unconfirmed in `/status` and `/inverter`.
+Each signal requires two matching readings. The first confirmed state sets
+the baseline. Later notices show the time of the first matching reading during
+continuous observation. After a gap, two fresh matching readings are needed
+and a changed state is reported with an unknown transition time. Changes
+confirmed in the same poll share one message. Changes confirmed in later polls
+arrive separately. A transition confirmed in the same poll as Deye recovery
+shares the recovery message for recipients of the unavailability warning.
+Physical utility presence remains explicitly unconfirmed in `/status` and
+`/inverter`.
 The integration has offline tests; new Deye hardware operation and Windows runtime
 acceptance must be checked separately. Deye endpoint details are suppressed in
 library diagnostics; application failures use fixed safe messages.
@@ -409,5 +413,5 @@ history, so yesterday becomes unavailable. A read crossing midnight is discarded
   chat. Check the 23:59 timestamp and next-day fallback when observable.
 - Observe Deye unavailability and recovery when they occur. Check that a stop
   closes the reader and that a restart has empty local statistics history.
-- During a natural disconnection and reconnection, compare the relay notices with
-  the inverter screen.
+- During a natural outage and recovery, compare the frequency and relay notices
+  with the inverter screen.

@@ -11,8 +11,9 @@ The application runs a private long-polling Telegram bot:
 - `/start` explains available commands. `/status` summarizes configured sources.
 - `/power_schedule` shows the detailed YASNO schedule. `/inverter` shows cached Deye measurements.
 - `/power_stats` shows Deye energy counters and grid coverage for today or yesterday.
-- Deye alerts report inverter grid connection changes, extended read failures,
-  and sustained high grid import or battery discharge.
+- Deye alerts report when the inverter detects or loses grid frequency, when its
+  relay connects or disconnects the home, extended read failures, and sustained
+  high grid import or battery discharge.
 - `/test` sends a notification per configured recipient and reports API-confirmed and unconfirmed counts.
 - Outbound messages retry transient failures, with at most three attempts and a 30-second budget per recipient. Duplicates remain possible.
 - Access requires an allowed sender in their own private chat.

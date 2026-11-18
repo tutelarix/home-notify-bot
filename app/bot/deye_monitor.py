@@ -179,11 +179,7 @@ class InverterMonitor:
                 await self._deliver_consumption(send, notice)
                 continue
             recipients = self._recipient_ids
-            if (
-                notice.kind == "recovered"
-                and notice.grid_present is None
-                and notice.relay_connected is None
-            ):
+            if notice.kind == "recovered" and not notice.has_transition:
                 recipients = tuple(
                     target for target in recipients if target in attempted
                 )
@@ -274,9 +270,15 @@ class InverterMonitor:
         if notice.kind == "unavailable":
             attempted.add(target)
         elif notice.kind == "recovered" and target not in attempted:
-            notice = replace(
-                notice, kind="grid" if notice.relay_connected is None else "relay"
-            )
+            notice = replace(notice, kind="grid")
+        if notice.battery_discharging:
+            snapshot = self.status
+            if (
+                snapshot.stale
+                or snapshot.reading is None
+                or snapshot.reading.battery_power_w <= 0
+            ):
+                notice = replace(notice, battery_discharging=False)
         return await send(
             target,
             text=format_inverter_notice(notice, time_zone=self._time_zone),
@@ -359,6 +361,8 @@ class InverterMonitor:
             reading.observed_at,
             grid_present=grid_present,
             relay_connected=reading.grid_relay_connected,
+            frequency_visible=reading.grid_frequency_visible,
+            battery_discharging=reading.battery_power_w > 0,
         )
         consumption_notices = self._consumption.observe(reading, elapsed=finished)
         self._last_success = finished

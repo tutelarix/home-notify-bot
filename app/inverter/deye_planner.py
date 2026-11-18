@@ -1,5 +1,5 @@
 """
-Decide source health, relay transitions, and physical grid events.
+Decide source health and confirm independent Deye signals.
 """
 
 from dataclasses import dataclass
@@ -19,18 +19,69 @@ class InverterNotice:
     """
     Describe one event without assuming anything about Telegram delivery.
 
-    A missing observed_at on a transition means its time is unknown.
+    A missing timestamp on a transition means its time is unknown.
     """
 
-    kind: Literal["unavailable", "recovered", "grid", "relay"]
+    kind: Literal["unavailable", "recovered", "grid", "relay", "frequency"]
     grid_present: bool | None = None
     observed_at: datetime | None = None
     relay_connected: bool | None = None
+    frequency_visible: bool | None = None
+    frequency_observed_at: datetime | None = None
+    grid_still_visible: bool = False
+    battery_discharging: bool = False
+
+    @property
+    def has_transition(self) -> bool:
+        """
+        Identify a source notice that also carries a state change.
+
+        :return: Whether at least one transition was confirmed this cycle.
+        """
+        return (
+            self.grid_present is not None
+            or self.relay_connected is not None
+            or self.frequency_visible is not None
+        )
+
+
+class _SignalConfirmation:
+    def __init__(self) -> None:
+        self._candidate: tuple[bool, datetime] | None = None
+        self._confirmed: bool | None = None
+        self._last_confirmed: bool | None = None
+
+    @property
+    def supported_state(self) -> bool | None:
+        """
+        Return the confirmed state when the latest sample agrees with it.
+
+        :return: The supported signal state, or None if unknown or disputed.
+        """
+        return self._confirmed if self._candidate is None else None
+
+    def _observe(
+        self, at: datetime, value: bool | None
+    ) -> tuple[bool, datetime | None] | None:
+        if value is None or self._confirmed is value:
+            self._candidate = None
+            self._confirmed = value
+            return None
+        if self._candidate is None or self._candidate[0] is not value:
+            self._candidate = (value, at)
+            return None
+
+        _, first = self._candidate
+        changed = self._last_confirmed is not None and self._last_confirmed is not value
+        observed_at = first if self._confirmed is not None else None
+        self._confirmed = self._last_confirmed = value
+        self._candidate = None
+        return (value, observed_at) if changed else None
 
 
 class InverterPlanner:
     """
-    Confirm relay connection and physical grid evidence independently.
+    Confirm inverter frequency, relay and physical grid evidence independently.
     """
 
     def __init__(self, *, time_zone: ZoneInfo) -> None:
@@ -45,9 +96,8 @@ class InverterPlanner:
         self._last_confirmed: bool | None = None
         self._grid_present: bool | None = None
         self._after_gap = False
-        self._relay_candidate: tuple[bool, datetime] | None = None
-        self._relay_connected: bool | None = None
-        self._last_relay_connection: bool | None = None
+        self._relay = _SignalConfirmation()
+        self._frequency = _SignalConfirmation()
         self._failure_since: float | None = None
         self._last_alert: float | None = None
         self._successes = 0
@@ -78,8 +128,8 @@ class InverterPlanner:
         """
         self._successes = 0
         self._grid_gap(at)
-        self._relay_candidate = None
-        self._relay_connected = None
+        self._relay._observe(at, None)
+        self._frequency._observe(at, None)
 
     def _grid_gap(self, at: datetime) -> None:
         first_candidate = self._candidate[1] if self._candidate else None
@@ -135,6 +185,8 @@ class InverterPlanner:
         *,
         grid_present: bool | None,
         relay_connected: bool | None = None,
+        frequency_visible: bool | None = None,
+        battery_discharging: bool = False,
     ) -> tuple[InverterNotice, ...]:
         """
         Record one valid read and decide which source or state events to announce.
@@ -142,47 +194,54 @@ class InverterPlanner:
         :param at: Aware observation time.
         :param grid_present: Verified physical presence only, or None if unavailable.
         :param relay_connected: Observed inverter relay connection, if available.
+        :param frequency_visible: Whether the inverter sees grid frequency, if known.
+        :param battery_discharging: Whether this reading shows battery discharge.
         :return: Transition notices or one combined recovery notice.
         """
         self._failure_since = None
         self._successes = min(self._successes + 1, _RECOVERY_SAMPLES)
         grid_event = self._observe_grid(at, grid_present)
-        relay_event = self._observe_relay(at, relay_connected)
-        if self._last_alert is not None and self._successes >= _RECOVERY_SAMPLES:
-            self._last_alert = None
-            return (
-                InverterNotice(
-                    "recovered",
-                    grid_present=grid_event.grid_present if grid_event else None,
-                    relay_connected=relay_event.relay_connected
-                    if relay_event
-                    else None,
-                ),
-            )
-        return tuple(event for event in (grid_event, relay_event) if event is not None)
-
-    def _observe_relay(
-        self, at: datetime, connected: bool | None
-    ) -> InverterNotice | None:
-        if connected is None or self._relay_connected is connected:
-            self._relay_candidate = None
-            self._relay_connected = connected
-            return None
-        if self._relay_candidate is None or self._relay_candidate[0] is not connected:
-            self._relay_candidate = (connected, at)
-            return None
-        _, first = self._relay_candidate
-        changed = (
-            self._last_relay_connection is not None
-            and self._last_relay_connection is not connected
+        relay_event = self._relay._observe(at, relay_connected)
+        previous_frequency_was_visible = self._frequency.supported_state is True
+        frequency_event = self._frequency._observe(at, frequency_visible)
+        relay_change, relay_time = (
+            relay_event if relay_event is not None else (None, None)
         )
-        observed_at = first if self._relay_connected is not None else None
-        self._relay_connected = self._last_relay_connection = connected
-        self._relay_candidate = None
+        frequency_change, frequency_time = (
+            frequency_event if frequency_event is not None else (None, None)
+        )
+        recovering = (
+            self._last_alert is not None and self._successes >= _RECOVERY_SAMPLES
+        )
+        if recovering:
+            self._last_alert = None
+        notices = () if recovering or grid_event is None else (grid_event,)
+        if not recovering and relay_event is None and frequency_event is None:
+            return notices
         return (
-            InverterNotice("relay", observed_at=observed_at, relay_connected=connected)
-            if changed
-            else None
+            *notices,
+            InverterNotice(
+                kind=(
+                    "recovered"
+                    if recovering
+                    else "frequency"
+                    if frequency_event is not None
+                    else "relay"
+                ),
+                grid_present=grid_event.grid_present
+                if recovering and grid_event
+                else None,
+                observed_at=relay_time,
+                relay_connected=relay_change,
+                frequency_visible=frequency_change,
+                frequency_observed_at=frequency_time,
+                grid_still_visible=(
+                    relay_change is False
+                    and previous_frequency_was_visible
+                    and frequency_visible is True
+                ),
+                battery_discharging=relay_change is False and battery_discharging,
+            ),
         )
 
     def _observe_grid(

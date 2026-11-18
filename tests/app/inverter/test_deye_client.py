@@ -25,7 +25,7 @@ def _transport() -> Mock:
     transport.connected = False
     transport.connect = AsyncMock(return_value=True)
     energy = [0] * 15
-    energy[0], energy[1], energy[6], energy[14] = 20, 17, 124, 115
+    energy[0], energy[1], energy[6], energy[9], energy[14] = 20, 17, 124, 5000, 115
     power = [0] * 26
     power[0], power[9], power[14], power[15], power[21], power[25] = (
         2987,
@@ -57,6 +57,8 @@ async def test_read_uses_only_two_fc03_blocks_and_closes() -> None:
     reading = await reader.read()
     assert reading.observed_at == _NOW
     assert reading.battery_power_w == -2566
+    assert reading.grid_frequency_visible is True
+    assert reading.grid_relay_connected is True
     transport.read_holding_registers.assert_has_awaits(
         [
             call(70, count=15, device_id=_UNIT_ID),

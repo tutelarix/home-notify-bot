@@ -20,9 +20,13 @@ _GRID_RELAY_REGISTER = 194
 _DAILY_CHARGE_REGISTER = 70
 _DAILY_DISCHARGE_REGISTER = 71
 _DAILY_IMPORT_REGISTER = 76
+_GRID_FREQUENCY_REGISTER = 79
 _DAILY_LOAD_REGISTER = 84
 _VOLTAGE_SCALE = Decimal("0.01")
 _ENERGY_SCALE = Decimal("0.1")
+_FREQUENCY_SCALE = Decimal("0.01")
+_MIN_VISIBLE_GRID_FREQUENCY_HZ = 45
+_MAX_VISIBLE_GRID_FREQUENCY_HZ = 55
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,8 +53,28 @@ class Reading:
     battery_power_w: int
     battery_voltage_v: Decimal
     battery_soc_percent: int
-    grid_relay_connected: bool
+    grid_relay_connected: bool | None
     energy: EnergyCounters
+    grid_frequency_hz: Decimal | None = None
+
+    @property
+    def grid_frequency_visible(self) -> bool | None:
+        """
+        Interpret the frequency measurement for a nominal 50 Hz grid.
+
+        :return: Whether the inverter sees grid frequency, or None if unknown.
+        """
+        frequency = self.grid_frequency_hz
+        if frequency == 0:
+            return False
+        if (
+            frequency is not None
+            and _MIN_VISIBLE_GRID_FREQUENCY_HZ
+            <= frequency
+            <= _MAX_VISIBLE_GRID_FREQUENCY_HZ
+        ):
+            return True
+        return None
 
 
 def decode_reading(registers: Mapping[int, int], *, observed_at: datetime) -> Reading:
@@ -65,9 +89,15 @@ def decode_reading(registers: Mapping[int, int], *, observed_at: datetime) -> Re
     if observed_at.utcoffset() is None:
         raise ValueError("An aware observation time is required.")
 
-    def _raw(address: int) -> int:
+    def _unsigned(address: int) -> int | None:
         value = registers.get(address)
         if type(value) is not int or not 0 <= value <= _REGISTER_MAX:
+            return None
+        return value
+
+    def _raw(address: int) -> int:
+        value = _unsigned(address)
+        if value is None:
             raise ValueError("Missing or invalid Deye register.")
         return value
 
@@ -76,9 +106,10 @@ def decode_reading(registers: Mapping[int, int], *, observed_at: datetime) -> Re
         return value - _REGISTER_MODULUS if value >= _SIGN_BIT else value
 
     soc = _raw(_BATTERY_SOC_REGISTER)
-    relay = _raw(_GRID_RELAY_REGISTER)
-    if soc > _SOC_MAX_PERCENT or relay not in (0, 1):
-        raise ValueError("Invalid Deye SOC or relay evidence.")
+    relay = _unsigned(_GRID_RELAY_REGISTER)
+    frequency = _unsigned(_GRID_FREQUENCY_REGISTER)
+    if soc > _SOC_MAX_PERCENT:
+        raise ValueError("Invalid Deye SOC evidence.")
     return Reading(
         observed_at=observed_at,
         grid_power_w=_signed(_GRID_POWER_REGISTER),
@@ -86,13 +117,14 @@ def decode_reading(registers: Mapping[int, int], *, observed_at: datetime) -> Re
         battery_power_w=_signed(_BATTERY_POWER_REGISTER),
         battery_voltage_v=_raw(_BATTERY_VOLTAGE_REGISTER) * _VOLTAGE_SCALE,
         battery_soc_percent=soc,
-        grid_relay_connected=bool(relay),
+        grid_relay_connected=None if relay not in (0, 1) else bool(relay),
         energy=EnergyCounters(
             load_kwh=_raw(_DAILY_LOAD_REGISTER) * _ENERGY_SCALE,
             grid_import_kwh=_raw(_DAILY_IMPORT_REGISTER) * _ENERGY_SCALE,
             battery_charge_kwh=_raw(_DAILY_CHARGE_REGISTER) * _ENERGY_SCALE,
             battery_discharge_kwh=_raw(_DAILY_DISCHARGE_REGISTER) * _ENERGY_SCALE,
         ),
+        grid_frequency_hz=None if frequency is None else frequency * _FREQUENCY_SCALE,
     )
 
 

@@ -20,6 +20,7 @@ def test_reading_decodes_signed_powers_and_counter_scales() -> None:
             70: 20,
             71: 17,
             76: 124,
+            79: 5002,
             84: 115,
         },
         observed_at=_NOW,
@@ -33,6 +34,8 @@ def test_reading_decodes_signed_powers_and_counter_scales() -> None:
     assert reading.battery_voltage_v == Decimal("54.08")
     assert reading.battery_soc_percent == 85
     assert reading.grid_relay_connected is True
+    assert reading.grid_frequency_hz == Decimal("50.02")
+    assert reading.grid_frequency_visible is True
     assert reading.energy.battery_charge_kwh == Decimal("2.0")
     assert reading.energy.battery_discharge_kwh == Decimal("1.7")
     assert reading.energy.grid_import_kwh == Decimal("12.4")
@@ -47,10 +50,26 @@ def test_reading_accepts_soc_bounds_and_zero_power(soc: int) -> None:
     assert reading.battery_soc_percent == soc
     assert reading.grid_power_w == 0
     assert reading.grid_relay_connected is False
+    assert reading.grid_frequency_visible is None
 
 
 @pytest.mark.parametrize(
-    "register,value", [(184, 101), (194, 2), (190, -1), (169, 65536), (70, True)]
+    ("frequency", "visible"),
+    [(0, False), (4500, True), (5500, True), (4499, None), (5501, None), (65535, None)],
+)
+def test_frequency_classification_is_independent_of_invalid_relay(
+    frequency: int, visible: bool | None
+) -> None:
+    registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
+    registers[79] = frequency
+    registers[194] = 2
+    reading = decode_reading(registers, observed_at=_NOW)
+    assert reading.grid_frequency_visible is visible
+    assert reading.grid_relay_connected is None
+
+
+@pytest.mark.parametrize(
+    "register,value", [(184, 101), (190, -1), (169, 65536), (70, True)]
 )
 def test_reading_rejects_invalid_register_values(register: int, value: int) -> None:
     registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)

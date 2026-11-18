@@ -442,36 +442,130 @@ def test_optional_deye_monitor_receives_independent_settings(
     ("samples", "notices"),
     [
         pytest.param(
-            (1, 1, 0, 0, 1, 1, 1),
+            (
+                (0, 0),
+                (0, 0),
+                *((4998, 0), (5002, 0)) * 5,
+                (5000, 1, 1740, 0),
+                (5000, 1, 1740, 0),
+            ),
             {
-                3: ("relay_disconnected", "observed"),
-                5: ("relay_connected", "observed"),
+                3: ("frequency_visible", "observed"),
+                13: ("relay_connected", "observed"),
             },
-            id="both-transitions",
+            id="frequency-returns-before-relay-closes",
         ),
-        pytest.param((0, 0, 0), {}, id="disconnected-baseline"),
-        pytest.param((1, 1, 0, 1, 1, 1), {}, id="transient-and-stable"),
-        pytest.param((0, 0, None, 0, 0), {}, id="short-gap-without-change"),
         pytest.param(
-            (1, 1, 0, None, 0, 0),
-            {5: ("relay_disconnected", "time_unknown")},
+            ((5000, 1), (5000, 1), (0, 0), (0, 0), (5000, 1), (5000, 1), (5000, 1)),
+            {
+                3: ("relay_disconnected", "frequency_lost", "observed"),
+                5: ("frequency_visible", "relay_connected", "observed"),
+            },
+            id="simultaneous-transitions",
+        ),
+        pytest.param(
+            ((5000, 1), (5000, 1), (5000, 0), (5000, 0), (0, 0), (0, 0)),
+            {
+                3: ("relay_disconnected", "grid_still_visible", "observed"),
+                5: ("frequency_lost", "observed"),
+            },
+            id="relay-opens-before-frequency-is-lost",
+        ),
+        pytest.param(
+            ((5000, 1), (5000, 1), (0, 0), (5000, 0), (5000, 0)),
+            {3: ("relay_disconnected", "observed")},
+            id="one-zero-frequency-sample-while-relay-opens",
+        ),
+        pytest.param(((0, 0), (0, 0), (0, 0)), {}, id="disconnected-baseline"),
+        pytest.param(
+            ((5000, 1), (4999, 1), (0, 0), (5001, 1), (5000, 1)),
+            {},
+            id="transient-and-stable",
+        ),
+        pytest.param(
+            ((0, 0), (0, 0), None, (0, 0), (0, 0)),
+            {},
+            id="short-gap-without-change",
+        ),
+        pytest.param(
+            ((5000, 1), (5000, 1), (0, 0), None, (0, 0), (0, 0)),
+            {5: ("relay_disconnected", "frequency_lost", "time_unknown")},
             id="short-gap-resets-confirmation",
         ),
         pytest.param(
-            (1, 1, None, None, None, None, None, 0, 0, 0),
+            ((5000, 1), (5000, 1), *(None,) * 5, (0, 0), (0, 0), (0, 0)),
             {
                 6: ("unavailable",),
-                8: ("recovered", "relay_disconnected", "time_unknown"),
+                8: (
+                    "recovered",
+                    "relay_disconnected",
+                    "frequency_lost",
+                    "time_unknown",
+                ),
             },
             id="combined-recovery",
         ),
+        pytest.param(
+            ((0, 0), (0, 0), *(None,) * 5, (0, 0), (0, 0), (0, 0)),
+            {6: ("unavailable",), 8: ("recovered",)},
+            id="recovery-without-transition",
+        ),
+        pytest.param(
+            ((5000, 1), (5000, 1), (65535, 0), (65535, 0), (0, 0), (0, 0)),
+            {
+                3: ("relay_disconnected", "observed"),
+                5: ("frequency_lost", "time_unknown"),
+            },
+            id="invalid-frequency-does-not-interrupt-relay",
+        ),
+        pytest.param(
+            ((5000, 1), (5000, 1), (65535, 1), (5000, 0), (5000, 0), (5000, 0)),
+            {4: ("relay_disconnected", "observed")},
+            id="frequency-reconfirmed-when-relay-opens",
+        ),
+        pytest.param(
+            ((0, 0), (0, 0), (5000, 2), (5001, 2), (5000, 1), (5000, 1)),
+            {
+                3: ("frequency_visible", "observed"),
+                5: ("relay_connected", "time_unknown"),
+            },
+            id="invalid-relay-does-not-interrupt-frequency",
+        ),
+        pytest.param(
+            ((5000, 1), (5000, 1), (65535, 1), (0, 0), (0, 0)),
+            {4: ("relay_disconnected", "observed", "frequency_lost", "time_unknown")},
+            id="combined-notice-keeps-each-transition-time",
+        ),
+        pytest.param(
+            (
+                (5000, 1),
+                (5000, 1),
+                (5000, 0, 0, 470),
+                (5000, 0),
+                (5000, 1),
+                (5000, 1),
+                (5000, 0),
+                (5000, 0, 0, 470),
+            ),
+            {
+                3: ("relay_disconnected", "grid_still_visible", "observed"),
+                5: ("relay_connected", "observed"),
+                7: (
+                    "relay_disconnected",
+                    "grid_still_visible",
+                    "battery_discharging",
+                    "observed",
+                ),
+            },
+            id="battery-discharge-requires-current-reading",
+        ),
     ],
 )
-async def test_deye_relay_notifications_through_application(
+async def test_deye_grid_and_relay_notifications_through_application(
     kyiv_zone: ZoneInfo,
     bot_app: Any,
     monkeypatch: pytest.MonkeyPatch,
-    samples: tuple[int | None, ...],
+    samples: tuple[tuple[int, int] | tuple[int, int, int, int] | None, ...],
     notices: dict[int, tuple[str, ...]],
 ) -> None:
     from datetime import UTC, datetime, timedelta
@@ -483,7 +577,7 @@ async def test_deye_relay_notifications_through_application(
 
     _, calls, _ = bot_app
     recipients = (123, 456)
-    start = datetime(2026, 11, 18, 9, tzinfo=UTC)
+    start = datetime(2026, 11, 18, 18, 42, 30, tzinfo=UTC)
     elapsed = 0.0
     sample_index = 0
     sleeping: asyncio.Queue[float] = asyncio.Queue()
@@ -497,11 +591,13 @@ async def test_deye_relay_notifications_through_application(
         await resume.acquire()
 
     async def read() -> Reading:
-        relay = samples[sample_index]
-        if relay is None:
+        sample = samples[sample_index]
+        if sample is None:
             raise DeyeReadError("Fictional read failure.")
         registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190), 0)
-        registers[194] = relay
+        registers[79], registers[194] = sample[0], sample[1]
+        if len(sample) == 4:
+            registers[169], registers[190] = sample[2], sample[3]
         return decode_reading(registers, observed_at=clock())
 
     class _ControlledMonitor(InverterMonitor):
@@ -552,7 +648,9 @@ async def test_deye_relay_notifications_through_application(
             await app.process_update(make_update(app, "/inverter"))
             assert translate("inverter.grid_unknown") in calls[-2]["text"]
             assert translate("inverter.grid_unknown") in calls[-1]["text"]
-            relay_key = "connected" if samples[-1] else "disconnected"
+            last_sample = samples[-1]
+            assert last_sample is not None
+            relay_key = "connected" if last_sample[1] else "disconnected"
             assert (
                 translate("inverter.relay").format(
                     state=translate("inverter.relay." + relay_key)

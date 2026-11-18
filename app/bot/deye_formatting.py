@@ -2,6 +2,7 @@
 Render cached Deye evidence without acquisition or state decisions.
 """
 
+from datetime import datetime
 from decimal import Decimal
 from html import escape
 from zoneinfo import ZoneInfo
@@ -75,6 +76,13 @@ def _grid_status(snapshot: InverterSnapshot) -> str:
     )
 
 
+def _transition_time(observed_at: datetime | None, time_zone: ZoneInfo) -> str:
+    if observed_at is None:
+        return translate("inverter.notice.time_unknown")
+    stamp = observed_at.astimezone(time_zone).strftime("%d.%m.%Y о %H:%M")
+    return translate("inverter.notice.observed").format(time=escape(stamp))
+
+
 def format_inverter_notice(notice: InverterNotice, *, time_zone: ZoneInfo) -> str:
     """
     Render a Deye source or confirmed transition in Ukrainian.
@@ -87,6 +95,7 @@ def format_inverter_notice(notice: InverterNotice, *, time_zone: ZoneInfo) -> st
         return translate("inverter.notice.unavailable")
     recovered = notice.kind == "recovered"
     lines = [translate("inverter.notice.recovered")] if recovered else []
+    transitions: list[tuple[str, datetime | None]] = []
     if notice.grid_present is not None:
         if recovered:
             key = (
@@ -100,24 +109,37 @@ def format_inverter_notice(notice: InverterNotice, *, time_zone: ZoneInfo) -> st
                 if notice.grid_present
                 else "inverter.notice.grid_lost"
             )
-        lines.append(translate(key))
+        transitions.append((translate(key), notice.observed_at))
+    if notice.frequency_visible is True:
+        transitions.append(
+            (
+                translate("inverter.notice.frequency_visible"),
+                notice.frequency_observed_at,
+            )
+        )
     if notice.relay_connected is not None:
         key = (
             "inverter.notice.relay_connected"
             if notice.relay_connected
             else "inverter.notice.relay_disconnected"
         )
-        lines.append(translate(key))
-    if notice.grid_present is not None or notice.relay_connected is not None:
-        if notice.observed_at is None:
-            lines.append(translate("inverter.notice.time_unknown"))
-        else:
-            stamp = notice.observed_at.astimezone(time_zone).strftime(
-                "%d.%m.%Y о %H:%M"
-            )
-            lines.append(
-                translate("inverter.notice.observed").format(time=escape(stamp))
-            )
+        detail = [translate(key)]
+        if notice.grid_still_visible:
+            detail.append(translate("inverter.notice.grid_still_visible"))
+        if notice.battery_discharging:
+            detail.append(translate("inverter.notice.battery_discharging"))
+        transitions.append(("\n".join(detail), notice.observed_at))
+    if notice.frequency_visible is False:
+        transitions.append(
+            (translate("inverter.notice.frequency_lost"), notice.frequency_observed_at)
+        )
+    different_times = len({at for _, at in transitions}) > 1
+    for heading, at in transitions:
+        lines.append(heading)
+        if different_times:
+            lines.append(_transition_time(at, time_zone))
+    if transitions and not different_times:
+        lines.append(_transition_time(transitions[0][1], time_zone))
     return "\n".join(lines)
 
 
@@ -168,15 +190,14 @@ def format_inverter(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
         return "\n".join(lines)
     if snapshot.stale:
         lines.append(translate("inverter.stale"))
-    lines.append(
-        translate("inverter.relay").format(
-            state=translate(
-                "inverter.relay.connected"
-                if reading.grid_relay_connected
-                else "inverter.relay.disconnected"
-            )
-        )
-    )
+    match reading.grid_relay_connected:
+        case True:
+            relay = translate("inverter.relay.connected")
+        case False:
+            relay = translate("inverter.relay.disconnected")
+        case None:
+            relay = translate("inverter.relay.unknown")
+    lines.append(translate("inverter.relay").format(state=relay))
     lines.append(translate("inverter.load").format(power=_power(reading.load_power_w)))
     lines.append(translate("inverter.grid").format(power=_power(reading.grid_power_w)))
     lines.append(_soc(reading))
