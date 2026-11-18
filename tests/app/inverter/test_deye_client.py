@@ -1,0 +1,288 @@
+import asyncio
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from struct import pack, unpack
+from unittest.mock import AsyncMock, Mock, call
+
+import pytest
+from pymodbus.client import AsyncModbusTcpClient
+from pymodbus.exceptions import ModbusException
+from pymodbus.pdu import ExceptionResponse, ModbusPDU
+from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
+
+from app.inverter.deye_client import DeyeClient, DeyeReadError
+
+_NOW = datetime(2026, 11, 17, 10, tzinfo=UTC)
+_HOST = "inverter.example.invalid"
+_PORT = 1502
+_UNIT_ID = 7
+
+
+def _transport() -> Mock:
+    transport = Mock(spec=AsyncModbusTcpClient)
+    transport.connected = False
+    transport.connect = AsyncMock(return_value=True)
+    energy = [0] * 15
+    energy[0], energy[1], energy[6], energy[14] = 20, 17, 124, 115
+    power = [0] * 26
+    power[0], power[9], power[14], power[15], power[21], power[25] = (
+        2987,
+        283,
+        5408,
+        85,
+        62970,
+        1,
+    )
+    transport.read_holding_registers = AsyncMock(
+        side_effect=[
+            ReadHoldingRegistersResponse(
+                dev_id=_UNIT_ID, transaction_id=1, registers=energy
+            ),
+            ReadHoldingRegistersResponse(
+                dev_id=_UNIT_ID, transaction_id=2, registers=power
+            ),
+        ]
+    )
+    return transport
+
+
+@pytest.mark.asyncio
+async def test_read_uses_only_two_fc03_blocks_and_closes() -> None:
+    transport = _transport()
+    reader = DeyeClient(
+        _HOST, port=_PORT, unit_id=_UNIT_ID, client=transport, clock=lambda: _NOW
+    )
+    reading = await reader.read()
+    assert reading.observed_at == _NOW
+    assert reading.battery_power_w == -2566
+    transport.read_holding_registers.assert_has_awaits(
+        [
+            call(70, count=15, device_id=_UNIT_ID),
+            call(169, count=26, device_id=_UNIT_ID),
+        ]
+    )
+    await reader.close()
+    await reader.close()
+    assert all(
+        entry[0] in ("register", "connect", "read_holding_registers", "close")
+        for entry in transport.method_calls
+    )
+    transport.close.assert_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "missing",
+        "short",
+        "transaction",
+        "unit",
+        "function",
+        "exception",
+        "protocol",
+        "connect",
+    ],
+)
+async def test_invalid_acquisition_fails_without_retry(kind: str) -> None:
+    transport = _transport()
+    response: ModbusPDU = ReadHoldingRegistersResponse(
+        dev_id=_UNIT_ID, transaction_id=1, registers=[0] * 15
+    )
+    if kind == "missing":
+        transport.read_holding_registers.side_effect = [None]
+    elif kind == "protocol":
+        transport.read_holding_registers.side_effect = ModbusException(
+            "FICTIONAL_SECRET"
+        )
+    elif kind == "connect":
+        transport.connect.return_value = False
+    else:
+        if kind == "short":
+            response.registers = [0]
+        elif kind == "transaction":
+            response.transaction_id = 0
+        elif kind == "unit":
+            response.dev_id = _UNIT_ID + 1
+        elif kind == "function":
+            response.function_code = 4
+        elif kind == "exception":
+            response = ExceptionResponse(3, 2)
+        power = ReadHoldingRegistersResponse(
+            dev_id=_UNIT_ID, transaction_id=2, registers=[0] * 26
+        )
+        transport.read_holding_registers.side_effect = [response, power]
+    reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID, client=transport)
+    with pytest.raises(DeyeReadError) as error:
+        await reader.read()
+    assert "FICTIONAL_SECRET" not in str(error.value)
+    assert transport.read_holding_registers.await_count <= 1
+    transport.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_timeout_and_cancellation_close_transport(cancel: bool) -> None:
+    transport = _transport()
+    entered = asyncio.Event()
+
+    async def wait(*args: object, **kwargs: object) -> object:
+        entered.set()
+        await asyncio.Event().wait()
+        return object()
+
+    transport.read_holding_registers.side_effect = wait
+    reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID, client=transport)
+    task = asyncio.create_task(reader.read())
+    await entered.wait()
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(DeyeReadError):
+            await asyncio.wait_for(task, timeout=6)
+    transport.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_reads_are_serialized() -> None:
+    transport = _transport()
+    responses = list(transport.read_holding_registers.side_effect)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    addresses: list[int] = []
+
+    async def read(
+        address: int, *, count: int, device_id: int
+    ) -> ReadHoldingRegistersResponse:
+        addresses.append(address)
+        if len(addresses) == 1:
+            entered.set()
+            await release.wait()
+        response = responses[0 if address == 70 else 1]
+        assert isinstance(response, ReadHoldingRegistersResponse)
+        return response
+
+    transport.read_holding_registers.side_effect = read
+    reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID, client=transport)
+    first = asyncio.create_task(reader.read())
+    await entered.wait()
+    second = asyncio.create_task(reader.read())
+    release.set()
+    try:
+        await asyncio.gather(first, second)
+        assert addresses == [70, 169, 70, 169]
+    finally:
+        await reader.close()
+
+
+@pytest.mark.asyncio
+async def test_default_transport_disables_background_reconnect_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _transport()
+    factory = Mock(return_value=transport)
+    monkeypatch.setattr("app.inverter.deye_client.AsyncModbusTcpClient", factory)
+    reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID)
+    factory.assert_not_called()
+    await reader.read()
+    factory.assert_called_once_with(
+        _HOST,
+        port=_PORT,
+        timeout=5,
+        retries=0,
+        reconnect_delay=0,
+    )
+    await reader.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared_delta", "payload_delta"),
+    [
+        pytest.param(0, 0, id="valid"),
+        pytest.param(0, 1, id="trailing-byte"),
+        pytest.param(-1, 0, id="odd-declared-count"),
+        pytest.param(0, -1, id="truncated"),
+        pytest.param(-2, -2, id="short-block"),
+    ],
+)
+async def test_read_checks_the_raw_register_byte_count(
+    monkeypatch: pytest.MonkeyPatch, declared_delta: int, payload_delta: int
+) -> None:
+    transport = Mock(spec=asyncio.Transport)
+
+    async def connect(
+        factory: Callable[[], asyncio.Protocol], *_args: object, **_kwargs: object
+    ) -> tuple[asyncio.Transport, asyncio.Protocol]:
+        protocol = factory()
+
+        def reply(request: bytes) -> None:
+            transaction, _, _, unit, function, address, count = unpack(
+                ">HHHBBHH", request
+            )
+            size = 2 * count
+            declared = size + (declared_delta if address == 169 else 0)
+            actual = size + (payload_delta if address == 169 else 0)
+            pdu = bytes((function, declared)) + bytes(actual)
+            header = pack(">HHHB", transaction, 0, len(pdu) + 1, unit)
+            protocol.data_received(header + pdu)
+
+        transport.write.side_effect = reply
+        protocol.connection_made(transport)
+        return transport, protocol
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", connect)
+    reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID, clock=lambda: _NOW)
+    try:
+        if declared_delta or payload_delta:
+            with pytest.raises(DeyeReadError):
+                await reader.read()
+            transport.close.assert_called_once()
+        else:
+            assert (await reader.read()).observed_at == _NOW
+        assert transport.write.call_count == 2
+    finally:
+        await reader.close()
+
+
+@pytest.mark.asyncio
+async def test_refused_connection_does_not_log_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.utils.logging import configure_logging
+
+    endpoint = f"{_HOST}:{_PORT}"
+    connect = AsyncMock(
+        side_effect=ConnectionRefusedError(f"Connection refused: {endpoint}")
+    )
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", connect)
+    library_logger = logging.getLogger("pymodbus")
+    monkeypatch.setattr(library_logger, "handlers", [])
+    monkeypatch.setattr(library_logger, "propagate", True)
+    logger = configure_logging(tmp_path)
+    reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID)
+    try:
+        with pytest.raises(DeyeReadError) as error:
+            await reader.read()
+        connect.assert_awaited_once()
+        logger.warning("Deye connection failed.")
+        captured = capsys.readouterr()
+        diagnostics = captured.out + captured.err + caplog.text + str(error.value)
+        file_text = (tmp_path / "home-notify-bot.jsonl").read_text()
+        for text in (diagnostics, file_text):
+            assert _HOST not in text
+            assert endpoint not in text
+        assert "Deye connection failed." in captured.err
+        assert "Deye connection failed." in file_text
+    finally:
+        await reader.close()
+        for handler in logger.handlers[:]:
+            logger.removeHandler(handler)
+            handler.close()
