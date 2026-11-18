@@ -24,7 +24,7 @@ async def bot_app(
     Provide an initialized application with mocked Telegram transport.
 
     :param monkeypatch: Pytest fixture used to replace HTTP transport.
-    :param request: Optional configured recipient IDs supplied by the test.
+    :param request: Optional configuration or recipient IDs supplied by the test.
     :yields: Application, captured parameters, and outcomes by recipient and text.
     """
     calls: list[dict[str, Any]] = []
@@ -34,6 +34,7 @@ async def bot_app(
     async def _request(
         self: Any, url: str, method: str, request_data: Any = None, **kwargs: Any
     ) -> tuple[int, bytes]:
+        result: dict[str, object] | bool
         if url.endswith("/getMe"):
             result = {
                 "id": 999,
@@ -41,7 +42,10 @@ async def bot_app(
                 "first_name": "Test",
                 "username": "example_bot",
             }
-        elif url.endswith("/sendMessage"):
+        elif url.endswith("/answerCallbackQuery"):
+            calls.append(dict(request_data.parameters))
+            result = True
+        elif url.endswith(("/sendMessage", "/editMessageText")):
             params = request_data.parameters
             calls.append(params)
             queue = outcomes.get((int(params["chat_id"]), params["text"]), [])
@@ -59,8 +63,12 @@ async def bot_app(
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
     monkeypatch.setattr(HTTPXRequest, "do_request", _request)
-    app: Application[Any, Any, Any, Any, Any, Any] = build_application(
-        Config("123456:FICTIONAL_TOKEN", getattr(request, "param", (123, 456)))
+    settings = getattr(request, "param", (123, 456))
+    config = (
+        settings
+        if isinstance(settings, Config)
+        else Config("123456:FICTIONAL_TOKEN", settings)
     )
+    app: Application[Any, Any, Any, Any, Any, Any] = build_application(config)
     async with app:
         yield app, calls, outcomes
