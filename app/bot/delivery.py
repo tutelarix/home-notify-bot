@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 
+import httpx
 from telegram.error import (
     BadRequest,
     ChatMigrated,
@@ -17,6 +18,7 @@ from telegram.error import (
     NetworkError,
     RetryAfter,
     TelegramError,
+    TimedOut,
 )
 
 from app.utils.logging import LOGGER_NAME
@@ -24,7 +26,7 @@ from app.utils.logging import LOGGER_NAME
 _MAX_ATTEMPTS = 3
 _BACKOFF_SECONDS = (2, 5)
 _DELIVERY_TIMEOUT_SECONDS = 30
-_REQUEST_TIMEOUT_SECONDS = 5
+_LOGGER = logging.getLogger(LOGGER_NAME)
 
 
 class DeliveryStatus(Enum):
@@ -48,11 +50,49 @@ class DeliveryResult:
     category: str | None = None
 
 
-async def deliver(send: Callable[[], Awaitable[object]]) -> DeliveryResult:
+@dataclass(frozen=True)
+class DeliveryPolicy:
+    """
+    Set the attempt timeout and retry behavior for a class of messages.
+    """
+
+    label: str
+    request_timeout_seconds: float
+    retry_unconfirmed: bool
+
+
+_STANDARD_POLICY = DeliveryPolicy("Message", 5, retry_unconfirmed=True)
+
+
+def _transport_failure(error: NetworkError | TimeoutError) -> tuple[str, bool]:
+    cause = error.__cause__
+    if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return "connection failure", True
+    if isinstance(cause, httpx.ProxyError):
+        return "proxy connection failure", True
+    if isinstance(cause, httpx.PoolTimeout):
+        return "connection pool timeout", True
+    if isinstance(cause, httpx.ReadTimeout):
+        return "response timeout", False
+    if isinstance(cause, httpx.WriteTimeout):
+        return "send timeout", False
+    if isinstance(cause, (httpx.ReadError, httpx.RemoteProtocolError)):
+        return "response error", False
+    if isinstance(cause, httpx.WriteError):
+        return "send error", False
+    if isinstance(error, (TimedOut, TimeoutError)):
+        return "request timeout", False
+    return "network error", False
+
+
+async def deliver(
+    send: Callable[[], Awaitable[object]], *, policy: DeliveryPolicy = _STANDARD_POLICY
+) -> DeliveryResult:
     """
     Attempt one logical message within a finite delivery budget.
 
     :param send: Factory that performs a fresh send request on every invocation.
+    :param policy: Attempt budget and rules for retrying unconfirmed requests.
     :return: API confirmation or a conservative failure result.
     :raises asyncio.CancelledError: If the caller cancels delivery.
     """
@@ -60,6 +100,7 @@ async def deliver(send: Callable[[], Awaitable[object]]) -> DeliveryResult:
     deadline = loop.time() + _DELIVERY_TIMEOUT_SECONDS
     ambiguous = False
     attempts = 0
+    attempt_seconds = 0.0
     category = "deadline"
     rejected = False
     try:
@@ -69,13 +110,16 @@ async def deliver(send: Callable[[], Awaitable[object]]) -> DeliveryResult:
                     category = "deadline"
                     break
                 attempts += 1
+                attempt_started = loop.time()
+                request_timeout = asyncio.timeout(policy.request_timeout_seconds)
                 try:
-                    request_timeout = asyncio.timeout(_REQUEST_TIMEOUT_SECONDS)
                     async with request_timeout:
                         await send()
                     if attempts > 1:
-                        logging.getLogger(LOGGER_NAME).info(
-                            "Message delivery confirmed (attempts=%s).", attempts
+                        _LOGGER.info(
+                            "%s delivery confirmed (attempts=%s).",
+                            policy.label,
+                            attempts,
                         )
                     return DeliveryResult(DeliveryStatus.CONFIRMED, attempts)
                 except BadRequest, Forbidden, InvalidToken, ChatMigrated:
@@ -97,8 +141,15 @@ async def deliver(send: Callable[[], Awaitable[object]]) -> DeliveryResult:
                         ambiguous = True
                         category = "unexpected"
                         break
-                    ambiguous = True
-                    category = "network"
+                    if policy.retry_unconfirmed:
+                        ambiguous = True
+                        category = "network"
+                    else:
+                        category, safe_to_retry = _transport_failure(error)
+                        if not safe_to_retry:
+                            ambiguous = True
+                            break
+                        rejected = True
                     delay = _BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)]
                 except TelegramError:
                     ambiguous = True
@@ -108,12 +159,18 @@ async def deliver(send: Callable[[], Awaitable[object]]) -> DeliveryResult:
                     ambiguous = True
                     category = "unexpected"
                     break
+                finally:
+                    attempt_seconds = loop.time() - attempt_started
                 if attempts == _MAX_ATTEMPTS or delay >= deadline - loop.time():
                     break
-                logging.getLogger(LOGGER_NAME).warning(
-                    "Message delivery retry scheduled (%s, attempts=%s).",
+                _LOGGER.warning(
+                    "%s delivery retry scheduled "
+                    "(reason=%s, attempts=%s, last_attempt_seconds=%.3f, wait_seconds=%s).",
+                    policy.label,
                     category,
                     attempts,
+                    attempt_seconds,
+                    delay,
                 )
                 await asyncio.sleep(delay)
     except TimeoutError:
@@ -124,26 +181,38 @@ async def deliver(send: Callable[[], Awaitable[object]]) -> DeliveryResult:
         if rejected and not ambiguous
         else DeliveryStatus.UNCONFIRMED
     )
-    logging.getLogger(LOGGER_NAME).warning(
-        "Message delivery ended (%s, attempts=%s).", category, attempts
+    _LOGGER.warning(
+        "%s delivery ended (outcome=%s, reason=%s, attempts=%s, "
+        "last_attempt_seconds=%.3f). Retry skipped.",
+        policy.label,
+        status.value,
+        category,
+        attempts,
+        attempt_seconds,
     )
     return DeliveryResult(status, attempts, category)
 
 
 async def deliver_many(
-    recipient_ids: tuple[int, ...], send: Callable[[int], Awaitable[object]]
+    recipient_ids: tuple[int, ...],
+    send: Callable[[int], Awaitable[object]],
+    *,
+    policy: DeliveryPolicy = _STANDARD_POLICY,
 ) -> dict[int, DeliveryResult]:
     """
     Deliver independently and await every recipient task.
 
     :param recipient_ids: Configured recipient identifiers.
     :param send: Factory that sends to the supplied recipient.
+    :param policy: Attempt budget and rules applied independently to recipients.
     :return: Separate delivery results keyed by recipient.
     :raises asyncio.CancelledError: If the caller cancels the broadcast.
     """
     async with asyncio.TaskGroup() as group:
         tasks = {
-            recipient: group.create_task(deliver(partial(send, recipient)))
+            recipient: group.create_task(
+                deliver(partial(send, recipient), policy=policy)
+            )
             for recipient in recipient_ids
         }
     return {recipient: task.result() for recipient, task in tasks.items()}

@@ -1,5 +1,7 @@
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+import sqlite3
+from collections.abc import Callable, Sequence
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -10,6 +12,8 @@ import httpx
 import pytest
 from _fixtures import bot_app as _bot_app  # noqa: F401 - register pytest fixture
 from telegram import Update
+from telegram.error import BadRequest, TimedOut
+from telegram.request import HTTPXRequest, RequestData
 
 from app.bot.delivery import DeliveryResult, DeliveryStatus
 from app.bot.yasno_monitor import Monitor
@@ -621,27 +625,14 @@ async def _run_notification_sequence(
             raise evidence
         return evidence
 
-    async def _send(recipient: int, *, text: str, parse_mode: str) -> DeliveryResult:
+    async def _send(recipient: int, *, text: str, parse_mode: str) -> None:
         assert parse_mode == "HTML"
         calls.append((recipient, text))
         if clock.now.return_value == defer_refresh_at:
             timer_sent.set()
-        status = (
-            DeliveryStatus.REJECTED
-            if reject is not None and reject(recipient, text)
-            else DeliveryStatus.CONFIRMED
-        )
-        return DeliveryResult(status, attempts=1)
+        if reject is not None and reject(recipient, text):
+            raise BadRequest("Fictional rejection")
 
-    async def _simulate_delivery(
-        send: Callable[[], Awaitable[object]],
-    ) -> DeliveryResult:
-        result = await send()
-        assert isinstance(result, DeliveryResult)
-        return result
-
-    if reject is not None:
-        monkeypatch.setattr("app.bot.delivery.deliver", _simulate_delivery)
     monkeypatch.setattr(YasnoClient, "fetch", AsyncMock(side_effect=_fetch))
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(500))
@@ -971,6 +962,102 @@ def _yasno_app_config(tmp_path: Path) -> Config:
         yasno_house="7",
         notification_history_path=tmp_path / "history.sqlite",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_app", [_yasno_app_config], indirect=True)
+async def test_lost_telegram_response_does_not_duplicate_yasno_notification(
+    bot_app: Any,
+    kyiv_zone: ZoneInfo,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from unittest.mock import Mock
+
+    from app.schedules.yasno import Snapshot, YasnoClient
+    from app.schedules.yasno_models import DaySchedule, ScheduleStatus
+
+    monkeypatch.setattr(asyncio, "sleep", _REAL_SLEEP)
+    now = datetime(2026, 11, 19, 17, 30, tzinfo=kyiv_zone)
+    monkeypatch.setattr(
+        "app.bot.yasno_monitor.datetime", Mock(now=Mock(return_value=now))
+    )
+    today = DaySchedule(now.date(), ScheduleStatus.EMERGENCY, ())
+    tomorrow = DaySchedule(now.date() + timedelta(days=1), ScheduleStatus.WAITING, ())
+    monkeypatch.setattr(
+        YasnoClient,
+        "fetch",
+        AsyncMock(return_value=Snapshot("2.1", now, now, today, tomorrow, ())),
+    )
+    request = HTTPXRequest.do_request
+    timeouts: list[float] = []
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: monotonic() + elapsed)
+
+    async def accept(
+        self: HTTPXRequest,
+        url: str,
+        method: str,
+        request_data: RequestData,
+        **kwargs: Any,
+    ) -> tuple[int, bytes]:
+        nonlocal elapsed
+        response = await request(self, url, method, request_data, **kwargs)
+        if url.endswith("/sendMessage"):
+            read_timeout = kwargs["read_timeout"]
+            assert isinstance(read_timeout, (int, float))
+            timeouts.append(read_timeout)
+            if str(request_data.parameters["chat_id"]) == "123":
+                # Start the response timer one second after the attempt timer.
+                elapsed += 1
+                try:
+                    async with asyncio.timeout(read_timeout):
+                        elapsed += read_timeout
+                        await loop.create_future()
+                except TimeoutError:
+                    raise TimedOut() from httpx.ReadTimeout("FICTIONAL_SECRET")
+        return response
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", accept)
+    app, calls, _ = bot_app
+    monitor = app.bot_data["schedule_monitor"]
+    path = tmp_path / "history.sqlite"
+    await app.start()
+    try:
+        async with asyncio.timeout(20):
+            while monitor.status.successful_at is None:
+                await asyncio.sleep(0.01)
+            with closing(sqlite3.connect(path)) as history:
+                while True:
+                    results = history.execute(
+                        "SELECT recipient, outcome, attempts FROM notifications "
+                        "WHERE attempts > 0 ORDER BY recipient"
+                    ).fetchall()
+                    if len(results) == 2:
+                        break
+                    await asyncio.sleep(0.01)
+    finally:
+        await app.stop()
+
+    assert results == [(123, "unconfirmed", 1), (456, "confirmed", 1)]
+    await app.start()
+    try:
+        async with asyncio.timeout(5):
+            while monitor.status.successful_at is None:
+                await asyncio.sleep(0.01)
+    finally:
+        await app.stop()
+
+    assert sorted(int(call["chat_id"]) for call in calls) == [123, 456]
+    assert timeouts == [10, 10]
+    warnings = [record.getMessage() for record in caplog.records]
+    (warning,) = [message for message in warnings if "response timeout" in message]
+    assert "YASNO" in warning and "attempts=1" in warning and "Retry skipped" in warning
+    assert "last_attempt_seconds=" in warning and "outcome=unconfirmed" in warning
+    assert "FICTIONAL_SECRET" not in caplog.text
 
 
 @pytest.mark.asyncio

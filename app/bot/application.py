@@ -30,6 +30,7 @@ from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
 _ACCESS_ALERT_COOLDOWN_SECONDS = 300
+_YASNO_RESPONSE_TIMEOUT_SECONDS = 10
 
 
 class _Application(Application[Any, Any, Any, Any, Any, Any]):
@@ -90,7 +91,10 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
         source_zone = yasno_source_zone(time_zone)
         application.bot_data["schedule_monitor"] = Monitor(
             yasno,
-            application.bot.send_message,
+            partial(
+                application.bot.send_message,
+                read_timeout=_YASNO_RESPONSE_TIMEOUT_SECONDS,
+            ),
             recipient_ids=config.allowed_telegram_user_ids,
             max_text_length=MessageLimit.MAX_TEXT_LENGTH,
             source_zone=source_zone,

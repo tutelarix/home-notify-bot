@@ -4,6 +4,7 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call
 
+import httpx
 import pytest
 from telegram import Bot
 from telegram.error import (
@@ -18,8 +19,137 @@ from telegram.error import (
 )
 from telegram.request import HTTPXRequest, RequestData
 
-from app.bot.delivery import DeliveryStatus, deliver, deliver_many
+from app.bot.delivery import DeliveryPolicy, DeliveryStatus, deliver, deliver_many
 from app.utils.logging import configure_logging
+
+_SAFE_RETRIES = DeliveryPolicy("Fictional notification", 12, retry_unconfirmed=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response_seconds", "advance_seconds", "status", "category"),
+    [
+        (8, 8, DeliveryStatus.CONFIRMED, None),
+        (13, 12, DeliveryStatus.UNCONFIRMED, "request timeout"),
+    ],
+)
+async def test_safe_retry_policy_waits_for_slow_response_within_attempt_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    response_seconds: int,
+    advance_seconds: int,
+    status: DeliveryStatus,
+    category: str | None,
+) -> None:
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: monotonic() + elapsed)
+    wait = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", wait)
+
+    def advance_clock() -> None:
+        nonlocal elapsed
+        elapsed += advance_seconds
+
+    async def send() -> None:
+        response = loop.create_future()
+
+        def finish() -> None:
+            if not response.done():
+                response.set_result(None)
+
+        handle = loop.call_later(response_seconds, finish)
+        loop.call_soon(advance_clock)
+        try:
+            await response
+        finally:
+            handle.cancel()
+
+    # The test deadline falls before the simulated late response.
+    watchdog_seconds = advance_seconds + 0.5
+    try:
+        async with asyncio.timeout(watchdog_seconds):
+            result = await deliver(send, policy=_SAFE_RETRIES)
+    except TimeoutError:
+        pytest.fail(f"Delivery exceeded the expected {advance_seconds}-second limit.")
+    assert result.status is status
+    assert result.category == category
+    assert result.attempts == 1
+    wait.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected_wait"),
+    [
+        ("connect", 2),
+        ("proxy", 2),
+        ("rate_limit", 3),
+        ("server_error", None),
+        ("write_timeout", None),
+    ],
+)
+async def test_safe_retry_policy_checks_where_telegram_send_failed(
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    expected_wait: int | None,
+) -> None:
+    monkeypatch.setenv("PTB_TIMEDELTA", "1")
+    calls = 0
+    wait = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", wait)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        assert request.url.path.endswith("/sendMessage")
+        calls += 1
+        if calls == 1:
+            match failure:
+                case "connect":
+                    raise httpx.ConnectError("Fictional connection failure")
+                case "proxy":
+                    raise httpx.ProxyError("Fictional proxy tunnel failure")
+                case "rate_limit":
+                    return httpx.Response(
+                        429,
+                        json={
+                            "ok": False,
+                            "description": "Too Many Requests",
+                            "parameters": {"retry_after": 3},
+                        },
+                    )
+                case "server_error":
+                    return httpx.Response(502, text="Bad Gateway")
+                case "write_timeout":
+                    raise httpx.WriteTimeout("Fictional write timeout")
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "result": {
+                    "message_id": 1,
+                    "date": 1,
+                    "chat": {"id": 123, "type": "private"},
+                },
+            },
+        )
+
+    async with HTTPXRequest(
+        httpx_kwargs={"transport": httpx.MockTransport(respond)}
+    ) as transport:
+        bot = Bot("123456:FICTIONAL_TOKEN", request=transport)
+        result = await deliver(
+            partial(bot.send_message, 123, "Example"), policy=_SAFE_RETRIES
+        )
+
+    if expected_wait is None:
+        assert result.status is DeliveryStatus.UNCONFIRMED
+        assert result.attempts == calls == 1
+        wait.assert_not_awaited()
+    else:
+        assert result.status is DeliveryStatus.CONFIRMED
+        assert result.attempts == calls == 2
+        wait.assert_awaited_once_with(expected_wait)
 
 
 @pytest.mark.asyncio
@@ -262,8 +392,10 @@ async def test_delivery_logs_do_not_expose_payloads(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", [None, _SAFE_RETRIES])
 async def test_overall_timeout_cancels_request_after_server_wait(
     monkeypatch: pytest.MonkeyPatch,
+    policy: DeliveryPolicy | None,
 ) -> None:
     monkeypatch.setenv("PTB_TIMEDELTA", "1")
     loop = asyncio.get_running_loop()
@@ -288,7 +420,9 @@ async def test_overall_timeout_cancels_request_after_server_wait(
         clock.return_value += delay
 
     monkeypatch.setattr(asyncio, "sleep", wait)
-    result = await deliver(send)
+    result = (
+        await deliver(send) if policy is None else await deliver(send, policy=policy)
+    )
     assert result.status is DeliveryStatus.UNCONFIRMED
     assert result.category == "deadline"
     assert result.attempts == attempts == 2

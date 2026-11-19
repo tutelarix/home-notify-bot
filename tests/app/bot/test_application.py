@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -357,7 +357,7 @@ def test_optional_yasno_monitor_receives_source_config(
     if enabled:
         factory.assert_called_once_with(
             config.yasno,
-            app.bot.send_message,
+            ANY,
             recipient_ids=(123, 456),
             max_text_length=MessageLimit.MAX_TEXT_LENGTH,
             source_zone=kyiv_zone,

@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from app.bot.delivery import deliver_many
+from app.bot.delivery import DeliveryPolicy, deliver_many
 from app.bot.yasno_formatting import (
     format_group_change_pages,
     format_notification,
@@ -31,6 +31,9 @@ from app.utils.logging import LOGGER_NAME
 _TICK_SECONDS = 1
 _MIN_WAIT_SECONDS = 0.001
 _SHUTDOWN_SECONDS = 35
+_DELIVERY_POLICY = DeliveryPolicy(
+    "YASNO notification", request_timeout_seconds=12, retry_unconfirmed=False
+)
 _LOGGER = logging.getLogger(LOGGER_NAME)
 _STATE_NOTIFICATION_KEYS = {
     "EmergencyShutdowns": "schedule.emergency",
@@ -240,7 +243,9 @@ class Monitor:
         if callable(text):
             text = text()
         results = await deliver_many(
-            recipients, partial(self._send, text=text, parse_mode="HTML")
+            recipients,
+            partial(self._send, text=text, parse_mode="HTML"),
+            policy=_DELIVERY_POLICY,
         )
         for recipient, result in results.items():
             history.finish(identity, recipient, result)

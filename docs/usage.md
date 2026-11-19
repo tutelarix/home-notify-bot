@@ -92,25 +92,36 @@ updates, and inline callbacks are rejected.
 ### Delivery and failures
 
 Each logical message has a separate budget per recipient: at most three send
-attempts within 30 seconds, including requests and waits. Each request has a
-five-second application timeout. Independent recipients are attempted concurrently;
-one recipient's retry wait does not delay another recipient's initial attempt.
+attempts within 30 seconds, including requests and waits. Delivery runs
+concurrently for each recipient, with independent retry waits.
 The expected recipient count is currently up to ten; configuration does not impose
 that as a hard limit.
 
-Temporary network failures retry after two seconds and then five seconds.
 Telegram flood-control responses count as attempts and wait at least the requested
 duration, accepting both integer seconds and timedelta values. If the wait cannot
 fit the remaining budget, delivery stops without retrying early. Known permanent
-rejections and programming errors are not retried; migrated chats are not followed.
-Three attempts are a maximum, not a promise when time runs out.
+rejections and programming errors stop delivery. Migrated chats are not followed.
 
-A timeout is unconfirmed and does not prove non-delivery. A later rejection does
-not remove that uncertainty. Telegram may have accepted an earlier request whose
-response was lost, so retries can produce duplicate messages. A later successful
-API response confirms that recipient once; counts are per recipient, not attempt,
-and are not read receipts. Errors do not stop remaining recipients. The summary
-has its own delivery budget; its failure or retry never repeats the notifications.
+YASNO notifications have a ten-second Telegram read timeout and a twelve-second
+limit for the entire attempt, including connection and sending. Delivery warnings
+report these limits as `response timeout` and `request timeout`, respectively.
+A connection failure, a connection-pool timeout, or an explicit proxy connection
+error allows a retry after two seconds and then five seconds. If the transport
+reports an HTTP proxy's `CONNECT` timeout as a read timeout, the bot logs
+`response timeout` and ends delivery as unconfirmed. The bot also ends delivery
+as unconfirmed when Telegram may have accepted the request but the response is
+missing. The message may be missed. The history database retains the outcome for
+that recipient, including after restart.
+
+Other messages have a five-second application timeout. Temporary network failures
+retry after two seconds and then five seconds. A response timeout may occur after
+Telegram accepted the request, so these retries can produce duplicates. A later
+rejection does not resolve the uncertainty of an earlier request.
+
+An affirmative API response confirms delivery for that recipient. Counts use API
+responses and report recipients individually, regardless of the number of attempts.
+Errors do not stop remaining recipients. The test summary has its own delivery
+budget and never repeats the notifications when it fails or retries.
 Cancellation stops pending delivery work and propagates to the caller.
 
 Unknown private senders receive no reply. Their commands (including unknown
@@ -145,6 +156,10 @@ Logging setup lives in `app/utils/logging.py`, with its tests in
 The standard Python `logging` module writes INFO records to stdout and
 WARNING/ERROR records to stderr. All operational messages are in English.
 The application logger is `home_notify_bot`; raw Telegram/HTTP logs are suppressed; application errors use fixed descriptions and safe categories.
+
+Telegram delivery warnings include a safe failure reason, attempt count, the
+duration of the last attempt, and whether a retry was scheduled. YASNO delivery
+warnings identify the notification source.
 
 Each run appends to `logs/home-notify-bot.jsonl`, relative to the working directory.
 Run from the repository root to keep logs in the intended location. The directory
