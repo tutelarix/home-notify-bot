@@ -69,10 +69,14 @@ def format_consumption_notice(
 
 
 def _grid_status(snapshot: InverterSnapshot) -> str:
-    if snapshot.grid_present is None or snapshot.stale or snapshot.failed:
+    reading = snapshot.reading
+    if reading is None or snapshot.stale or snapshot.failed:
+        return translate("inverter.grid_unknown")
+    visible = reading.grid_frequency_visible
+    if visible is None:
         return translate("inverter.grid_unknown")
     return translate(
-        "inverter.grid_present" if snapshot.grid_present else "inverter.grid_absent"
+        "inverter.frequency.visible" if visible else "inverter.frequency.absent"
     )
 
 
@@ -150,7 +154,7 @@ def _last_measurement(reading: Reading, time_zone: ZoneInfo) -> str:
 
 def format_inverter_overview(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
     """
-    Render grid uncertainty and battery SOC without detailed measurements.
+    Render grid detection and battery SOC from the cached Deye snapshot.
 
     :param snapshot: Immutable cached inverter evidence.
     :param time_zone: Zone used for visible timestamps.
@@ -175,7 +179,7 @@ def format_inverter_overview(snapshot: InverterSnapshot, *, time_zone: ZoneInfo)
 
 def format_inverter(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
     """
-    Format measured values while keeping physical grid presence unknown.
+    Format measured values, including grid detection and relay state.
 
     :param snapshot: Immutable cached view of the local reader.
     :param time_zone: Zone used for visible timestamps.

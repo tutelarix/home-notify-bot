@@ -441,6 +441,12 @@ def test_optional_deye_monitor_receives_independent_settings(
 @pytest.mark.parametrize(
     ("samples", "notices"),
     [
+        pytest.param(((5000, 0),), {}, id="first-reading-with-open-relay"),
+        pytest.param(
+            ((0, 0), (0, 0), (5000, 0)),
+            {},
+            id="commands-show-frequency-return-before-notice-confirmation",
+        ),
         pytest.param(
             (
                 (0, 0),
@@ -646,10 +652,15 @@ async def test_deye_grid_and_relay_notifications_through_application(
 
             await app.process_update(make_update(app, "/status"))
             await app.process_update(make_update(app, "/inverter"))
-            assert translate("inverter.grid_unknown") in calls[-2]["text"]
-            assert translate("inverter.grid_unknown") in calls[-1]["text"]
             last_sample = samples[-1]
             assert last_sample is not None
+            grid_key = (
+                "inverter.frequency.absent"
+                if last_sample[0] == 0
+                else "inverter.frequency.visible"
+            )
+            assert translate(grid_key) in calls[-2]["text"]
+            assert translate(grid_key) in calls[-1]["text"]
             relay_key = "connected" if last_sample[1] else "disconnected"
             assert (
                 translate("inverter.relay").format(

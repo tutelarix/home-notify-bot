@@ -362,15 +362,18 @@ detects the grid and 0 Hz means it does not. Register 194 reports whether the
 inverter relay connects the home to the grid. Other values leave the respective
 signal unknown. Zero grid import does not determine either state.
 
-Each signal requires two matching readings. The first confirmed state sets
+`/status` and `/inverter` show whether the inverter detects the grid using
+the latest fresh frequency reading. If the frequency is invalid, the latest
+read failed, or the reading is stale or missing, they show an unknown state.
+`/inverter` reports the relay connection separately.
+
+Automatic notices require two matching readings per signal. The first confirmed state sets
 the baseline. Later notices show the time of the first matching reading during
 continuous observation. After a gap, two fresh matching readings are needed
 and a changed state is reported with an unknown transition time. Changes
 confirmed in the same poll share one message. Changes confirmed in later polls
 arrive separately. A transition confirmed in the same poll as Deye recovery
 shares the recovery message for recipients of the unavailability warning.
-Physical utility presence remains explicitly unconfirmed in `/status` and
-`/inverter`.
 The integration has offline tests; new Deye hardware operation and Windows runtime
 acceptance must be checked separately. Deye endpoint details are suppressed in
 library diagnostics; application failures use fixed safe messages.

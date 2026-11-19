@@ -4,7 +4,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.bot.deye_formatting import format_consumption_notice, format_inverter
+from app.bot.deye_formatting import (
+    format_consumption_notice,
+    format_inverter,
+    format_inverter_overview,
+)
 from app.i18n.messages import translate
 from app.inverter.deye_consumption import Channel
 from app.inverter.deye_models import InverterSnapshot, decode_reading
@@ -16,7 +20,7 @@ _NOW = datetime(2026, 11, 17, 10, tzinfo=UTC)
     "power,key",
     [(-2566, "inverter.charge"), (1200, "inverter.discharge"), (0, "inverter.idle")],
 )
-def test_cached_values_show_signed_power_and_unknown_physical_grid(
+def test_cached_values_show_signed_power_and_relay_state(
     kyiv_zone: ZoneInfo, power: int, key: str
 ) -> None:
     registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
@@ -49,6 +53,30 @@ def test_startup_has_no_fabricated_values(kyiv_zone: ZoneInfo) -> None:
     assert translate("inverter.waiting") in text
     assert translate("inverter.grid_unknown") in text
     assert "0,00" not in text
+
+
+@pytest.mark.parametrize(
+    ("frequency", "stale", "failed", "expected_key"),
+    [
+        (5000, False, False, "inverter.frequency.visible"),
+        (0, False, False, "inverter.frequency.absent"),
+        (65535, False, False, "inverter.grid_unknown"),
+        (5000, True, False, "inverter.grid_unknown"),
+        (5000, False, True, "inverter.grid_unknown"),
+    ],
+)
+def test_commands_show_grid_detection_from_the_latest_fresh_reading(
+    kyiv_zone: ZoneInfo, frequency: int, stale: bool, failed: bool, expected_key: str
+) -> None:
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+    registers[79] = frequency
+    reading = decode_reading(registers, observed_at=_NOW)
+    snapshot = InverterSnapshot(reading, _NOW, stale=stale, failed=failed)
+
+    overview = format_inverter_overview(snapshot, time_zone=kyiv_zone)
+    details = format_inverter(snapshot, time_zone=kyiv_zone)
+    assert overview.splitlines()[0] == translate(expected_key)
+    assert details.splitlines()[1] == translate(expected_key)
 
 
 def test_dynamic_values_are_html_escaped(kyiv_zone: ZoneInfo) -> None:
