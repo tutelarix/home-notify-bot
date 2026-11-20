@@ -163,11 +163,17 @@ explicitly labeled as planned.
 Keep Telegram setup instructions platform-neutral and separate shell-specific
 commands for macOS and Windows.
 
-Never include tokens, raw configuration values, or entire configuration objects
-in terminal prompts, diagnostics, or logs. Indicate whether an inherited setting
-is configured without echoing its value. Exclude the token field from
-configuration string representations. The logger does not automatically redact
-arbitrary messages.
+Never include tokens or entire configuration objects in terminal prompts,
+diagnostics, or logs. Keep raw configuration values out of diagnostics and logs.
+In terminal prompts, indicate whether settings are configured without echoing
+their values. Exclude the token field from configuration string representations.
+The logger does not automatically redact arbitrary messages.
+
+Interactive deployment may show the absolute YASNO history database path as
+the proposed default and selected path during first setup, the current path
+when editing it, and the path to keep in the reset confirmation. On repeat
+starts, report only whether YASNO history is configured.
+
 Keep credentials and real user IDs out of source, documentation, and tests.
 Local `.env` variants, `.venv`, logs, caches, and build outputs are ignored;
 `.env.example` remains eligible for tracking.
