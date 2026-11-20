@@ -8,6 +8,7 @@ from html import escape
 from zoneinfo import ZoneInfo
 
 from app.i18n.messages import translate
+from app.inverter.deye_charge import ChargeCompleteNotice
 from app.inverter.deye_consumption import Channel
 from app.inverter.deye_history import DailyStatistics
 from app.inverter.deye_models import InverterSnapshot, Reading
@@ -29,6 +30,33 @@ def _power(watts: int, *, exact: bool = False) -> str:
 
 def _soc(reading: Reading, *, key: str = "inverter.soc") -> str:
     return translate(key).format(soc=escape(str(reading.battery_soc_percent)))
+
+
+def format_charge_complete_notice(notice: ChargeCompleteNotice) -> str:
+    """
+    Format the battery levels and total power from the completion measurement.
+
+    :param notice: The confirmed end of a charging cycle.
+    :return: Telegram HTML.
+    """
+    reading = notice.reading
+    lines = [translate("inverter.charge_complete.title")]
+    battery_template = translate("inverter.charge_complete.battery")
+    for number, level in enumerate(
+        (reading.battery_1_soc_percent, reading.battery_2_soc_percent), start=1
+    ):
+        soc = (
+            translate("inverter.charge_complete.soc_unavailable")
+            if level is None
+            else f"{level:.1f}%".replace(".", ",")
+        )
+        lines.append(battery_template.format(number=number, soc=soc))
+    lines.append(
+        translate("inverter.charge_complete.power").format(
+            power=-reading.battery_power_w
+        )
+    )
+    return "\n".join(lines)
 
 
 def format_consumption_notice(

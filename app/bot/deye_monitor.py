@@ -15,10 +15,12 @@ from telegram.error import TelegramError
 
 from app.bot.delivery import deliver_many
 from app.bot.deye_formatting import (
+    format_charge_complete_notice,
     format_consumption_notice,
     format_inverter_notice,
 )
 from app.core.config import DeyeConfig
+from app.inverter.deye_charge import BatteryChargePlanner, ChargeCompleteNotice
 from app.inverter.deye_client import DeyeClient, DeyeReadError
 from app.inverter.deye_consumption import ConsumptionNotice, ConsumptionPlanner
 from app.inverter.deye_history import DailyHistory, DailyStatistics, GridPeriod
@@ -31,6 +33,8 @@ _READ_BUDGET_SECONDS = 5
 _FRESHNESS_SECONDS = _POLL_SECONDS + _READ_BUDGET_SECONDS
 _CLOCK_STEP_TOLERANCE_SECONDS = 5
 _SHUTDOWN_SECONDS = 5
+
+type _Notice = InverterNotice | ConsumptionNotice | ChargeCompleteNotice
 
 
 class InverterMonitor:
@@ -84,6 +88,7 @@ class InverterMonitor:
         self._grid_presence = grid_presence
         self._planner = InverterPlanner(time_zone=time_zone)
         self._consumption = ConsumptionPlanner(recipient_ids)
+        self._charge = BatteryChargePlanner()
         self._daily = DailyHistory(time_zone=time_zone)
         self._task: asyncio.Task[None] | None = None
         self._snapshot = InverterSnapshot()
@@ -148,6 +153,7 @@ class InverterMonitor:
             self._last_success = None
             self._planner = InverterPlanner(time_zone=self._time_zone)
             self._consumption = ConsumptionPlanner(self._recipient_ids)
+            self._charge.gap()
             self._daily = DailyHistory(time_zone=self._time_zone)
             self._task = asyncio.create_task(self._run())
 
@@ -169,7 +175,7 @@ class InverterMonitor:
 
     async def _deliver(
         self,
-        queue: asyncio.Queue[InverterNotice | ConsumptionNotice],
+        queue: asyncio.Queue[_Notice],
         send: Callable[..., Awaitable[object]],
     ) -> None:
         attempted: set[int] = set()
@@ -177,6 +183,16 @@ class InverterMonitor:
             notice = await queue.get()
             if isinstance(notice, ConsumptionNotice):
                 await self._deliver_consumption(send, notice)
+                continue
+            if isinstance(notice, ChargeCompleteNotice):
+                await deliver_many(
+                    self._recipient_ids,
+                    partial(
+                        send,
+                        text=format_charge_complete_notice(notice),
+                        parse_mode="HTML",
+                    ),
+                )
                 continue
             recipients = self._recipient_ids
             if notice.kind == "recovered" and not notice.has_transition:
@@ -288,7 +304,7 @@ class InverterMonitor:
     async def _wait_for_next_read(
         self,
         poll_at: float,
-        queue: asyncio.Queue[InverterNotice | ConsumptionNotice] | None,
+        queue: asyncio.Queue[_Notice] | None,
     ) -> None:
         while True:
             elapsed = self._monotonic()
@@ -316,17 +332,22 @@ class InverterMonitor:
             reading = await self._client.read()
         finished = self._monotonic()
         checked_at = self._clock().astimezone(UTC)
-        wall_elapsed = (checked_at - started_at).total_seconds()
+        if not isinstance(reading, Reading):
+            raise DeyeReadError("Invalid or overdue Deye observation.")
+        core_wall_seconds = (
+            reading.observed_at.astimezone(UTC) - started_at
+        ).total_seconds()
+        cycle_seconds = finished - started
+        soc_seconds = reading.post_observation_seconds
         if (
-            not isinstance(reading, Reading)
-            or finished - started > _READ_BUDGET_SECONDS
-            or not 0 <= wall_elapsed <= _READ_BUDGET_SECONDS
+            not 0 <= soc_seconds <= cycle_seconds <= _READ_BUDGET_SECONDS
+            or not 0 <= core_wall_seconds <= _READ_BUDGET_SECONDS
         ):
             raise DeyeReadError("Invalid or overdue Deye observation.")
-        return reading, checked_at, finished
+        return reading, checked_at, finished - soc_seconds
 
     def _break_discontinuous_coverage(
-        self, reading: Reading, started_at: datetime, finished: float
+        self, reading: Reading, started_at: datetime, sample_at: float
     ) -> None:
         previous = self._snapshot.reading
         if previous is None or self._last_success is None:
@@ -336,27 +357,29 @@ class InverterMonitor:
         wall_elapsed = (
             reading.observed_at.astimezone(UTC) - previous.observed_at.astimezone(UTC)
         ).total_seconds()
-        elapsed = finished - self._last_success
-        if self.status.stale or (
-            abs(wall_elapsed - elapsed) > _CLOCK_STEP_TOLERANCE_SECONDS
+        elapsed = sample_at - self._last_success
+        if (
+            self._snapshot.failed
+            or not 0 <= elapsed < _FRESHNESS_SECONDS
+            or not 0 <= wall_elapsed < _FRESHNESS_SECONDS
+            or abs(wall_elapsed - elapsed) > _CLOCK_STEP_TOLERANCE_SECONDS
         ):
             self._planner.gap(started_at)
             self._consumption.gap()
+            self._charge.gap()
 
-    async def _poll(
-        self, started: float
-    ) -> tuple[InverterNotice | ConsumptionNotice, ...]:
+    async def _poll(self, started: float) -> tuple[_Notice, ...]:
         started_at = self._clock().astimezone(UTC)
         final_sample = self._daily.begin_check(started_at)
-        reading, checked_at, finished = await self._read_sample(started, started_at)
+        reading, checked_at, sample_at = await self._read_sample(started, started_at)
         grid_present = (
             self._grid_presence(reading) if self._grid_presence is not None else None
         )
         if not self._daily.record(reading, started_at=started_at, final=final_sample):
             raise DeyeReadError("Deye read crossed the daily counter boundary.")
-        self._break_discontinuous_coverage(reading, started_at, finished)
+        self._break_discontinuous_coverage(reading, started_at, sample_at)
         # A pending read can finish after the unavailability deadline.
-        unavailable = self._planner.due_unavailable(finished)
+        unavailable = self._planner.due_unavailable(sample_at)
         state_notices = self._planner.reading(
             reading.observed_at,
             grid_present=grid_present,
@@ -364,19 +387,25 @@ class InverterMonitor:
             frequency_visible=reading.grid_frequency_visible,
             battery_discharging=reading.battery_power_w > 0,
         )
-        consumption_notices = self._consumption.observe(reading, elapsed=finished)
-        self._last_success = finished
+        consumption_notices = self._consumption.observe(reading, elapsed=sample_at)
+        charge_notice = self._charge.observe(reading, elapsed=sample_at)
+        self._last_success = sample_at
         self._snapshot = InverterSnapshot(
             reading,
             checked_at,
             stale=False,
             grid_present=self._planner.grid_present,
         )
-        return (*unavailable, *state_notices, *consumption_notices)
+        notices: tuple[_Notice, ...] = (
+            *unavailable,
+            *state_notices,
+            *consumption_notices,
+        )
+        return notices if charge_notice is None else (*notices, charge_notice)
 
     async def _run(self) -> None:
         logger = logging.getLogger(LOGGER_NAME)
-        queue: asyncio.Queue[InverterNotice | ConsumptionNotice] = asyncio.Queue()
+        queue: asyncio.Queue[_Notice] = asyncio.Queue()
         delivery = (
             asyncio.create_task(self._deliver(queue, self._send))
             if self._send is not None and self._recipient_ids
@@ -389,6 +418,7 @@ class InverterMonitor:
                     notices = await self._poll(started)
                 except Exception:  # noqa: BLE001 - isolate acquisition from other integrations
                     self._consumption.gap()
+                    self._charge.gap()
                     checked_at = self._clock()
                     notices = self._planner.failure(
                         checked_at, elapsed=self._monotonic()

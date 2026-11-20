@@ -2,10 +2,12 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
 import pytest
+from pymodbus.client import AsyncModbusTcpClient
+from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
 from telegram.error import RetryAfter, TelegramError
 
 from app.bot.delivery import DeliveryResult, deliver_many
@@ -718,7 +720,7 @@ async def test_unavailable_deadline_is_checked_even_before_a_successful_poll(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "outcome", ["success", "failure", "crosses_midnight", "suspend"]
+    "outcome", ["success", "failure", "crosses_midnight", "suspend", "soc_clock_step"]
 )
 @pytest.mark.parametrize("zone_name", [None, "America/Toronto"])
 async def test_monitor_serializes_daily_snapshot_and_keeps_date_local(
@@ -744,7 +746,10 @@ async def test_monitor_serializes_daily_snapshot_and_keeps_date_local(
                 elapsed += 2
         registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
         registers[84] = 100 if sample_count == 1 else 110 if wall.day == 17 else 0
-        return decode_reading(registers, observed_at=wall)
+        reading = decode_reading(registers, observed_at=wall)
+        if sample_count == 2 and outcome == "soc_clock_step":
+            wall += timedelta(seconds=6)
+        return reading
 
     async def sleep(delay: float) -> None:
         sleeps.put_nowait(delay)
@@ -771,15 +776,22 @@ async def test_monitor_serializes_daily_snapshot_and_keeps_date_local(
     monitor.start()
     try:
         assert await asyncio.wait_for(sleeps.get(), 1) == 15
-        jump = {"success": 15, "failure": 15, "crosses_midnight": 74, "suspend": 90}
+        jump = {
+            "success": 15,
+            "failure": 15,
+            "crosses_midnight": 74,
+            "suspend": 90,
+            "soc_clock_step": 15,
+        }
         assert await advance(jump[outcome]) > 0
         if wall.day == 17:
             assert await advance(75) > 0
         yesterday = monitor.statistics(yesterday=True)
         assert yesterday.reading is not None
-        expected = 11 if outcome == "success" else 10
+        has_final_snapshot = outcome in ("success", "soc_clock_step")
+        expected = 11 if has_final_snapshot else 10
         assert yesterday.reading.energy.load_kwh == expected
-        assert yesterday.incomplete is (outcome != "success")
+        assert yesterday.incomplete is (not has_final_snapshot)
         if outcome == "crosses_midnight":
             assert monitor.statistics().reading is None
             assert monitor.status.failed
@@ -788,5 +800,69 @@ async def test_monitor_serializes_daily_snapshot_and_keeps_date_local(
     monitor.start()
     try:
         assert monitor.statistics(yesterday=True).reading is None
+    finally:
+        await monitor.stop()
+
+
+@pytest.mark.asyncio
+async def test_monitor_accepts_client_with_a_different_monotonic_origin(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    elapsed = 0
+    sleeps: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+    notified = asyncio.Event()
+
+    def clock() -> datetime:
+        return _NOW + timedelta(seconds=elapsed)
+
+    async def sleep(delay: float) -> None:
+        sleeps.put_nowait(delay)
+        await resume.acquire()
+
+    async def send(target: int, *, text: str, parse_mode: str) -> object:
+        if text.startswith(translate("inverter.consumption.grid.high")):
+            notified.set()
+        return object()
+
+    async def read(
+        address: int, *, count: int, device_id: int
+    ) -> ReadHoldingRegistersResponse:
+        registers = [0] * count
+        if address == 169:
+            registers[0] = 4600
+        return ReadHoldingRegistersResponse(
+            dev_id=device_id, transaction_id=1, registers=registers
+        )
+
+    transport = Mock(spec=AsyncModbusTcpClient, connected=True)
+    transport.read_holding_registers = read
+    config = DeyeConfig("inverter.example.invalid")
+    client = DeyeClient(
+        config.host,
+        port=config.port,
+        unit_id=config.unit_id,
+        client=transport,
+        clock=clock,
+        monotonic=lambda: elapsed - 1000,
+    )
+    monitor = InverterMonitor(
+        config,
+        time_zone=kyiv_zone,
+        client=client,
+        send=send,
+        recipient_ids=(123,),
+        clock=clock,
+        monotonic=lambda: elapsed,
+        sleep=sleep,
+    )
+    monitor.start()
+    try:
+        assert await asyncio.wait_for(sleeps.get(), 1) == 30
+        assert not monitor.status.stale
+        for elapsed in (30, 60):
+            resume.release()
+            assert await asyncio.wait_for(sleeps.get(), 1) == 30
+        await asyncio.wait_for(notified.wait(), 1)
     finally:
         await monitor.stop()

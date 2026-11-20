@@ -670,3 +670,174 @@ async def test_deye_grid_and_relay_notifications_through_application(
             )
         finally:
             await app.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["normal", "failed", "restart", "missed", "optional-delay", "clock-step"],
+)
+async def test_deye_charge_completion_through_application(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.core.config import DeyeConfig
+    from app.inverter.deye_client import DeyeClient, DeyeReadError
+    from app.inverter.deye_models import Reading, decode_reading
+
+    _, calls, _ = bot_app
+    recipients = (123, 456)
+    start = datetime(2026, 11, 19, 15, tzinfo=UTC)
+    elapsed = 0
+    read_delay = 0
+    clock_offset = 0
+    power: int | None = -250
+    optional_soc = 965
+    sleeping: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+
+    def clock() -> datetime:
+        return start + timedelta(seconds=elapsed + read_delay + clock_offset)
+
+    async def sleep(delay: float) -> None:
+        sleeping.put_nowait(delay)
+        await resume.acquire()
+
+    async def read() -> Reading:
+        nonlocal read_delay
+        if power is None:
+            raise DeyeReadError("Fictional read failure.")
+        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183), 0)
+        registers.update(
+            {
+                79: 5000,
+                184: 98,
+                190: power % 65536,
+                194: 1,
+                10047: 956,
+                10085: optional_soc,
+            }
+        )
+        if scenario == "optional-delay" and elapsed <= 60:
+            registers[169] = 4600
+        if scenario == "clock-step" and elapsed == 60:
+            read_delay = 1
+        observed_at = clock()
+        soc_delay = int(scenario == "optional-delay" and elapsed in (0, 94))
+        read_delay += soc_delay
+        return decode_reading(
+            registers, observed_at=observed_at, post_observation_seconds=soc_delay
+        )
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(
+                config,
+                clock=clock,
+                monotonic=lambda: elapsed + read_delay,
+                sleep=sleep,
+                **kwargs,
+            )
+
+    async def settled() -> None:
+        assert await asyncio.wait_for(sleeping.get(), 1) == 30 - read_delay
+        for _ in range(3):
+            await _REAL_SLEEP(0)
+
+    async def advance(watts: int | None, *, seconds: int = 30) -> None:
+        nonlocal elapsed, power, read_delay
+        elapsed += seconds
+        power = watts
+        read_delay = 0
+        resume.release()
+        await settled()
+
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    monkeypatch.setattr(DeyeClient, "read", AsyncMock(side_effect=read))
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            recipients,
+            deye=DeyeConfig("inverter.example.invalid"),
+        )
+    )
+    title = translate("inverter.charge_complete.title")
+
+    def charge_calls() -> list[dict[str, Any]]:
+        return [entry for entry in calls if entry["text"].startswith(title)]
+
+    async with app:
+        await app.start()
+        try:
+            await settled()
+            await advance(-300)
+            await advance(-20)
+            interrupted = scenario in ("failed", "restart", "missed")
+            if interrupted:
+                if scenario == "failed":
+                    await advance(None)
+                elif scenario == "restart":
+                    await app.stop()
+                    elapsed += 30
+                    await app.start()
+                    await settled()
+                else:
+                    await advance(-20, seconds=60)
+                for _ in range(3):
+                    await advance(-20)
+                    assert calls == []
+                await advance(-1740)
+                await advance(-1740)
+                await advance(-20)
+
+            if scenario == "optional-delay":
+                warning = translate("inverter.consumption.grid.high")
+                assert sorted(
+                    int(entry["chat_id"])
+                    for entry in calls
+                    if entry["text"].startswith(warning)
+                ) == list(recipients)
+            await advance(-30, seconds=34 if scenario == "optional-delay" else 30)
+            assert charge_calls() == []
+            if scenario == "clock-step":
+                clock_offset = 2
+                await advance(-20)
+                assert charge_calls() == []
+
+            if interrupted:
+                optional_soc = 65535
+                await advance(0)
+                second_soc = translate("inverter.charge_complete.soc_unavailable")
+                charging = 0
+            else:
+                await advance(-20)
+                second_soc = "96,5%"
+                charging = 20
+
+            async with asyncio.timeout(1):
+                while len(charge_calls()) < len(recipients):
+                    await _REAL_SLEEP(0)
+
+            for _ in range(4):
+                await advance(-10)
+
+            expected = "\n".join(
+                (
+                    title,
+                    translate("inverter.charge_complete.battery").format(
+                        number=1, soc="95,6%"
+                    ),
+                    translate("inverter.charge_complete.battery").format(
+                        number=2, soc=second_soc
+                    ),
+                    translate("inverter.charge_complete.power").format(power=charging),
+                )
+            )
+            assert sorted(
+                (int(call["chat_id"]), call["text"], call["parse_mode"])
+                for call in charge_calls()
+            ) == [(recipient, expected, "HTML") for recipient in recipients]
+        finally:
+            await app.stop()

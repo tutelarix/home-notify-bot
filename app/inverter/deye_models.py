@@ -7,10 +7,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
+BATTERY_SOC_REGISTERS = (10047, 10085)
+
 _REGISTER_MAX = 65535
 _SIGN_BIT = 32768
 _REGISTER_MODULUS = 65536
 _SOC_MAX_PERCENT = 100
+_BATTERY_SOC_SCALE = Decimal("0.1")
 _GRID_POWER_REGISTER = 169
 _LOAD_POWER_REGISTER = 178
 _BATTERY_VOLTAGE_REGISTER = 183
@@ -56,6 +59,9 @@ class Reading:
     grid_relay_connected: bool | None
     energy: EnergyCounters
     grid_frequency_hz: Decimal | None = None
+    battery_1_soc_percent: Decimal | None = None
+    battery_2_soc_percent: Decimal | None = None
+    post_observation_seconds: float = 0.0
 
     @property
     def grid_frequency_visible(self) -> bool | None:
@@ -77,12 +83,18 @@ class Reading:
         return None
 
 
-def decode_reading(registers: Mapping[int, int], *, observed_at: datetime) -> Reading:
+def decode_reading(
+    registers: Mapping[int, int],
+    *,
+    observed_at: datetime,
+    post_observation_seconds: float = 0.0,
+) -> Reading:
     """
-    Decode the required holding registers using the exact-model register map.
+    Decode required and optional holding registers using the exact-model map.
 
     :param registers: Zero-based register addresses and unsigned 16-bit values.
-    :param observed_at: Aware time when both blocks were successfully received.
+    :param observed_at: Aware time when the required blocks were received.
+    :param post_observation_seconds: Seconds from the required reads to the end of acquisition.
     :return: Immutable decoded measurement evidence.
     :raises ValueError: If required evidence is absent, invalid or undated.
     """
@@ -105,9 +117,17 @@ def decode_reading(registers: Mapping[int, int], *, observed_at: datetime) -> Re
         value = _raw(address)
         return value - _REGISTER_MODULUS if value >= _SIGN_BIT else value
 
+    def _battery_soc(address: int) -> Decimal | None:
+        raw = _unsigned(address)
+        if raw is None:
+            return None
+        percent = raw * _BATTERY_SOC_SCALE
+        return percent if percent <= _SOC_MAX_PERCENT else None
+
     soc = _raw(_BATTERY_SOC_REGISTER)
     relay = _unsigned(_GRID_RELAY_REGISTER)
     frequency = _unsigned(_GRID_FREQUENCY_REGISTER)
+    battery_1_soc, battery_2_soc = map(_battery_soc, BATTERY_SOC_REGISTERS)
     if soc > _SOC_MAX_PERCENT:
         raise ValueError("Invalid Deye SOC evidence.")
     return Reading(
@@ -125,6 +145,9 @@ def decode_reading(registers: Mapping[int, int], *, observed_at: datetime) -> Re
             battery_discharge_kwh=_raw(_DAILY_DISCHARGE_REGISTER) * _ENERGY_SCALE,
         ),
         grid_frequency_hz=None if frequency is None else frequency * _FREQUENCY_SCALE,
+        battery_1_soc_percent=battery_1_soc,
+        battery_2_soc_percent=battery_2_soc,
+        post_observation_seconds=post_observation_seconds,
     )
 
 
