@@ -128,6 +128,9 @@ Telegram transport.
 - Design existing and future components for independent use. Keep their clients,
   models, and domain logic importable and testable on their own so they can be
   packaged for other projects. YASNO and Deye are examples of this rule.
+- Decode and validate source data and apply domain rules in the owning component.
+  Expose typed results with unavailable values represented explicitly so the bot
+  can render them directly.
 - Keep dependencies pointing from the application to the reusable components.
   Connect components at the application boundary and pass configuration and
   services through explicit parameters or small interfaces. Keep Telegram and
