@@ -37,6 +37,15 @@ _SHUTDOWN_SECONDS = 5
 type _Notice = InverterNotice | ConsumptionNotice | ChargeCompleteNotice
 
 
+def _observation_is_fresh(
+    reading: Reading, *, now: datetime, elapsed_seconds: float
+) -> bool:
+    wall_age = (
+        now.astimezone(UTC) - reading.observed_at.astimezone(UTC)
+    ).total_seconds()
+    return elapsed_seconds < _FRESHNESS_SECONDS and 0 <= wall_age < _FRESHNESS_SECONDS
+
+
 class InverterMonitor:
     """
     Own one polling task and a current-run immutable snapshot.
@@ -102,19 +111,15 @@ class InverterMonitor:
         :return: One immutable snapshot; grid presence remains unverified.
         """
         reading = self._snapshot.reading
-        observation_age = (
-            (
-                self._clock().astimezone(UTC) - reading.observed_at.astimezone(UTC)
-            ).total_seconds()
-            if reading is not None
-            else None
-        )
         stale = (
             self._snapshot.failed
+            or reading is None
             or self._last_success is None
-            or self._monotonic() - self._last_success >= _FRESHNESS_SECONDS
-            or observation_age is None
-            or not 0 <= observation_age < _FRESHNESS_SECONDS
+            or not _observation_is_fresh(
+                reading,
+                now=self._clock(),
+                elapsed_seconds=self._monotonic() - self._last_success,
+            )
             or self._task is None
             or self._task.done()
         )
@@ -388,7 +393,13 @@ class InverterMonitor:
             battery_discharging=reading.battery_power_w > 0,
         )
         consumption_notices = self._consumption.observe(reading, elapsed=sample_at)
-        charge_notice = self._charge.observe(reading, elapsed=sample_at)
+        charge_notice = None
+        if _observation_is_fresh(
+            reading, now=checked_at, elapsed_seconds=reading.post_observation_seconds
+        ):
+            charge_notice = self._charge.observe(reading, elapsed=sample_at)
+        else:
+            self._charge.gap()
         self._last_success = sample_at
         self._snapshot = InverterSnapshot(
             reading,

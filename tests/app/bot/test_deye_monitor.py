@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from pymodbus.client import AsyncModbusTcpClient
+from pymodbus.pdu import ExceptionResponse, ModbusPDU
 from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
 from telegram.error import RetryAfter, TelegramError
 
@@ -864,5 +865,110 @@ async def test_monitor_accepts_client_with_a_different_monotonic_origin(
             resume.release()
             assert await asyncio.wait_for(sleeps.get(), 1) == 30
         await asyncio.wait_for(notified.wait(), 1)
+    finally:
+        await monitor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("soc_outcome", ["suspend", "short_delay", "unavailable"])
+async def test_charge_notice_requires_fresh_power_after_soc_read(
+    kyiv_zone: ZoneInfo, soc_outcome: str
+) -> None:
+    elapsed = 0.0
+    clock_offset = 0
+    charge_watts = 250
+    sleeps: asyncio.Queue[float] = asyncio.Queue()
+    resume_poll = asyncio.Semaphore(0)
+    soc_started = asyncio.Event()
+    resume_soc = asyncio.Event()
+    sent: asyncio.Queue[str] = asyncio.Queue()
+
+    def clock() -> datetime:
+        return _NOW + timedelta(seconds=elapsed + clock_offset)
+
+    async def sleep(delay: float) -> None:
+        sleeps.put_nowait(delay)
+        await resume_poll.acquire()
+
+    async def send(target: int, *, text: str, parse_mode: str) -> object:
+        sent.put_nowait(text)
+        return object()
+
+    async def read(address: int, *, count: int, device_id: int) -> ModbusPDU:
+        nonlocal elapsed
+        if address == 10047 and elapsed == 120:
+            if soc_outcome == "suspend":
+                soc_started.set()
+                await resume_soc.wait()
+            elif soc_outcome == "short_delay":
+                elapsed += 0.25
+            else:
+                return ExceptionResponse(3, 2)
+        values = {79: 5000, 190: -charge_watts % 65536, 194: 1, 10047: 956, 10085: 965}
+        return ReadHoldingRegistersResponse(
+            dev_id=device_id,
+            transaction_id=1,
+            registers=[
+                values.get(register, 0) for register in range(address, address + count)
+            ],
+        )
+
+    async def poll(at: float, watts: int) -> None:
+        nonlocal elapsed, charge_watts
+        elapsed, charge_watts = at, watts
+        resume_poll.release()
+        await asyncio.wait_for(sleeps.get(), 1)
+
+    transport = Mock(spec=AsyncModbusTcpClient, connected=True)
+    transport.read_holding_registers = read
+    config = DeyeConfig("inverter.example.invalid")
+    client = DeyeClient(
+        config.host,
+        port=config.port,
+        unit_id=config.unit_id,
+        client=transport,
+        clock=clock,
+        monotonic=lambda: elapsed,
+    )
+    monitor = InverterMonitor(
+        config,
+        client=client,
+        clock=clock,
+        monotonic=lambda: elapsed,
+        sleep=sleep,
+        send=send,
+        recipient_ids=(123,),
+        time_zone=kyiv_zone,
+    )
+    monitor.start()
+    try:
+        await asyncio.wait_for(sleeps.get(), 1)
+        for at, watts in ((30, 250), (60, 20), (90, 20)):
+            await poll(at, watts)
+        if soc_outcome == "suspend":
+            elapsed = 120
+            resume_poll.release()
+            await asyncio.wait_for(soc_started.wait(), 1)
+            # The wall clock includes sleep even when the monotonic clock does not.
+            clock_offset = 600
+            resume_soc.set()
+            await asyncio.wait_for(sleeps.get(), 1)
+            assert monitor.status.stale
+            for at in (150, 180, 210):
+                await poll(at, 20)
+            assert sent.empty()
+            for at, watts in ((240, 250), (270, 250), (300, 20), (330, 20), (360, 20)):
+                await poll(at, watts)
+        else:
+            await poll(120, 20)
+            assert not monitor.status.stale
+
+        message = await asyncio.wait_for(sent.get(), 1)
+        assert message.startswith(translate("inverter.charge_complete.title"))
+        if soc_outcome == "unavailable":
+            assert translate("inverter.charge_complete.soc_unavailable") in message
+            assert "96,5%" in message
+        await poll(390 if soc_outcome == "suspend" else 150, 20)
+        assert sent.empty()
     finally:
         await monitor.stop()
