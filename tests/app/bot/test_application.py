@@ -438,6 +438,103 @@ def test_optional_deye_monitor_receives_independent_settings(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("voltage_available", [True, False])
+async def test_inverter_shows_cached_grid_input_and_load_output(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch, voltage_available: bool
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from pymodbus.client import AsyncModbusTcpClient
+    from pymodbus.pdu import ExceptionResponse, ModbusPDU
+    from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.core.config import DeyeConfig
+    from app.inverter.deye_client import DeyeClient
+
+    _, calls, _ = bot_app
+    observed_at = datetime(2026, 11, 20, 18, 42, tzinfo=UTC)
+    elapsed = 0.0
+    sleeping = asyncio.Event()
+
+    def clock() -> datetime:
+        return observed_at + timedelta(seconds=elapsed)
+
+    async def sleep(delay: float) -> None:
+        assert delay == 30
+        sleeping.set()
+        await asyncio.Event().wait()
+
+    async def read(address: int, *, count: int, device_id: int) -> ModbusPDU:
+        if address == 150 and not voltage_available:
+            return ExceptionResponse(3, 2)
+        registers = {79: 5151, 150: 2280, 157: 2326, 178: 470, 190: 470, 192: 5000}
+        return ReadHoldingRegistersResponse(
+            dev_id=device_id,
+            transaction_id=1,
+            registers=[
+                registers.get(register, 0)
+                for register in range(address, address + count)
+            ],
+        )
+
+    transport = Mock(spec=AsyncModbusTcpClient, connected=True)
+    transport.read_holding_registers = AsyncMock(side_effect=read)
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            client = DeyeClient(
+                config.host,
+                port=config.port,
+                unit_id=config.unit_id,
+                client=transport,
+                clock=clock,
+                monotonic=lambda: elapsed,
+            )
+            super().__init__(
+                config,
+                client=client,
+                clock=clock,
+                monotonic=lambda: elapsed,
+                sleep=sleep,
+                **kwargs,
+            )
+
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            deye=DeyeConfig("inverter.example.invalid"),
+        )
+    )
+    grid_voltage = "228,0 В" if voltage_available else "—"
+    async with app:
+        await app.start()
+        try:
+            await asyncio.wait_for(sleeping.wait(), 1)
+            poll_reads = transport.read_holding_registers.await_count
+            assert poll_reads > 0
+            await app.process_update(make_update(app, "/inverter"))
+            elapsed = 36
+            await app.process_update(make_update(app, "/inverter"))
+            assert transport.read_holding_registers.await_count == poll_reads
+        finally:
+            await app.stop()
+
+    fresh, stale = (call["text"] for call in calls)
+    for text in (fresh, stale):
+        assert f"🔌 Мережа — {grid_voltage} · 51,51 Гц" in text.splitlines()
+        assert "🏠 Квартира — 232,6 В · 50,00 Гц" in text.splitlines()
+        assert translate("inverter.relay.disconnected") in text
+        assert translate("inverter.discharge").format(power="0,47") in text
+        assert translate("inverter.checked").format(time="20.11.2026 о 20:42") in text
+    assert translate("inverter.frequency.visible") in fresh
+    assert translate("inverter.stale") not in fresh
+    assert translate("inverter.stale") in stale
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("samples", "notices"),
     [

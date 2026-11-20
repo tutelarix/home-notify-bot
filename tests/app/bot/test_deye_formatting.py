@@ -55,6 +55,115 @@ def test_startup_has_no_fabricated_values(kyiv_zone: ZoneInfo) -> None:
     assert "0,00" not in text
 
 
+def test_inverter_distinguishes_zero_measurements_from_unavailable_values(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    registers = dict.fromkeys(
+        (70, 71, 76, 79, 84, 150, 169, 178, 183, 184, 190, 194), 0
+    )
+    reading = decode_reading(registers, observed_at=_NOW)
+    text = format_inverter(
+        InverterSnapshot(reading, _NOW, stale=False), time_zone=kyiv_zone
+    )
+
+    unavailable = translate("inverter.measurement.unavailable")
+    assert (
+        translate("inverter.grid_input").format(
+            voltage=translate("inverter.measurement.voltage").format(value="0,0"),
+            frequency=translate("inverter.measurement.frequency").format(value="0,00"),
+        )
+        in text.splitlines()
+    )
+    assert (
+        translate("inverter.load_output").format(
+            voltage=unavailable, frequency=unavailable
+        )
+        in text.splitlines()
+    )
+    assert translate("inverter.frequency.absent") in text.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("grid", "load", "expected_grid", "expected_load"),
+    [
+        pytest.param(
+            (2396, 0),
+            (2326, 5000),
+            "🔌 Мережа — — · —",
+            "🏠 Квартира — 232,6 В · 50,00 Гц",
+            id="grid-frequency-zero",
+        ),
+        pytest.param(
+            (2280, 5151),
+            (0, 5000),
+            "🔌 Мережа — 228,0 В · 51,51 Гц",
+            "🏠 Квартира — — · —",
+            id="load-voltage-zero",
+        ),
+        pytest.param(
+            (0, 5000),
+            (2326, 0),
+            "🔌 Мережа — — · —",
+            "🏠 Квартира — — · —",
+            id="both-pairs-conflict",
+        ),
+        pytest.param(
+            (0, 0),
+            (0, 0),
+            "🔌 Мережа — 0,0 В · 0,00 Гц",
+            "🏠 Квартира — 0,0 В · 0,00 Гц",
+            id="measured-zero-pairs",
+        ),
+        pytest.param(
+            (2280, 65535),
+            (2326, 5000),
+            "🔌 Мережа — 228,0 В · —",
+            "🏠 Квартира — 232,6 В · 50,00 Гц",
+            id="invalid-grid-frequency",
+        ),
+        pytest.param(
+            (65535, 5151),
+            (2326, 65535),
+            "🔌 Мережа — — · 51,51 Гц",
+            "🏠 Квартира — 232,6 В · —",
+            id="invalid-grid-voltage-and-load-frequency",
+        ),
+        pytest.param(
+            (2280, 5151),
+            (65535, 5000),
+            "🔌 Мережа — 228,0 В · 51,51 Гц",
+            "🏠 Квартира — — · 50,00 Гц",
+            id="invalid-load-voltage",
+        ),
+        pytest.param(
+            (2280, 60000),
+            (65000, 5000),
+            "🔌 Мережа — 228,0 В · —",
+            "🏠 Квартира — — · 50,00 Гц",
+            id="measurements-above-plausibility-limits",
+        ),
+    ],
+)
+def test_inverter_shows_consistent_ac_pairs_with_open_relay(
+    kyiv_zone: ZoneInfo,
+    grid: tuple[int, int],
+    load: tuple[int, int],
+    expected_grid: str,
+    expected_load: str,
+) -> None:
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+    registers[150], registers[79] = grid
+    registers[157], registers[192] = load
+    reading = decode_reading(registers, observed_at=_NOW)
+    text = format_inverter(
+        InverterSnapshot(reading, _NOW, stale=False), time_zone=kyiv_zone
+    )
+
+    lines = text.splitlines()
+    assert expected_grid in lines
+    assert expected_load in lines
+
+
 @pytest.mark.parametrize(
     ("frequency", "stale", "failed", "expected_key"),
     [

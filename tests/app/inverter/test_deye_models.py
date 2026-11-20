@@ -16,6 +16,7 @@ def test_reading_decodes_signed_powers_and_counter_scales() -> None:
             183: 5408,
             184: 85,
             190: 62970,
+            192: 4997,
             194: 1,
             10047: 956,
             10085: 965,
@@ -39,6 +40,7 @@ def test_reading_decodes_signed_powers_and_counter_scales() -> None:
     assert reading.battery_2_soc_percent == Decimal("96.5")
     assert reading.grid_relay_connected is True
     assert reading.grid_frequency_hz == Decimal("50.02")
+    assert reading.load_frequency_hz == Decimal("49.97")
     assert reading.grid_frequency_visible is True
     assert reading.energy.battery_charge_kwh == Decimal("2.0")
     assert reading.energy.battery_discharge_kwh == Decimal("1.7")
@@ -72,18 +74,74 @@ def test_individual_soc_is_independent_and_never_uses_aggregate(
 
 
 @pytest.mark.parametrize(
-    ("frequency", "visible"),
-    [(0, False), (4500, True), (5500, True), (4499, None), (5501, None), (65535, None)],
+    ("frequency", "expected_hz", "visible"),
+    [
+        (0, Decimal("0.00"), False),
+        (4500, Decimal("45.00"), True),
+        (5500, Decimal("55.00"), True),
+        (4499, Decimal("44.99"), None),
+        (5501, Decimal("55.01"), None),
+        (60000, None, None),
+        (65535, None, None),
+    ],
 )
 def test_frequency_classification_is_independent_of_invalid_relay(
-    frequency: int, visible: bool | None
+    frequency: int, expected_hz: Decimal | None, visible: bool | None
 ) -> None:
     registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
     registers[79] = frequency
     registers[194] = 2
     reading = decode_reading(registers, observed_at=_NOW)
+    assert reading.grid_frequency_hz == expected_hz
     assert reading.grid_frequency_visible is visible
     assert reading.grid_relay_connected is None
+
+
+def test_ac_measurements_omit_conflicting_pairs_without_losing_signal_evidence() -> (
+    None
+):
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+    registers.update({79: 0, 150: 2396, 157: 2326, 192: 5000})
+    reading = decode_reading(registers, observed_at=_NOW)
+
+    assert reading.grid_input.voltage_v is None
+    assert reading.grid_input.frequency_hz is None
+    assert reading.grid_voltage_v == Decimal("239.6")
+    assert reading.grid_frequency_visible is False
+    assert reading.load_output.voltage_v == Decimal("232.6")
+    assert reading.load_output.frequency_hz == Decimal("50.00")
+
+    registers.update({79: 65535, 150: 2280, 157: 0})
+    reading = decode_reading(registers, observed_at=_NOW)
+
+    assert reading.grid_input.voltage_v == Decimal("228.0")
+    assert reading.grid_input.frequency_hz is None
+    assert reading.load_output.voltage_v is None
+    assert reading.load_output.frequency_hz is None
+
+
+@pytest.mark.parametrize(
+    ("register", "field", "raw_limit", "measurement_limit"),
+    [
+        (79, "grid_frequency_hz", 10000, Decimal("100.00")),
+        (150, "grid_voltage_v", 5000, Decimal("500.0")),
+        (157, "load_voltage_v", 5000, Decimal("500.0")),
+        (192, "load_frequency_hz", 10000, Decimal("100.00")),
+    ],
+)
+def test_ac_register_value_respects_inclusive_measurement_limit(
+    register: int, field: str, raw_limit: int, measurement_limit: Decimal
+) -> None:
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+    for raw, expected in (
+        (0, Decimal(0)),
+        (raw_limit, measurement_limit),
+        (raw_limit + 1, None),
+        (65535, None),
+    ):
+        registers[register] = raw
+        reading = decode_reading(registers, observed_at=_NOW)
+        assert getattr(reading, field) == expected, raw
 
 
 @pytest.mark.parametrize(

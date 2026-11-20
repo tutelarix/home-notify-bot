@@ -8,6 +8,9 @@ from datetime import datetime
 from decimal import Decimal
 
 BATTERY_SOC_REGISTERS = (10047, 10085)
+_GRID_VOLTAGE_REGISTER = 150
+_LOAD_VOLTAGE_REGISTER = 157
+AC_VOLTAGE_REGISTERS = (_GRID_VOLTAGE_REGISTER, _LOAD_VOLTAGE_REGISTER)
 
 _REGISTER_MAX = 65535
 _SIGN_BIT = 32768
@@ -19,15 +22,19 @@ _LOAD_POWER_REGISTER = 178
 _BATTERY_VOLTAGE_REGISTER = 183
 _BATTERY_SOC_REGISTER = 184
 _BATTERY_POWER_REGISTER = 190
+_LOAD_FREQUENCY_REGISTER = 192
 _GRID_RELAY_REGISTER = 194
 _DAILY_CHARGE_REGISTER = 70
 _DAILY_DISCHARGE_REGISTER = 71
 _DAILY_IMPORT_REGISTER = 76
 _GRID_FREQUENCY_REGISTER = 79
 _DAILY_LOAD_REGISTER = 84
-_VOLTAGE_SCALE = Decimal("0.01")
+_BATTERY_VOLTAGE_SCALE = Decimal("0.01")
+_AC_VOLTAGE_SCALE = Decimal("0.1")
 _ENERGY_SCALE = Decimal("0.1")
 _FREQUENCY_SCALE = Decimal("0.01")
+_MAX_PLAUSIBLE_AC_VOLTAGE_V = 500
+_MAX_PLAUSIBLE_AC_FREQUENCY_HZ = 100
 _MIN_VISIBLE_GRID_FREQUENCY_HZ = 45
 _MAX_VISIBLE_GRID_FREQUENCY_HZ = 55
 
@@ -42,6 +49,28 @@ class EnergyCounters:
     grid_import_kwh: Decimal
     battery_charge_kwh: Decimal
     battery_discharge_kwh: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class ACMeasurement:
+    """
+    Hold AC voltage and frequency with unavailable values represented by None.
+    """
+
+    voltage_v: Decimal | None
+    frequency_hz: Decimal | None
+
+
+def _consistent_ac_measurement(
+    voltage: Decimal | None, frequency: Decimal | None
+) -> ACMeasurement:
+    if (
+        voltage is not None
+        and frequency is not None
+        and (voltage == 0) != (frequency == 0)
+    ):
+        return ACMeasurement(None, None)
+    return ACMeasurement(voltage, frequency)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +91,27 @@ class Reading:
     battery_1_soc_percent: Decimal | None = None
     battery_2_soc_percent: Decimal | None = None
     post_observation_seconds: float = 0.0
+    grid_voltage_v: Decimal | None = None
+    load_voltage_v: Decimal | None = None
+    load_frequency_hz: Decimal | None = None
+
+    @property
+    def grid_input(self) -> ACMeasurement:
+        """
+        Provide the grid input pair with contradictory readings omitted.
+
+        :return: Available grid input AC measurements.
+        """
+        return _consistent_ac_measurement(self.grid_voltage_v, self.grid_frequency_hz)
+
+    @property
+    def load_output(self) -> ACMeasurement:
+        """
+        Provide the LOAD output pair with contradictory readings omitted.
+
+        :return: Available LOAD output AC measurements.
+        """
+        return _consistent_ac_measurement(self.load_voltage_v, self.load_frequency_hz)
 
     @property
     def grid_frequency_visible(self) -> bool | None:
@@ -117,6 +167,13 @@ def decode_reading(
         value = _raw(address)
         return value - _REGISTER_MODULUS if value >= _SIGN_BIT else value
 
+    def _scaled_ac(address: int, scale: Decimal, maximum: int) -> Decimal | None:
+        value = _unsigned(address)
+        if value is None:
+            return None
+        measurement = value * scale
+        return measurement if measurement <= maximum else None
+
     def _battery_soc(address: int) -> Decimal | None:
         raw = _unsigned(address)
         if raw is None:
@@ -126,7 +183,6 @@ def decode_reading(
 
     soc = _raw(_BATTERY_SOC_REGISTER)
     relay = _unsigned(_GRID_RELAY_REGISTER)
-    frequency = _unsigned(_GRID_FREQUENCY_REGISTER)
     battery_1_soc, battery_2_soc = map(_battery_soc, BATTERY_SOC_REGISTERS)
     if soc > _SOC_MAX_PERCENT:
         raise ValueError("Invalid Deye SOC evidence.")
@@ -135,7 +191,7 @@ def decode_reading(
         grid_power_w=_signed(_GRID_POWER_REGISTER),
         load_power_w=_signed(_LOAD_POWER_REGISTER),
         battery_power_w=_signed(_BATTERY_POWER_REGISTER),
-        battery_voltage_v=_raw(_BATTERY_VOLTAGE_REGISTER) * _VOLTAGE_SCALE,
+        battery_voltage_v=_raw(_BATTERY_VOLTAGE_REGISTER) * _BATTERY_VOLTAGE_SCALE,
         battery_soc_percent=soc,
         grid_relay_connected=None if relay not in (0, 1) else bool(relay),
         energy=EnergyCounters(
@@ -144,10 +200,21 @@ def decode_reading(
             battery_charge_kwh=_raw(_DAILY_CHARGE_REGISTER) * _ENERGY_SCALE,
             battery_discharge_kwh=_raw(_DAILY_DISCHARGE_REGISTER) * _ENERGY_SCALE,
         ),
-        grid_frequency_hz=None if frequency is None else frequency * _FREQUENCY_SCALE,
+        grid_frequency_hz=_scaled_ac(
+            _GRID_FREQUENCY_REGISTER, _FREQUENCY_SCALE, _MAX_PLAUSIBLE_AC_FREQUENCY_HZ
+        ),
         battery_1_soc_percent=battery_1_soc,
         battery_2_soc_percent=battery_2_soc,
         post_observation_seconds=post_observation_seconds,
+        grid_voltage_v=_scaled_ac(
+            _GRID_VOLTAGE_REGISTER, _AC_VOLTAGE_SCALE, _MAX_PLAUSIBLE_AC_VOLTAGE_V
+        ),
+        load_voltage_v=_scaled_ac(
+            _LOAD_VOLTAGE_REGISTER, _AC_VOLTAGE_SCALE, _MAX_PLAUSIBLE_AC_VOLTAGE_V
+        ),
+        load_frequency_hz=_scaled_ac(
+            _LOAD_FREQUENCY_REGISTER, _FREQUENCY_SCALE, _MAX_PLAUSIBLE_AC_FREQUENCY_HZ
+        ),
     )
 
 

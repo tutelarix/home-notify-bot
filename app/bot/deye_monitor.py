@@ -343,13 +343,13 @@ class InverterMonitor:
             reading.observed_at.astimezone(UTC) - started_at
         ).total_seconds()
         cycle_seconds = finished - started
-        soc_seconds = reading.post_observation_seconds
+        post_observation_seconds = reading.post_observation_seconds
         if (
-            not 0 <= soc_seconds <= cycle_seconds <= _READ_BUDGET_SECONDS
+            not 0 <= post_observation_seconds <= cycle_seconds <= _READ_BUDGET_SECONDS
             or not 0 <= core_wall_seconds <= _READ_BUDGET_SECONDS
         ):
             raise DeyeReadError("Invalid or overdue Deye observation.")
-        return reading, checked_at, finished - soc_seconds
+        return reading, checked_at, finished - post_observation_seconds
 
     def _break_discontinuous_coverage(
         self, reading: Reading, started_at: datetime, sample_at: float

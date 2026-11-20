@@ -11,7 +11,7 @@ from app.i18n.messages import translate
 from app.inverter.deye_charge import ChargeCompleteNotice
 from app.inverter.deye_consumption import Channel
 from app.inverter.deye_history import DailyStatistics
-from app.inverter.deye_models import InverterSnapshot, Reading
+from app.inverter.deye_models import ACMeasurement, InverterSnapshot, Reading
 from app.inverter.deye_planner import InverterNotice
 from app.utils.duration import format_duration
 
@@ -30,6 +30,24 @@ def _power(watts: int, *, exact: bool = False) -> str:
 
 def _soc(reading: Reading, *, key: str = "inverter.soc") -> str:
     return translate(key).format(soc=escape(str(reading.battery_soc_percent)))
+
+
+def _ac_measurement(value: Decimal | None, *, decimals: int, key: str) -> str:
+    if value is None:
+        return translate("inverter.measurement.unavailable")
+    number = f"{value:.{decimals}f}".replace(".", ",")
+    return translate(key).format(value=escape(number))
+
+
+def _ac_line(key: str, measurement: ACMeasurement) -> str:
+    return translate(key).format(
+        voltage=_ac_measurement(
+            measurement.voltage_v, decimals=1, key="inverter.measurement.voltage"
+        ),
+        frequency=_ac_measurement(
+            measurement.frequency_hz, decimals=2, key="inverter.measurement.frequency"
+        ),
+    )
 
 
 def format_charge_complete_notice(notice: ChargeCompleteNotice) -> str:
@@ -230,6 +248,8 @@ def format_inverter(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
         case None:
             relay = translate("inverter.relay.unknown")
     lines.append(translate("inverter.relay").format(state=relay))
+    lines.append(_ac_line("inverter.grid_input", reading.grid_input))
+    lines.append(_ac_line("inverter.load_output", reading.load_output))
     lines.append(translate("inverter.load").format(power=_power(reading.load_power_w)))
     lines.append(translate("inverter.grid").format(power=_power(reading.grid_power_w)))
     lines.append(_soc(reading))

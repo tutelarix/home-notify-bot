@@ -19,6 +19,7 @@ _NOW = datetime(2026, 11, 17, 10, tzinfo=UTC)
 _HOST = "inverter.example.invalid"
 _PORT = 1502
 _UNIT_ID = 7
+_READ_ADDRESSES = (70, 169, 10047, 10085, 150, 157)
 
 
 def _transport() -> Mock:
@@ -50,15 +51,19 @@ def _transport() -> Mock:
             ReadHoldingRegistersResponse(
                 dev_id=_UNIT_ID, transaction_id=4, registers=[965]
             ),
+            ReadHoldingRegistersResponse(
+                dev_id=_UNIT_ID, transaction_id=5, registers=[2280]
+            ),
+            ReadHoldingRegistersResponse(
+                dev_id=_UNIT_ID, transaction_id=6, registers=[2326]
+            ),
         ]
     )
     return transport
 
 
 @pytest.mark.asyncio
-async def test_read_uses_holding_registers_for_core_measurement_and_individual_soc() -> (
-    None
-):
+async def test_read_uses_holding_registers_for_core_and_optional_values() -> None:
     transport = _transport()
     reader = DeyeClient(
         _HOST, port=_PORT, unit_id=_UNIT_ID, client=transport, clock=lambda: _NOW
@@ -70,12 +75,16 @@ async def test_read_uses_holding_registers_for_core_measurement_and_individual_s
     assert reading.grid_relay_connected is True
     assert reading.battery_1_soc_percent == Decimal("95.6")
     assert reading.battery_2_soc_percent == Decimal("96.5")
+    assert reading.grid_voltage_v == Decimal("228.0")
+    assert reading.load_voltage_v == Decimal("232.6")
     transport.read_holding_registers.assert_has_awaits(
         [
             call(70, count=15, device_id=_UNIT_ID),
             call(169, count=26, device_id=_UNIT_ID),
             call(10047, count=1, device_id=_UNIT_ID),
             call(10085, count=1, device_id=_UNIT_ID),
+            call(150, count=1, device_id=_UNIT_ID),
+            call(157, count=1, device_id=_UNIT_ID),
         ]
     )
     await reader.close()
@@ -95,7 +104,7 @@ async def test_optional_soc_read_failure_keeps_valid_core_and_other_soc(
     transport = _transport()
     responses: dict[int, ModbusPDU] = dict(
         zip(
-            (70, 169, 10047, 10085),
+            _READ_ADDRESSES,
             transport.read_holding_registers.side_effect,
             strict=True,
         )
@@ -127,7 +136,7 @@ async def test_optional_soc_read_failure_keeps_valid_core_and_other_soc(
     assert reading.battery_power_w == -2566
     assert reading.battery_1_soc_percent is None
     assert reading.battery_2_soc_percent == Decimal("96.5")
-    assert transport.read_holding_registers.await_count == 4
+    assert transport.read_holding_registers.await_count == len(_READ_ADDRESSES)
 
 
 @pytest.mark.asyncio
@@ -221,7 +230,7 @@ async def test_concurrent_reads_are_serialized() -> None:
         if len(addresses) == 1:
             entered.set()
             await release.wait()
-        response = responses[(70, 169, 10047, 10085).index(address)]
+        response = responses[_READ_ADDRESSES.index(address)]
         assert isinstance(response, ReadHoldingRegistersResponse)
         return response
 
@@ -233,7 +242,7 @@ async def test_concurrent_reads_are_serialized() -> None:
     release.set()
     try:
         await asyncio.gather(first, second)
-        assert addresses == [70, 169, 10047, 10085] * 2
+        assert addresses == list(_READ_ADDRESSES) * 2
     finally:
         await reader.close()
 
@@ -304,7 +313,7 @@ async def test_read_checks_the_raw_register_byte_count(
         else:
             assert (await reader.read()).observed_at == _NOW
         assert transport.write.call_count == (
-            2 if declared_delta or payload_delta else 4
+            2 if declared_delta or payload_delta else len(_READ_ADDRESSES)
         )
     finally:
         await reader.close()

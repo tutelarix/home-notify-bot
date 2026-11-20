@@ -85,7 +85,8 @@ updates, and inline callbacks are rejected.
   and battery charge, the next planned YASNO transition, and relevant source warnings.
 - `/power_schedule`: the detailed YASNO view for today and tomorrow, including
   intervals, durations, and the last source check.
-- `/inverter`: cached local Deye measurements, their timestamp and freshness.
+- `/inverter`: cached Deye measurements, including grid input and LOAD output
+  voltage and frequency, with the timestamp and freshness.
 - `/power_stats`: Deye counters and grid observations for the selected local date.
 - `/test`: a test notification per configured recipient, including the caller, followed by API-confirmed and unconfirmed/error counts. Arguments cannot add recipients.
 
@@ -380,7 +381,13 @@ signal unknown. Zero grid import does not determine either state.
 `/status` and `/inverter` show whether the inverter detects the grid using
 the latest fresh frequency reading. If the frequency is invalid, the latest
 read failed, or the reading is stale or missing, they show an unknown state.
-`/inverter` reports the relay connection separately.
+`/inverter` reports the relay connection separately. It also shows voltage and
+frequency on the grid input (registers 150 and 79) and the home LOAD output
+(registers 157 and 192), including when the relay is open. A dash marks an
+unavailable value, including readings above the software limits of 500 V and
+100 Hz. When both readings are available but only one is zero, the affected
+line shows two dashes. When both readings are zero, both zero values are shown.
+The displayed voltages and LOAD frequency do not determine grid state.
 
 Automatic notices require two matching readings per signal. The first confirmed state sets
 the baseline. Later notices show the time of the first matching reading during

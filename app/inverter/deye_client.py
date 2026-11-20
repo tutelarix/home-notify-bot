@@ -13,15 +13,21 @@ from pymodbus.exceptions import ModbusException
 from pymodbus.pdu import ModbusPDU
 from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
 
-from app.inverter.deye_models import BATTERY_SOC_REGISTERS, Reading, decode_reading
+from app.inverter.deye_models import (
+    AC_VOLTAGE_REGISTERS,
+    BATTERY_SOC_REGISTERS,
+    Reading,
+    decode_reading,
+)
 
 _READ_TIMEOUT_SECONDS = 5
-_SOC_READ_TIMEOUT_SECONDS = 0.5
+_OPTIONAL_READ_TIMEOUT_SECONDS = 0.5
 _READ_DEADLINE_RESERVE_SECONDS = 0.1
 _HOLDING_REGISTER_FUNCTION = 3
 _REGISTER_BYTES = 2
 _REGISTER_MAX = 65535
 _READ_BLOCKS = ((70, 15), (169, 26))
+_OPTIONAL_REGISTERS = BATTERY_SOC_REGISTERS + AC_VOLTAGE_REGISTERS
 
 
 class DeyeReadError(Exception):
@@ -118,16 +124,16 @@ class DeyeClient:
                         registers.update(enumerate(block, start=address))
                     observed_at = self._clock()
                     core_received_at = self._monotonic()
-                    for address in BATTERY_SOC_REGISTERS:
+                    for address in _OPTIONAL_REGISTERS:
                         now = loop.time()
-                        soc_deadline = min(
-                            now + _SOC_READ_TIMEOUT_SECONDS,
+                        optional_deadline = min(
+                            now + _OPTIONAL_READ_TIMEOUT_SECONDS,
                             deadline - _READ_DEADLINE_RESERVE_SECONDS,
                         )
-                        if not client.connected or soc_deadline <= now:
+                        if not client.connected or optional_deadline <= now:
                             break
                         try:
-                            async with asyncio.timeout_at(soc_deadline):
+                            async with asyncio.timeout_at(optional_deadline):
                                 (registers[address],) = await self._read_block(
                                     client, address, 1
                                 )
