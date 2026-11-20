@@ -10,6 +10,12 @@ from types import TracebackType
 from typing import Self
 
 from app.bot.delivery import DeliveryResult
+from app.schedules.yasno_history_schema import (
+    initialize_history_database,
+    record_notification_result,
+    reserve_notification,
+    write_history_marker,
+)
 
 
 class History:
@@ -27,13 +33,7 @@ class History:
         self._connection = sqlite3.connect(path, timeout=1)
         try:
             self._connection.execute("PRAGMA synchronous=FULL")
-            self._connection.execute(
-                "CREATE TABLE IF NOT EXISTS notifications (identity TEXT NOT NULL, recipient INTEGER NOT NULL, outcome TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(identity, recipient))"
-            )
-            self._connection.execute(
-                "CREATE TABLE IF NOT EXISTS markers (name TEXT PRIMARY KEY, value TEXT NOT NULL)"
-            )
-            self._connection.commit()
+            initialize_history_database(self._connection)
         except sqlite3.Error:
             self._connection.close()
             raise
@@ -51,17 +51,9 @@ class History:
         :raises sqlite3.Error: If the reservation cannot be committed.
         """
         with self._connection:
-            cursor = self._connection.execute(
-                "INSERT OR IGNORE INTO notifications(identity,recipient,outcome) VALUES(?,?,?)",
-                (identity, recipient, "unconfirmed"),
+            return reserve_notification(
+                self._connection, identity, recipient, covers=covers
             )
-            created = cursor.rowcount == 1
-            if created:
-                self._connection.executemany(
-                    "INSERT OR IGNORE INTO notifications(identity,recipient,outcome) VALUES(?,?,?)",
-                    [(covered, recipient, "unconfirmed") for covered in covers],
-                )
-        return created
 
     def finish(self, identity: str, recipient: int, result: DeliveryResult) -> None:
         """
@@ -73,9 +65,12 @@ class History:
         :raises sqlite3.Error: If the outcome cannot be committed.
         """
         with self._connection:
-            self._connection.execute(
-                "UPDATE notifications SET outcome=?, attempts=? WHERE identity=? AND recipient=?",
-                (result.status.value, result.attempts, identity, recipient),
+            record_notification_result(
+                self._connection,
+                identity,
+                recipient,
+                outcome=result.status.value,
+                attempts=result.attempts,
             )
 
     def outcome(self, identity: str, recipient: int) -> str | None:
@@ -115,10 +110,7 @@ class History:
         :raises sqlite3.Error: If storage cannot be written.
         """
         with self._connection:
-            self._connection.execute(
-                "INSERT INTO markers(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
-                (name, value),
-            )
+            write_history_marker(self._connection, name, value)
 
     def notification_identity(
         self,
@@ -140,10 +132,7 @@ class History:
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             if state_marker is not None:
-                self._connection.execute(
-                    "INSERT INTO markers(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
-                    state_marker,
-                )
+                write_history_marker(self._connection, *state_marker)
             old = self.marker(scope)
             if old is not None:
                 try:
@@ -155,9 +144,8 @@ class History:
                 if content == fingerprint and isinstance(identity, str):
                     return identity
             identity = uuid.uuid4().hex
-            self._connection.execute(
-                "INSERT INTO markers(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
-                (scope, json.dumps([fingerprint, identity])),
+            write_history_marker(
+                self._connection, scope, json.dumps([fingerprint, identity])
             )
         return identity
 

@@ -1,6 +1,11 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = []
+# dependencies = [
+#     "keyring>=25,<26",
+#     "platformdirs>=4,<5",
+#     "pyobjc-framework-Security>=12,<14; sys_platform == 'darwin'",
+#     "pywin32-ctypes>=0.2.3,<1; sys_platform == 'win32'",
+# ]
 # ///
 """
 Set up and start the accompanying bot version on macOS, Ubuntu, or Windows.
@@ -11,12 +16,67 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
+import sys
+import tempfile
 import warnings
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext, suppress
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app.core.config import (
+    ConfigError,
+    DeyeConfig,
+    YasnoConfig,
+    parse_telegram_user_ids,
+)
+from app.core.deployment_settings import (
+    CredentialStoreUnavailable,
+    DeploymentSettings,
+    delete_settings,
+    delete_token,
+    load_settings,
+    load_token,
+    save_settings,
+    save_token,
+    settings_lock,
+    settings_lock_path,
+    settings_path,
+    user_data_directory,
+)
+from app.schedules.yasno_history_schema import (
+    HistorySchemaError,
+    initialize_history_database,
+    validate_history_schema,
+)
 
 _ADDRESS_ERROR_EXIT_CODE = 2
 _RATE_LIMIT_EXIT_CODE = 4
+_HISTORY_FILENAME = "notification-history.sqlite"
+_INVALID_HISTORY_DATABASE = "Choose a valid SQLite history database or a new file."
+_UNWRITABLE_HISTORY_LOCATION = "Cannot write to the selected history location."
+_PRIVATE_DIRECTORY_MODE = 0o700
+_PRIVATE_FILE_MODE = 0o600
+_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
+_SETTINGS_CHANGED = "Settings changed in another session. Retry the action."
+_TOKEN_CHANGED = "The saved Telegram token changed. Retry Start."
+_TOKEN_AVAILABLE = "A saved Telegram token is now available. Retry Start."
+_DEYE_ENVIRONMENT_KEYS = ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID")
+_SETTINGS_MENU = (
+    "\nSettings\n\n"
+    "Telegram\n1) Replace Telegram token\n2) Edit allowed Telegram user IDs\n\n"
+    "YASNO\n3) Enable or disable YASNO\n4) Edit YASNO address\n\n"
+    "Deye\n5) Enable or disable Deye\n6) Edit Deye logger address\n\n"
+    "YASNO notification history\n7) Edit history path\n\n"
+    "Maintenance\n8) Forget Telegram token\n9) Reset settings\n\n"
+    "0) Back\n\nChoose an action: "
+)
 
 _LOGGER = logging.getLogger("home_notify_bot.deployment")
 _ENVIRONMENT_KEYS_TO_CLEAR = (
@@ -37,6 +97,14 @@ class _DeploymentError(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class _Deployment:
+    directory: Path
+    environment: dict[str, str] = field(repr=False)
+    uv: str
+    data_directory: Path
+
+
 def _read_token() -> str:
     while True:
         _LOGGER.info("Waiting for bot token input (hidden).")
@@ -54,7 +122,7 @@ def _read_token() -> str:
             )
         elif any(character.isspace() for character in token):
             _LOGGER.warning("Token must not contain whitespace. Enter it again.")
-        elif not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+        elif not _TOKEN_PATTERN.fullmatch(token):
             _LOGGER.warning(
                 "Invalid token format. Enter the complete BotFather token again."
             )
@@ -62,105 +130,384 @@ def _read_token() -> str:
             return token
 
 
-def _configure_deye(environment: dict[str, str]) -> None:
-    default_host = environment.get("DEYE_HOST", "").strip()
+def _read_deye(default_host: str = "") -> DeyeConfig | None:
     prompt = (
-        "Deye logger IP or hostname (Enter to accept configured address): "
+        "Deye logger IP or hostname (Enter to accept configured address, - to skip): "
         if default_host
         else "Deye logger IP or hostname (Enter to skip): "
     )
     host = input(prompt).strip() or default_host
-    if host:
-        environment["DEYE_HOST"] = host
-    else:
-        for key in ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID"):
-            environment.pop(key, None)
+    return DeyeConfig(host) if host and host != "-" else None
 
 
-def _start(directory: Path, environment: dict[str, str], uv: str) -> int:
-    _LOGGER.info("Installing runtime dependencies...")
-    subprocess.run(
-        [uv, "sync", "--locked", "--no-dev"], cwd=directory, env=environment, check=True
-    )
-    _LOGGER.info("Runtime dependencies are ready.")
-    token = _read_token()
+def _read_yasno_address(
+    deployment: _Deployment,
+    previous: YasnoConfig | None = None,
+) -> tuple[str, str]:
+    while True:
+        street = input(
+            "\nEnter the full street name in Ukrainian, including its prefix, "
+            "exactly as shown by YASNO.\n"
+            "Example: вул. Прикладна\n"
+            + ("Kyiv street (Enter to keep): " if previous else "Kyiv street: ")
+        ).strip()
+        house = input(
+            "House number (Enter to keep): " if previous else "House number: "
+        ).strip()
+        if previous is not None:
+            street = street or previous.street
+            house = house or previous.house
+            if (street, house) == (previous.street, previous.house):
+                return street, house
+        if not street or not house:
+            _LOGGER.warning("Street and house are required. Enter them again.")
+            continue
+        _LOGGER.info("Checking address with YASNO...")
+        checked = subprocess.run(
+            [
+                deployment.uv,
+                "run",
+                "--locked",
+                "--no-dev",
+                "python",
+                "-m",
+                "app.schedules.check_address",
+            ],
+            cwd=deployment.directory,
+            env=dict(deployment.environment, YASNO_STREET=street, YASNO_HOUSE=house),
+            check=False,
+        )
+        if checked.returncode == 0:
+            return street, house
+        if checked.returncode == _RATE_LIMIT_EXIT_CODE:
+            raise _DeploymentError("YASNO rate limit reached. Retry later.")
+        if checked.returncode == _ADDRESS_ERROR_EXIT_CODE:
+            _LOGGER.warning("Address was not found or is ambiguous.")
+        else:
+            _LOGGER.warning(
+                "YASNO address verification failed; this does not mean the address is absent."
+            )
+        if input("Enter the address again? [y/N]: ").strip().lower() != "y":
+            raise _DeploymentError("Address verification cancelled.")
+
+
+def _same_existing_file(path: Path, other: Path) -> bool:
+    try:
+        return path.samefile(other)
+    except FileNotFoundError:
+        return False
+
+
+def _history_file_status(
+    path: Path, data_directory: Path
+) -> tuple[Path, os.stat_result | None]:
+    if "\0" in str(path):
+        raise _DeploymentError("The history database path could not be resolved.")
+    try:
+        resolved = path.resolve()
+        directory = data_directory.resolve()
+        in_data_directory = resolved.parent == directory or _same_existing_file(
+            resolved.parent, directory
+        )
+        for reserved in (settings_path(directory), settings_lock_path(directory)):
+            if (
+                (
+                    in_data_directory
+                    and resolved.name.casefold() == reserved.name.casefold()
+                )
+                or resolved == reserved.resolve()
+                or _same_existing_file(resolved, reserved)
+            ):
+                raise _DeploymentError(
+                    "Choose a history file separate from the launcher settings and lock files."
+                )
+        try:
+            return resolved, resolved.stat()
+        except FileNotFoundError:
+            return resolved, None
+    except (OSError, RuntimeError):
+        raise _DeploymentError(
+            "The history database path could not be resolved."
+        ) from None
+
+
+@contextmanager
+def _temporary_history_file(path: Path) -> Iterator[None]:
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, _PRIVATE_FILE_MODE)
+    try:
+        original = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    try:
+        yield
+    finally:
+        with suppress(FileNotFoundError):
+            if not os.path.samestat(original, path.lstat()):
+                raise _DeploymentError(
+                    "The selected history file changed during validation."
+                )
+            path.unlink()
+
+
+def _read_history_path(default: Path, data_directory: Path) -> Path:
+    entered = input(
+        f"Notification history database [{default}] (Enter to use this path): "
+    ).strip()
+    path = Path(entered) if entered else default
+    if not path.is_absolute() or not path.name:
+        raise _DeploymentError("An absolute history file path is required.")
+    target, existing = _history_file_status(path, data_directory)
+    if existing is not None and S_ISDIR(existing.st_mode):
+        raise _DeploymentError("An absolute history file path is required.")
+    target_parent = target.parent
+    in_data_directory = target_parent == data_directory.resolve()
+    if not in_data_directory and not target_parent.is_dir():
+        raise _DeploymentError(
+            "The history file's parent directory must already exist."
+        )
+    if existing is not None and not S_ISREG(existing.st_mode):
+        raise _DeploymentError(_INVALID_HISTORY_DATABASE)
+
+    try:
+        if in_data_directory:
+            target_parent.mkdir(
+                mode=_PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True
+            )
+        # SQLite needs to be able to create journal files in this directory.
+        with tempfile.NamedTemporaryFile(dir=target_parent):
+            pass
+        if existing is not None:
+            with target.open("r+b"):
+                pass
+    except OSError:
+        raise _DeploymentError(_UNWRITABLE_HISTORY_LOCATION) from None
+
+    new_file = existing is None
+    try:
+        database_uri = target.as_uri()
+        if not database_uri.startswith("file:///"):
+            # Keep the UNC server in the path and leave the URI authority empty.
+            database_uri = f"file:////{database_uri.removeprefix('file://')}"
+        probe_file = _temporary_history_file(target) if new_file else nullcontext()
+        # A writable connection lets SQLite recover an interrupted transaction.
+        with (
+            probe_file,
+            closing(sqlite3.connect(f"{database_uri}?mode=rw", uri=True)) as database,
+        ):
+            if new_file:
+                initialize_history_database(database)
+            else:
+                if database.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                    raise _DeploymentError(_INVALID_HISTORY_DATABASE)
+                validate_history_schema(database)
+    except HistorySchemaError as error:
+        raise _DeploymentError(str(error)) from None
+    except OSError:
+        raise _DeploymentError(_UNWRITABLE_HISTORY_LOCATION) from None
+    except sqlite3.Error:
+        error_message = (
+            _UNWRITABLE_HISTORY_LOCATION if new_file else _INVALID_HISTORY_DATABASE
+        )
+        raise _DeploymentError(error_message) from None
+    return path
+
+
+def _read_recipients() -> tuple[int, ...]:
     _LOGGER.info("Waiting for allowed recipient IDs.")
     recipients = input("Allowed numeric Telegram user IDs (comma-separated): ").strip()
-    if not recipients:
-        raise _DeploymentError("Recipient IDs are required.")
-    runtime_environment = dict(
-        environment, TELEGRAM_BOT_TOKEN=token, ALLOWED_TELEGRAM_USER_IDS=recipients
-    )
+    return parse_telegram_user_ids(recipients)
+
+
+def _choose_enabled(prompt: str, *, default: bool) -> bool:
     while True:
-        choice = input("Enable YASNO schedules? [Y/n]: ").strip().lower()
-        if choice in ("", "y", "n"):
-            break
+        choice = input(prompt).strip().lower()
+        if not choice:
+            return default
+        if choice in ("y", "n"):
+            return choice == "y"
         _LOGGER.warning("Enter y, n, or press Enter.")
-    if choice == "n":
-        _LOGGER.info("YASNO schedules disabled.")
+
+
+def _setup(deployment: _Deployment) -> tuple[DeploymentSettings, str]:
+    token = _read_token()
+    recipients = _read_recipients()
+    address = None
+    if _choose_enabled("Enable YASNO schedules? [Y/n]: ", default=True):
+        address = _read_yasno_address(deployment)
     else:
-        while True:
-            street = input(
-                "\nEnter the full street name in Ukrainian, including its prefix, "
-                "exactly as shown by YASNO.\n"
-                "Example: вул. Прикладна\n"
-                "Kyiv street: "
-            ).strip()
-            house = input("House number: ").strip()
-            if not street or not house:
-                _LOGGER.warning("Street and house are required. Enter them again.")
-                continue
-            _LOGGER.info("Checking address with YASNO...")
-            checked = subprocess.run(
-                [
-                    uv,
-                    "run",
-                    "--locked",
-                    "--no-dev",
-                    "python",
-                    "-m",
-                    "app.schedules.check_address",
-                ],
-                cwd=directory,
-                env=dict(environment, YASNO_STREET=street, YASNO_HOUSE=house),
-                check=False,
-            )
-            if checked.returncode == 0:
-                break
-            if checked.returncode == _RATE_LIMIT_EXIT_CODE:
-                raise _DeploymentError(
-                    "YASNO rate limit reached. Retry deployment later."
-                )
-            if checked.returncode == _ADDRESS_ERROR_EXIT_CODE:
-                _LOGGER.warning("Address was not found or is ambiguous.")
-            else:
-                _LOGGER.warning(
-                    "YASNO address verification failed; this does not mean the address is absent."
-                )
-            if input("Enter the address again? [y/N]: ").strip().lower() != "y":
-                raise _DeploymentError(
-                    "Address verification cancelled. Bot was not started."
-                )
-        default_history = directory / "notification-history.sqlite"
-        history = input(
-            f"Notification history database [{default_history}] (Enter to use default): "
-        ).strip() or str(default_history)
-        if not street or not house or not Path(history).is_absolute():
-            raise _DeploymentError(
-                "Street, house and an absolute history file path are required."
-            )
-        runtime_environment.update(
-            YASNO_STREET=street, YASNO_HOUSE=house, NOTIFICATION_HISTORY_PATH=history
+        _LOGGER.info("YASNO schedules disabled.")
+    deye = _read_deye(deployment.environment.get("DEYE_HOST", "").strip())
+    yasno = None
+    if address is not None:
+        street, house = address
+        data_directory = deployment.data_directory
+        history = _read_history_path(data_directory / _HISTORY_FILENAME, data_directory)
+        yasno = YasnoConfig(street, house, history)
+    return DeploymentSettings(
+        recipients, yasno, deye, yasno is not None, deye is not None
+    ), token
+
+
+def _save_configured_token(
+    deployment: _Deployment, settings: DeploymentSettings, token: str
+) -> None:
+    save_token(deployment.data_directory, token)
+    if not settings.telegram_token_saved:
+        save_settings(
+            deployment.data_directory, replace(settings, telegram_token_saved=True)
         )
-    _configure_deye(runtime_environment)
-    _LOGGER.info(
-        "Launching bot. Waiting for Telegram startup. Logs: %s", directory / "logs"
+
+
+def _save_launch_token(
+    deployment: _Deployment,
+    settings: DeploymentSettings,
+    token: str,
+    *,
+    expected_saved_token: str | None,
+    allow_token_save: bool,
+) -> bool:
+    try:
+        if (
+            settings.telegram_token_saved
+            and load_token(deployment.data_directory) != expected_saved_token
+        ):
+            raise _DeploymentError(
+                _TOKEN_CHANGED if allow_token_save else _TOKEN_AVAILABLE
+            )
+        if allow_token_save:
+            _save_configured_token(deployment, settings, token)
+    except CredentialStoreUnavailable:
+        _LOGGER.warning(
+            "The system credential store is unavailable. Using the hidden token for this launch only."
+        )
+        return False
+    return allow_token_save
+
+
+@contextmanager
+def _unchanged_settings(
+    data_directory: Path, expected: DeploymentSettings | None
+) -> Iterator[None]:
+    with settings_lock(data_directory):
+        if load_settings(data_directory) != expected:
+            raise _DeploymentError(_SETTINGS_CHANGED)
+        yield
+
+
+def _start(deployment: _Deployment) -> int:
+    data_directory = deployment.data_directory
+    saved_settings = load_settings(data_directory)
+    if saved_settings and saved_settings.yasno_enabled and saved_settings.yasno:
+        _history_file_status(saved_settings.yasno.history_path, data_directory)
+    _LOGGER.info("Installing runtime dependencies...")
+    subprocess.run(
+        [deployment.uv, "sync", "--locked", "--no-dev"],
+        cwd=deployment.directory,
+        env=deployment.environment,
+        check=True,
     )
-    process = subprocess.Popen(
-        [uv, "run", "--locked", "--no-dev", "python", "-m", "app"],
-        cwd=directory,
+    _LOGGER.info("Runtime dependencies are ready.")
+    allow_token_save = True
+    saved_token = None
+    if saved_settings is None:
+        settings, token = _setup(deployment)
+    else:
+        settings = saved_settings
+        if settings.telegram_token_saved:
+            process = None
+            with _unchanged_settings(data_directory, saved_settings):
+                try:
+                    saved_token = load_token(data_directory)
+                except CredentialStoreUnavailable:
+                    _LOGGER.warning(
+                        "The system credential store is unavailable. Enter a hidden token for this launch only."
+                    )
+                    allow_token_save = False
+                else:
+                    if saved_token is not None and _TOKEN_PATTERN.fullmatch(
+                        saved_token
+                    ):
+                        process = _launch(
+                            deployment, settings, saved_token, token_saved=True
+                        )
+            if process is not None:
+                return _wait_for_exit(process)
+        token = _read_token()
+
+    with _unchanged_settings(data_directory, saved_settings):
+        first_setup = saved_settings is None
+        if first_setup:
+            # Persist the new settings before authorizing any saved credential.
+            save_settings(data_directory, settings)
+        token_saved = _save_launch_token(
+            deployment,
+            settings,
+            token,
+            expected_saved_token=saved_token,
+            allow_token_save=allow_token_save,
+        )
+        process = _launch(
+            deployment,
+            settings,
+            token,
+            token_saved=token_saved,
+            first_setup=first_setup,
+        )
+    return _wait_for_exit(process)
+
+
+def _launch(
+    deployment: _Deployment,
+    settings: DeploymentSettings,
+    token: str,
+    *,
+    token_saved: bool,
+    first_setup: bool = False,
+) -> subprocess.Popen[bytes]:
+    runtime_environment = dict(
+        deployment.environment,
+        TELEGRAM_BOT_TOKEN=token,
+        ALLOWED_TELEGRAM_USER_IDS=",".join(map(str, settings.recipients)),
+    )
+    yasno = settings.yasno if settings.yasno_enabled else None
+    deye = settings.deye if settings.deye_enabled else None
+    if yasno is not None:
+        runtime_environment.update(
+            YASNO_STREET=yasno.street,
+            YASNO_HOUSE=yasno.house,
+            NOTIFICATION_HISTORY_PATH=str(yasno.history_path),
+        )
+    if deye is not None:
+        runtime_environment["DEYE_HOST"] = deye.host
+    else:
+        for key in _DEYE_ENVIRONMENT_KEYS:
+            runtime_environment.pop(key, None)
+    _LOGGER.info(
+        "Telegram token: %s.", "configured" if token_saved else "this launch only"
+    )
+    _LOGGER.info(
+        "YASNO: %s. Deye: %s.",
+        "enabled" if yasno is not None else "disabled",
+        "enabled" if deye is not None else "disabled",
+    )
+    if yasno is not None and first_setup:
+        # The initial setup displays the chosen path as UI, outside diagnostics.
+        sys.stdout.write(f"YASNO history database {yasno.history_path}\n")
+        sys.stdout.flush()
+    elif yasno is not None:
+        _LOGGER.info("YASNO history configured.")
+    _LOGGER.info(
+        "Launching bot. Waiting for Telegram startup. Logs: %s",
+        deployment.directory / "logs",
+    )
+    return subprocess.Popen(
+        [deployment.uv, "run", "--locked", "--no-dev", "python", "-m", "app"],
+        cwd=deployment.directory,
         env=runtime_environment,
     )
+
+
+def _wait_for_exit(process: subprocess.Popen[bytes]) -> int:
     # The terminal delivers Ctrl+C to both processes. Wait for the bot to finish.
     while True:
         try:
@@ -173,6 +520,156 @@ def _start(directory: Path, environment: dict[str, str], uv: str) -> int:
             return code
         except KeyboardInterrupt:
             _LOGGER.info("Waiting for bot shutdown.")
+
+
+def _edit_settings(
+    deployment: _Deployment, settings: DeploymentSettings, action: str
+) -> DeploymentSettings:
+    yasno, deye = settings.yasno, settings.deye
+    match action:
+        case "2":
+            return replace(settings, recipients=_read_recipients())
+        case "3":
+            prompt = (
+                "Enable YASNO schedules? [Y/n]: "
+                if settings.yasno_enabled
+                else "Enable YASNO schedules? [y/N]: "
+            )
+            enabled = _choose_enabled(prompt, default=settings.yasno_enabled)
+            if enabled and yasno is None:
+                street, house = _read_yasno_address(deployment)
+                directory = deployment.data_directory
+                history = _read_history_path(directory / _HISTORY_FILENAME, directory)
+                yasno = YasnoConfig(street, house, history)
+            return replace(settings, yasno=yasno, yasno_enabled=enabled)
+        case "4":
+            if yasno is None:
+                raise _DeploymentError("Enable YASNO first to add an address.")
+            street, house = _read_yasno_address(deployment, previous=yasno)
+            return replace(settings, yasno=replace(yasno, street=street, house=house))
+        case "5":
+            prompt = (
+                "Enable Deye? [Y/n]: "
+                if settings.deye_enabled
+                else "Enable Deye? [y/N]: "
+            )
+            enabled = _choose_enabled(prompt, default=settings.deye_enabled)
+            if enabled and deye is None:
+                deye = _read_deye()
+            return replace(
+                settings, deye=deye, deye_enabled=enabled and deye is not None
+            )
+        case "6":
+            host = input("Deye logger IP or hostname (Enter to keep): ").strip()
+            return replace(settings, deye=DeyeConfig(host)) if host else settings
+        case "7":
+            if yasno is None:
+                raise _DeploymentError("Enable YASNO first to choose a history path.")
+            history = _read_history_path(yasno.history_path, deployment.data_directory)
+            return replace(settings, yasno=replace(yasno, history_path=history))
+        case _:
+            raise _DeploymentError("Unknown action.")
+
+
+def _forget_token(data_directory: Path) -> None:
+    try:
+        removed = delete_token(data_directory)
+    except CredentialStoreUnavailable:
+        _LOGGER.error(
+            "Telegram token could not be removed. Check the system credential store and retry Forget Telegram token."
+        )
+        return
+    if removed:
+        _LOGGER.info("Local Telegram token removed.")
+    else:
+        _LOGGER.info("Local Telegram token is already absent.")
+
+
+def _reset_settings(data_directory: Path) -> None:
+    unreadable = False
+    try:
+        settings = load_settings(data_directory)
+    except ConfigError:
+        settings = None
+        unreadable = True
+        _LOGGER.warning("The saved history path could not be read.")
+    history = (
+        f"Reset keeps the YASNO history database at {settings.yasno.history_path}."
+        if settings is not None and settings.yasno is not None
+        else "Reset keeps any YASNO history databases on disk."
+    )
+    if not _choose_enabled(
+        f"{history}\nRemove the saved settings and local Telegram token? [y/N]: ",
+        default=False,
+    ):
+        _LOGGER.info("Reset cancelled.")
+        return
+    with settings_lock(data_directory):
+        try:
+            current = load_settings(data_directory)
+        except ConfigError:
+            if not unreadable:
+                raise _DeploymentError(_SETTINGS_CHANGED) from None
+        else:
+            if unreadable or current != settings:
+                raise _DeploymentError(_SETTINGS_CHANGED)
+        try:
+            removed = delete_settings(data_directory)
+        except OSError:
+            _LOGGER.error(
+                "Settings file could not be removed. Check file permissions and retry Reset settings."
+            )
+        else:
+            _LOGGER.info(
+                "Settings file removed."
+                if removed
+                else "Settings file is already absent."
+            )
+        _forget_token(data_directory)
+
+
+def _settings(deployment: _Deployment) -> None:
+    while True:
+        action = input(_SETTINGS_MENU).strip()
+        if action == "0":
+            return
+        try:
+            if action == "8":
+                with settings_lock(deployment.data_directory):
+                    _forget_token(deployment.data_directory)
+                continue
+            if action == "9":
+                _reset_settings(deployment.data_directory)
+                continue
+            settings = load_settings(deployment.data_directory)
+            if settings is None:
+                raise _DeploymentError(
+                    "Select Start to complete the initial setup first."
+                )
+            if action == "1":
+                token = _read_token()
+                if _choose_enabled(
+                    "Replace the saved Telegram token? [y/N]: ", default=False
+                ):
+                    with _unchanged_settings(deployment.data_directory, settings):
+                        _save_configured_token(deployment, settings, token)
+                    _LOGGER.info("Telegram token saved.")
+                else:
+                    _LOGGER.info("Token replacement cancelled.")
+                continue
+            updated = _edit_settings(deployment, settings, action)
+            if updated != settings and _choose_enabled(
+                "Save this change? [y/N]: ", default=False
+            ):
+                with _unchanged_settings(deployment.data_directory, settings):
+                    save_settings(deployment.data_directory, updated)
+                _LOGGER.info("Settings saved.")
+            else:
+                _LOGGER.info("Settings unchanged.")
+        except (ConfigError, CredentialStoreUnavailable, _DeploymentError) as error:
+            _LOGGER.error("%s", error)
+        except OSError:
+            _LOGGER.error("Unable to access the settings file or selected path.")
 
 
 def main() -> int:
@@ -188,29 +685,33 @@ def main() -> int:
         if key not in _ENVIRONMENT_KEYS_TO_CLEAR
     }
     try:
-        action = input(
-            "\nDeployment\n\n1) Set up and start\n0) Exit\n\nChoose 0 or 1: "
-        ).strip()
-        if action == "0":
-            return 0
-        if action != "1":
-            raise _DeploymentError("Unknown action.")
-        _LOGGER.info("Checking project files and uv...")
-        uv = shutil.which("uv")
-        if not uv:
-            raise _DeploymentError("Install uv before running this script.")
-        # Bind setup to the version shipped with this script, not the shell's cwd.
-        directory = Path(__file__).resolve().parent.parent
-        if not all(
-            (directory / name).is_file()
-            for name in ("pyproject.toml", "uv.lock", "app/__main__.py")
-        ):
-            raise _DeploymentError(
-                "Required project files are missing. Use a complete checkout or archive."
-            )
-        _LOGGER.info("Project files and uv are ready.")
-        return _start(directory, environment, uv)
-    except _DeploymentError as error:
+        while True:
+            action = input(
+                "\nDeployment\n\n1) Start\n2) Settings\n0) Exit\n\nChoose an action: "
+            ).strip()
+            if action == "0":
+                return 0
+            if action not in ("1", "2"):
+                raise _DeploymentError("Unknown action.")
+            _LOGGER.info("Checking project files and uv...")
+            uv = shutil.which("uv")
+            if not uv:
+                raise _DeploymentError("Install uv before running this script.")
+            # Bind setup to the release containing the script.
+            directory = Path(__file__).resolve().parent.parent
+            if not all(
+                (directory / name).is_file()
+                for name in ("pyproject.toml", "uv.lock", "app/__main__.py")
+            ):
+                raise _DeploymentError(
+                    "Required project files are missing. Use a complete checkout or archive."
+                )
+            _LOGGER.info("Project files and uv are ready.")
+            deployment = _Deployment(directory, environment, uv, user_data_directory())
+            if action == "1":
+                return _start(deployment)
+            _settings(deployment)
+    except (_DeploymentError, ConfigError) as error:
         _LOGGER.error("%s", error)
     except subprocess.CalledProcessError as error:
         _LOGGER.error(

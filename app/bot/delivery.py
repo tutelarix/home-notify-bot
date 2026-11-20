@@ -21,9 +21,9 @@ from telegram.error import (
     TimedOut,
 )
 
+from app.core.delivery_limits import MAX_DELIVERY_ATTEMPTS
 from app.utils.logging import LOGGER_NAME
 
-_MAX_ATTEMPTS = 3
 _BACKOFF_SECONDS = (2, 5)
 _DELIVERY_TIMEOUT_SECONDS = 30
 _LOGGER = logging.getLogger(LOGGER_NAME)
@@ -105,7 +105,7 @@ async def deliver(
     rejected = False
     try:
         async with asyncio.timeout_at(deadline):
-            for attempt in range(_MAX_ATTEMPTS):
+            for attempt in range(MAX_DELIVERY_ATTEMPTS):
                 if loop.time() >= deadline:
                     category = "deadline"
                     break
@@ -161,7 +161,7 @@ async def deliver(
                     break
                 finally:
                     attempt_seconds = loop.time() - attempt_started
-                if attempts == _MAX_ATTEMPTS or delay >= deadline - loop.time():
+                if attempts == MAX_DELIVERY_ATTEMPTS or delay >= deadline - loop.time():
                     break
                 _LOGGER.warning(
                     "%s delivery retry scheduled "

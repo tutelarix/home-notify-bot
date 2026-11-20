@@ -285,14 +285,12 @@ and a crash after reservation may lose a message. History contains no schedule
 cache or bot token. If history is unavailable, schedule monitoring stops and
 commands remain available; consult logs. Telegram failure can prevent warnings.
 
-Deployment defaults to `notification-history.sqlite` in its own project root
-when Enter is pressed, even if launched from another working directory. A custom
-absolute path is optional in deployment; direct launches still require
-`NOTIFICATION_HISTORY_PATH`.
-
-When updating into a separate directory, reuse the previous database's absolute
-path or copy the database into the new project root while both processes are
-stopped. Reuse that history when returning to a compatible version. Keep history private; it contains recipient IDs.
+Deployment defaults to `notification-history.sqlite` in the user's permanent
+data directory. It saves the chosen absolute path and reuses it across release
+directories. To reuse or move a database from an older release, see
+[Manual deployment](deployment.md#move-a-database-out-of-an-old-release).
+Direct environment-based launches require `NOTIFICATION_HISTORY_PATH` when
+YASNO is configured. Keep history private because it contains recipient IDs.
 Deleting history removes deduplication. Do not run multiple instances.
 
 ## Exact YASNO address input

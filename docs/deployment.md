@@ -53,32 +53,31 @@ computers or set an external `UV_PROJECT_ENVIRONMENT`.
    ```
 
    This command is the same in macOS/Ubuntu terminals and Windows PowerShell.
-4. Select **1) Set up and start** (or **0) Exit**). The script installs runtime
-   dependencies using `uv sync --locked --no-dev`.
-5. Enter the token at the hidden prompt and the allowed numeric Telegram user
-   IDs separated by commas.
-6. Answer `Enable YASNO schedules? [Y/n]:`:
-   - **Enter** or **`y`** enables schedules. Enter the exact Kyiv street name and
-     house number. Then press Enter to keep notification history in
-     `notification-history.sqlite` in this project's root, or enter an absolute
-     database path with an existing writable parent directory.
-   - **`n`** starts without YASNO. No address or history path is requested.
-     Check `/status` for the configured sources. `/start` and `/test` remain available.
-7. Enter the logger address or skip Deye at the [Deye prompt](#local-deye-setup).
+4. Select **1) Start**. The script installs runtime dependencies using
+   `uv sync --locked --no-dev`. On first setup it asks for the following:
+   1. Enter the Telegram token at the hidden prompt and enter allowed numeric
+      Telegram user IDs separated by commas.
+   2. At `Enable YASNO schedules? [Y/n]:`, press Enter or enter `y` to provide
+      the exact Kyiv street name and house number. Enter `n` to skip YASNO.
+   3. Enter a Deye logger IP address or hostname, or skip Deye at the
+      [Deye prompt](#local-deye-setup).
+   4. If YASNO is enabled, press Enter to accept the proposed absolute path to
+      `notification-history.sqlite` in the [user data directory](#saved-data).
+      To reuse an existing database, enter its absolute file path. A custom path
+      outside the user data directory requires an existing writable parent.
+   5. Review the summary of the enabled integrations, whether the token is
+      configured, and the selected history path when YASNO is enabled. The bot
+      starts after the summary.
 
-The script then starts `uv run --locked --no-dev python -m app`.
+The script uses the dependencies and code shipped in its own release directory,
+including when launched by absolute path from another working directory. It
+starts `uv run --locked --no-dev python -m app` in that directory. The selected
+settings are stored separately so future releases can share them.
 
-The script always operates in its own project directory, even if launched by
-absolute path from another directory. No `.git` directory is required. It does
-not select a destination, edit source files, or save installation state.
-Development tools are excluded and `uv.lock` is preserved. If installation or
-input fails, correct the cause and run the same script again.
-
-Tokens and IDs are requested on every launch, without reusing inherited Telegram
-configuration. They are not saved; `.env` is not loaded automatically. The token
-is passed only in the bot process environment, not as a command argument. Hidden
-entry requires an interactive terminal; the script stops if it cannot hide input.
-The script validates token input and reports errors.
+The script validates the token format and requires an interactive terminal for
+hidden entry. It supplies the token in the bot launch environment, outside the
+command arguments and settings file. The launcher uses the user's saved
+configuration and does not load `.env` automatically.
 
 On Windows, if Ctrl+V introduces a control character at the hidden prompt, use
 right-click or the terminal's Paste menu instead. Do not paste the token into
@@ -96,6 +95,81 @@ Logs are in that version's `logs/`; see [Operational logs](usage.md#operational-
 Check `/status` and `/test` manually after launch. Each recipient must first open
 a private chat with the bot and send `/start`.
 
+## Saved data
+
+The stable application identifier is `home-notify-bot`, even if the release
+directory, repository, or Telegram bot is renamed. The data directory contains
+`settings.json` and, by default, `notification-history.sqlite` when YASNO is
+enabled. `settings.json` contains the selected Telegram recipient IDs, YASNO and
+Deye enable switches, the YASNO address, the absolute history path, and the Deye
+host. Keep the settings file and history database private.
+
+| Platform | Default data directory | Telegram credential store |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/home-notify-bot` | Keychain |
+| Windows | `%LOCALAPPDATA%\home-notify-bot` | Credential Manager |
+| Linux | `$XDG_DATA_HOME/home-notify-bot` or `~/.local/share/home-notify-bot` | Secret Service |
+
+Each user data directory has its own credential entry. macOS and Linux use
+the service `home-notify-bot` with an account beginning with
+`telegram-bot-token:`. Windows uses a target beginning with `home-notify-bot:`.
+On Linux, separate `XDG_DATA_HOME` directories have separate tokens. Moving or
+renaming the release directory keeps the same settings and token.
+
+If the store is locked or unavailable, enter a token at the hidden prompt for
+that launch. Linux requires a running, accessible Secret Service session to save
+the token.
+
+## Repeat launch and settings
+
+Choose **Start** to use the saved recipient IDs, integrations, token, and history
+path. When the token is missing, `Start` asks only for the token. When no settings
+file exists, `Start` opens the first-time setup. On a repeat launch, the terminal
+reports whether YASNO history is configured.
+
+If first setup could save the settings but could not save the token, the next
+`Start` asks only for the token again. Upgrading from a launcher that used a
+single shared credential also requires one fresh token entry. If settings
+change in another terminal while you are entering the token, retry **Start**
+to use the latest settings.
+If another terminal saves a token while **Start** is waiting for hidden entry,
+or a saved token becomes accessible after unlocking the credential store, the
+launcher keeps the saved token and asks you to retry **Start**.
+
+After first setup, choose **Settings** to change a single value. The menu follows
+the setup order:
+
+- **Telegram**: Replace the token through hidden entry, or edit recipient IDs.
+  Use one launcher session at a time when replacing the token.
+- **YASNO**: Toggle schedules or edit the address. When editing the address,
+  Enter keeps the existing value for that field.
+- **Deye**: Toggle the integration or edit the logger address.
+- **YASNO notification history**: Edit its absolute file path. Enter keeps the
+  current path. The launcher checks that the location is writable and that an
+  existing SQLite database uses a compatible history schema and can reserve
+  notifications for distinct recipients, record delivery results, and write
+  schedule markers. The launcher rolls back its test writes. SQLite may also
+  recover a transaction interrupted by a crash. The launcher reports validation
+  failures and keeps the previous path. You can choose a new filename or an empty
+  writable database. For a new filename, the launcher initializes and removes a
+  temporary database before saving the path.
+  The bot initializes these databases with schema version 1 and uses compatible
+  unversioned databases in place. If an older release was interrupted after
+  creating the first history table, the bot creates the missing table when it
+  opens the database. For a symbolic link, the location of the target must be writable.
+  Choose a path separate from the launcher's settings and lock files.
+
+Confirm the selected change to save it. Cancelling preserves the previous
+settings. Disabling an integration preserves any details already saved for it.
+
+In **Maintenance**, choose **Forget Telegram token** to remove the local token
+and keep the saved settings and history. **Reset settings** shows the known history
+path and asks for confirmation before removing the settings file and local token.
+The reset keeps the history database on disk. If an operation fails, the menu
+reports which action to retry. Retrying accepts an already absent file or token.
+Removing a local token entry leaves the token active in Telegram. To revoke it,
+use BotFather.
+
 ### Local Deye setup
 
 Run `uv run --no-project scripts/deploy.py` from the project directory in the
@@ -105,33 +179,79 @@ asks for the Deye logger's local address, including when YASNO was skipped.
 - At `Deye logger IP or hostname (Enter to skip):`, enter the logger's IP address
   or hostname to enable Deye, or press Enter to skip it.
 - If your terminal already has `DEYE_HOST` set, the prompt offers to use the
-  configured address. Press Enter to accept it or type a replacement. Unset
-  `DEYE_HOST` before launching the script if you want to skip Deye.
+  configured address during first setup. Press Enter to accept it, type a
+  replacement, or enter `-` to skip Deye.
 
-The selected address applies to the current launch. The bot uses its standard
+The saved Deye choice takes precedence on later starts. The bot uses its standard
 port and unit ID unless `DEYE_PORT` or `DEYE_UNIT_ID` is already set in the terminal.
-See [Local Deye measurements](usage.md#local-deye-measurements) for details.
+Deye statistics start fresh with each process. See
+[Local Deye measurements](usage.md#local-deye-measurements) for details.
 
 ## Update to a newer version
 
 1. Stop the old process with Ctrl+C and wait for exit.
 2. Obtain the new tagged version in a separate directory using the same archive
    or clone procedure. Keep the old directory for a possible return.
-3. Run the new version's own `scripts/deploy.py` and choose **1) Set up and start**.
-4. Enter the token and recipient IDs again, then answer
-   `Enable YASNO schedules? [Y/n]:` again. Enter or `y` enables schedules and
-   requests the address and history path; `n` skips both and starts without YASNO.
-5. When enabling YASNO, preserve history across version directories by entering
-   the previous database's absolute path, or copy it into the new project's root
-   as `notification-history.sqlite` while both processes are stopped and accept
-   the default. Disabling YASNO does not clear that database.
-6. Answer the [Deye prompt](#local-deye-setup) to choose the logger address for
-   this launch or skip Deye. After startup, check the logs, `/status`, and `/test`.
+3. Run the new version's `scripts/deploy.py` and choose **Start**. It reuses the
+   token, settings, and exact YASNO history path for the same OS user. When
+   upgrading from a release without saved settings, complete first setup and
+   select the existing history file if you want to continue using it.
+4. After startup, check the logs, `/status`, and `/test`.
 
-To return to the previous version, stop the new process and run the script from
-the preserved old directory. It synchronizes that version's dependencies before
-starting. Downloads may be needed. Logs remain in their respective directories;
-no files, environments, or secrets are automatically copied between versions.
+To return to a previous release, stop the new process and use the previous
+release's script. A version with persistent setup uses the same settings. If an
+older version asks for configuration, enter the desired absolute history path.
+Each release uses its own `.venv` and `logs/`.
+
+### Move a database out of an old release
+
+1. Stop the bot and wait for its process to exit. Find the old
+   `notification-history.sqlite` or the custom file you used in that version.
+2. Prepare the [user data directory](#saved-data) under your own account. On macOS
+   and Linux, run `umask 077` before creating the directory or copying the database.
+   Set the app data directory's permissions to `0700` with `chmod 700` before
+   copying, including when the directory already exists. On Windows, use your
+   account's private app data directory.
+3. Copy the old database to an unused filename in that directory, for example
+   `migrated-history.sqlite`. Keep the original as a backup. If SQLite sidecar
+   files are present after shutdown, create a SQLite backup of the database before
+   moving it. On macOS and Linux, set `chmod 600` on the resulting file and verify
+   the directory and file permissions with `ls -ld` and `ls -l` before starting.
+4. On first setup enter the new absolute path. With saved settings, choose
+   **Settings → Edit history path** and confirm the new path.
+5. Start the bot and verify YASNO works with the copied database. Rename or remove
+   the old release directory after confirming the saved path points to the new copy.
+
+## Manual cleanup
+
+Before removing the last release, **Settings → Reset settings** removes the
+saved configuration and local credential. After removing the program, use
+Keychain Access on macOS, Credential Manager on Windows, or the Secret Service
+keyring manager on Linux to remove the [credential for this data directory](#saved-data).
+Use **Forget Telegram token** before uninstalling if you need to distinguish
+between multiple data directories sharing a credential store. Older launchers
+may have left a shared entry for service `home-notify-bot` and account
+`telegram-bot-token`. On Windows, check for the old targets `home-notify-bot`
+and `telegram-bot-token@home-notify-bot`. Delete `settings.json` and
+`settings.lock` separately from the [user data directory](#saved-data) after
+all launchers have stopped.
+
+To discard notification history as well, stop the bot and delete the exact SQLite
+file you selected during setup, along with any matching SQLite sidecar files.
+Record the path before resetting settings, especially if you chose a custom
+location. Deleting history removes deduplication for earlier notifications.
+
+## Manual credential-store check
+
+On both macOS and Windows, use a separate test OS account and a test bot token
+from BotFather. Run first setup and stop the bot after it connects. Find the
+[credential entry](#saved-data) in Keychain Access or under Windows Credentials
+in Credential Manager. Start a second copy of the release from another directory and confirm
+the token prompt is skipped. Replace the token with another test token and verify
+that the next start connects as the replacement bot. On Windows, check that the
+credential store contains one entry for the test data directory. Then choose
+**Forget Telegram token** and confirm the next `Start` asks only for the test token.
+Use **Reset settings** to clean up.
 
 The script runs the bot in the foreground and does not configure autostart.
 CI checks code, not home-PC deployment or Telegram delivery; verify those on the
@@ -162,7 +282,8 @@ YASNO_HOUSE=1
 
 Enter the full street name, including `вул.`, exactly as YASNO names it.
 Deployment verifies street, house and current group with the shared YASNO client
-before starting the bot. It does not require a published schedule for this check.
+on first setup or when editing the address. It does not require a published
+schedule for this check.
 Missing or ambiguous addresses allow another entry or cancellation. Network and
 source errors are reported separately; they do not prove an address is absent.
 Rate limiting stops verification; retry deployment later. The check receives no

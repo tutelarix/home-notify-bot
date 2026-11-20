@@ -4,21 +4,31 @@ Test setup and startup through the deployment script's public entry point.
 
 import getpass
 import importlib.util
+import json
 import logging
+import multiprocessing
+import os
 import shutil
+import sqlite3
 import subprocess
+import sys
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from types import ModuleType
+from typing import IO, Any
 from unittest.mock import Mock
 
 import pytest
 
+from app.bot.yasno_history import History
 from app.core.config import load_config
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts/deploy.py"
 _TOKEN = "123456:FICTIONAL_DEPLOY_TOKEN"
 _IDS = "111111111,222222222"
+_TOKEN_SERVICE = "home-notify-bot"
+_TOKEN_ACCOUNT = "telegram-bot-token"
 _Deployment = tuple[ModuleType, Path, Mock, Mock, Mock]
 
 
@@ -34,9 +44,125 @@ def _enter(monkeypatch: pytest.MonkeyPatch, *answers: str) -> Mock:
     return reader
 
 
+def _stored_token_identity(backend: Mock) -> tuple[str, str]:
+    service, account, _ = backend.set_password.call_args.args
+    return str(service), str(account)
+
+
+def _load_release(project: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "deployment_under_test", project / "scripts/deploy.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def settings_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Mock, Mock]:
+    directory = tmp_path / "User data" / "home-notify-bot"
+    user_data_dir = Mock(return_value=str(directory))
+    platformdirs = ModuleType("platformdirs")
+    platformdirs.__dict__["user_data_dir"] = user_data_dir
+    monkeypatch.setitem(sys.modules, "platformdirs", platformdirs)
+
+    credentials: dict[tuple[str, str], str] = {}
+
+    def _store(service: str, username: str, token: str) -> None:
+        credentials[service, username] = token
+
+    def _delete(service: str, username: str) -> None:
+        del credentials[service, username]
+
+    backend = Mock()
+    backend.get_password.side_effect = lambda service, username: credentials.get(
+        (service, username)
+    )
+    backend.set_password.side_effect = _store
+    backend.delete_password.side_effect = _delete
+    for module_name, class_name in (
+        ("keyring.backends.macOS", "Keyring"),
+        ("keyring.backends.Windows", "WinVaultKeyring"),
+        ("keyring.backends.SecretService", "Keyring"),
+    ):
+        module = ModuleType(module_name)
+        setattr(module, class_name, Mock(return_value=backend))
+        monkeypatch.setitem(sys.modules, module_name, module)
+
+    def _update_keychain(query: dict[str, str], attributes: dict[str, bytes]) -> int:
+        key = query["service"], query["account"]
+        if key not in credentials:
+            return -25300
+        backend.set_password(*key, attributes["value"].decode())
+        return 0
+
+    def _add_keychain(
+        attributes: dict[str, str | bytes], _result: None
+    ) -> tuple[int, None]:
+        value = attributes["value"]
+        assert isinstance(value, bytes)
+        backend.set_password(
+            attributes["service"], attributes["account"], value.decode()
+        )
+        return 0, None
+
+    security = ModuleType("Security")
+    security.__dict__.update(
+        kSecClass="class",
+        kSecClassGenericPassword="generic-password",
+        kSecAttrService="service",
+        kSecAttrAccount="account",
+        kSecValueData="value",
+        errSecSuccess=0,
+        errSecItemNotFound=-25300,
+        SecItemUpdate=Mock(side_effect=_update_keychain),
+        SecItemAdd=Mock(side_effect=_add_keychain),
+    )
+    monkeypatch.setitem(sys.modules, "Security", security)
+
+    class _CredentialNotFound(OSError):
+        winerror = 1168
+
+    def _read_windows_credential(TargetName: str, Type: int) -> dict[str, str | bytes]:
+        token = backend.get_password(TargetName, _TOKEN_ACCOUNT)
+        if token is None:
+            raise _CredentialNotFound
+        return {"UserName": _TOKEN_ACCOUNT, "CredentialBlob": token.encode("utf-16-le")}
+
+    def _write_windows_credential(credential: dict[str, str | int], flags: int) -> None:
+        backend.set_password(
+            credential["TargetName"],
+            credential["UserName"],
+            credential["CredentialBlob"],
+        )
+
+    def _delete_windows_credential(TargetName: str, Type: int) -> None:
+        backend.delete_password(TargetName, _TOKEN_ACCOUNT)
+
+    win32cred = ModuleType("win32ctypes.pywin32.win32cred")
+    win32cred.__dict__.update(
+        CRED_TYPE_GENERIC=1,
+        CRED_PERSIST_LOCAL_MACHINE=2,
+        CredRead=Mock(side_effect=_read_windows_credential),
+        CredWrite=Mock(side_effect=_write_windows_credential),
+        CredDelete=Mock(side_effect=_delete_windows_credential),
+    )
+    pywintypes = ModuleType("win32ctypes.pywin32.pywintypes")
+    pywintypes.__dict__["error"] = _CredentialNotFound
+    for module in (win32cred, pywintypes):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    return directory, user_data_dir, backend
+
+
 @pytest.fixture
 def deployment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    settings_backend: tuple[Path, Mock, Mock],
 ) -> Iterator[_Deployment]:
     """
     Load an unpacked project with mocked input and external processes.
@@ -50,10 +176,7 @@ def deployment(
     shutil.copyfile(_SCRIPT, script)
     for filename in ("pyproject.toml", "uv.lock", "app/__main__.py"):
         (project / filename).write_text("# Fictional project file\n")
-    spec = importlib.util.spec_from_file_location("deployment_under_test", script)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = _load_release(project)
 
     installer = Mock(return_value=subprocess.CompletedProcess([], 0))
     process = Mock()
@@ -66,7 +189,7 @@ def deployment(
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/fictional/external/environment")
     monkeypatch.setenv("VIRTUAL_ENV", "/fictional/active/environment")
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "INHERITED_MUST_NOT_BE_USED")
-    for key in ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID"):
+    for key in ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID", "TIME_ZONE"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.chdir(tmp_path)
 
@@ -82,6 +205,7 @@ def deployment(
 
 def test_setup_and_repeated_start_from_another_directory_without_git(
     deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -89,18 +213,13 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
     local = project / ".env.local"
     local.write_text("fictional local configuration\n")
     before = {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
-    for host in ("logger.example.invalid", ""):
-        _enter(
-            monkeypatch,
-            "1",
-            _IDS,
-            "Fictional Street",
-            "7",
-            "",
-            host,
-        )
-        assert module.main() == 0
-    assert installer.call_count == 4
+    _enter(
+        monkeypatch, "1", _IDS, "Fictional Street", "7", "logger.example.invalid", ""
+    )
+    assert module.main() == 0
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    assert installer.call_count == 3
     assert process.wait.call_count == 2
     assert installer.call_args_list[0].args[0] == ["uv", "sync", "--locked", "--no-dev"]
     assert installer.call_args_list[0].kwargs["cwd"] == project
@@ -120,7 +239,7 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
     ]
     assert launch.kwargs["cwd"] == project
     assert launch.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
-        project / "notification-history.sqlite"
+        settings_backend[0] / "notification-history.sqlite"
     )
     assert launch.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == _TOKEN
     assert launch.kwargs["env"]["ALLOWED_TELEGRAM_USER_IDS"] == _IDS
@@ -128,10 +247,1292 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
         launcher.call_args_list[0].kwargs["env"]["DEYE_HOST"]
         == "logger.example.invalid"
     )
-    assert "DEYE_HOST" not in launch.kwargs["env"]
+    assert launch.kwargs["env"]["DEYE_HOST"] == "logger.example.invalid"
     assert not (project / ".git").exists()
     assert before == {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
     assert _TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "yasno_enabled,deye_enabled",
+    [(True, True), (True, False), (False, True), (False, False)],
+)
+def test_first_setup_prompts_in_order(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    yasno_enabled: bool,
+    deye_enabled: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    deye_host = "logger.example.invalid" if deye_enabled else ""
+    address = ["y", "Fictional Street", "7"] if yasno_enabled else ["n"]
+    answers = iter(["1", _IDS, *address, deye_host, *([""] if yasno_enabled else [])])
+    prompts = Mock()
+    reader = Mock(side_effect=lambda prompt: next(answers))
+    hidden = Mock(return_value=_TOKEN)
+    prompts.attach_mock(reader, "input")
+    prompts.attach_mock(hidden, "hidden")
+    monkeypatch.setattr("builtins.input", reader)
+    monkeypatch.setattr("getpass.getpass", hidden)
+
+    assert module.main() == 0
+
+    calls = [(call[0], call.args[0]) for call in prompts.mock_calls]
+    assert [method for method, _ in calls[:3]] == ["input", "hidden", "input"]
+    assert calls[2][1].startswith("Allowed numeric Telegram user IDs")
+    assert calls[3][1] == "Enable YASNO schedules? [Y/n]: "
+    if yasno_enabled:
+        assert calls[4][1].endswith("Kyiv street: ")
+        assert calls[5][1] == "House number: "
+    deye_prompt = 6 if yasno_enabled else 4
+    assert calls[deye_prompt][1].startswith("Deye logger IP or hostname")
+    if yasno_enabled:
+        assert calls[deye_prompt + 1][1].startswith("Notification history database")
+        assert (
+            str(directory / "notification-history.sqlite") in calls[deye_prompt + 1][1]
+        )
+    assert len(calls) == deye_prompt + (2 if yasno_enabled else 1)
+    config = load_config(launcher.call_args.kwargs["env"])
+    assert (config.yasno is not None) is yasno_enabled
+    assert (config.deye is not None) is deye_enabled
+    assert f"YASNO: {'enabled' if yasno_enabled else 'disabled'}." in caplog.text
+    assert "Telegram token: configured." in caplog.text
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "host",
+        "history",
+        "existing-history",
+        "legacy-history",
+        "interrupted-legacy-history",
+        "token",
+    ],
+)
+def test_settings_edits_only_the_selected_value(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    module, _, installer, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _enter(
+        monkeypatch, "1", _IDS, "Fictional Street", "7", "logger.example.invalid", ""
+    )
+    assert module.main() == 0
+    path = directory / "settings.json"
+    expected = json.loads(path.read_text(encoding="utf-8"))
+    new_history = directory / "new-history.sqlite"
+    new_token = "123456:FICTIONAL_REPLACEMENT"
+    replacement = _TOKEN
+    if action == "host":
+        choice = ["6", "new-logger.example.invalid"]
+        expected["deye_host"] = "new-logger.example.invalid"
+        prompt = "Deye logger IP or hostname"
+    elif action.endswith("history"):
+        if action != "history":
+            with History(new_history) as history:
+                assert history.claim("existing-event", 111111111)
+        if action in ("legacy-history", "interrupted-legacy-history"):
+            with closing(sqlite3.connect(new_history)) as database:
+                database.execute("PRAGMA user_version = 0")
+                if action == "interrupted-legacy-history":
+                    database.execute("DROP TABLE markers")
+        choice = ["7", str(new_history)]
+        expected["notification_history_path"] = str(new_history)
+        prompt = "Notification history database"
+    else:
+        choice = ["1"]
+        replacement = new_token
+        prompt = "Replace the saved Telegram token?"
+    hidden = Mock(return_value=new_token)
+    monkeypatch.setattr("getpass.getpass", hidden)
+    reader = _enter(monkeypatch, "2", *choice, "y", "0", "1")
+
+    assert module.main() == 0
+
+    assert reader.call_args_list[2].args[0].startswith(prompt)
+    assert reader.call_count == len(choice) + 4
+    assert hidden.call_count == (1 if action == "token" else 0)
+    assert installer.call_count == 3
+    assert json.loads(path.read_text(encoding="utf-8")) == expected
+    assert backend.set_password.call_count == (2 if action == "token" else 1)
+    env = launcher.call_args.kwargs["env"]
+    assert env["TELEGRAM_BOT_TOKEN"] == replacement
+    assert env["DEYE_HOST"] == expected["deye_host"]
+    assert env["NOTIFICATION_HISTORY_PATH"] == expected["notification_history_path"]
+    if action == "history":
+        assert not new_history.exists()
+    elif action.endswith("history"):
+        with History(new_history) as history:
+            assert history.outcome("existing-event", 111111111) == "unconfirmed"
+            assert not history.claim("existing-event", 111111111)
+            history.set_marker("recovered", "true")
+        with closing(sqlite3.connect(new_history)) as database:
+            assert database.execute(
+                "SELECT identity, recipient FROM notifications"
+            ).fetchall() == [("existing-event", 111111111)]
+            assert database.execute("SELECT name, value FROM markers").fetchall() == [
+                ("recovered", "true")
+            ]
+            if action in ("legacy-history", "interrupted-legacy-history"):
+                assert database.execute("PRAGMA user_version").fetchone() == (0,)
+
+
+def _interrupt_history_write(path: Path) -> None:
+    database = sqlite3.connect(path)
+    database.execute("PRAGMA journal_mode=DELETE")
+    database.execute("PRAGMA synchronous=FULL")
+    # Make the transaction write pages to disk before the abrupt exit.
+    database.execute("PRAGMA cache_size=2")
+    database.execute("BEGIN IMMEDIATE")
+    database.execute(
+        "UPDATE notifications SET outcome=? WHERE identity=?",
+        ("interrupted-write", "retained-event"),
+    )
+    database.executemany(
+        "INSERT INTO markers VALUES (?, ?)",
+        ((str(index), "x" * 8192) for index in range(40)),
+    )
+    os._exit(0)
+
+
+def test_first_setup_recovers_history_after_an_interrupted_transaction(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    history_path = tmp_path / "previous release history.sqlite"
+    with History(history_path) as history:
+        assert history.claim("retained-event", 111111111)
+
+    process = multiprocessing.get_context("spawn").Process(
+        target=_interrupt_history_write, args=(history_path,)
+    )
+    process.start()
+    try:
+        process.join(timeout=10)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+        process.close()
+
+    with closing(
+        sqlite3.connect(f"{history_path.as_uri()}?mode=ro", uri=True)
+    ) as database:
+        with pytest.raises(sqlite3.OperationalError) as error:
+            database.execute("SELECT outcome FROM notifications")
+        assert error.value.sqlite_errorname == "SQLITE_READONLY_ROLLBACK"
+
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", str(history_path))
+
+    assert module.main() == 0
+
+    settings = json.loads((directory / "settings.json").read_text(encoding="utf-8"))
+    assert settings["notification_history_path"] == str(history_path)
+    assert launcher.call_args.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
+        history_path
+    )
+    assert not history_path.with_name(f"{history_path.name}-journal").exists()
+    with History(history_path) as history:
+        assert history.outcome("retained-event", 111111111) == "unconfirmed"
+        assert history.marker("0") is None
+        assert not history.claim("retained-event", 111111111)
+
+
+def test_first_setup_validates_unc_history_without_a_uri_authority(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    history_path = tmp_path / "existing history.sqlite"
+    with History(history_path) as history:
+        assert history.claim("retained-event", 111111111)
+    monkeypatch.setattr(
+        Path,
+        "as_uri",
+        Mock(return_value="file://files.example.invalid/share/history%20%23%25.sqlite"),
+    )
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", str(history_path))
+
+    with closing(sqlite3.connect(history_path)) as database:
+        connect = Mock(return_value=database)
+        monkeypatch.setattr("sqlite3.connect", connect)
+        assert module.main() == 0
+
+    connect.assert_called_once_with(
+        "file:////files.example.invalid/share/history%20%23%25.sqlite?mode=rw",
+        uri=True,
+    )
+    assert launcher.call_args.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
+        history_path
+    )
+
+
+@pytest.mark.parametrize(
+    ("file_kind", "error"),
+    [
+        ("text", "Choose a valid SQLite history database or a new file."),
+        ("schema", "The history database schema is incompatible."),
+        ("normalized-path", "The history database schema is incompatible."),
+        ("extra-unique", "The history database schema is incompatible."),
+        ("claim-constraint", "The history database cannot reserve notifications."),
+        ("result-retry", "The history database cannot record delivery results."),
+        ("result-update", "The history database cannot record delivery results."),
+        ("marker-insert", "The history database cannot write schedule markers."),
+        ("marker-update", "The history database cannot write schedule markers."),
+        ("missing-versioned-markers", "The history database schema is incompatible."),
+        ("version", "The history database schema version is unsupported."),
+        ("directory", "Cannot write to the selected history location."),
+        ("read-only", "Cannot write to the selected history location."),
+    ],
+)
+def test_edit_history_path_rejects_an_unusable_destination(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    file_kind: str,
+    error: str,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    settings = directory / "settings.json"
+    previous = settings.read_bytes()
+    invalid_file = directory / "unusable-history.sqlite"
+    write_probe_cases = ("result-update", "marker-insert", "marker-update")
+    if file_kind == "text":
+        invalid_file.write_bytes(b"Fictional non-database content")
+    elif file_kind in ("schema", "normalized-path"):
+        with closing(sqlite3.connect(invalid_file)) as database:
+            database.execute("CREATE TABLE markers (unrelated TEXT)")
+            database.execute("PRAGMA user_version = 1")
+            assert database.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+    elif file_kind in ("claim-constraint", "result-retry"):
+        constraint = (
+            "outcome != 'unconfirmed'"
+            if file_kind == "claim-constraint"
+            else "outcome != 'confirmed' OR attempts = 1"
+        )
+        with closing(sqlite3.connect(invalid_file)) as database:
+            database.executescript(
+                f"""
+                CREATE TABLE notifications (
+                    identity TEXT NOT NULL,
+                    recipient INTEGER NOT NULL,
+                    outcome TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (identity, recipient),
+                    CHECK ({constraint})
+                );
+                CREATE TABLE markers (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                PRAGMA user_version = 1;
+                """
+            )
+            assert database.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+    elif file_kind in (
+        "version",
+        "extra-unique",
+        "missing-versioned-markers",
+        "read-only",
+        *write_probe_cases,
+    ):
+        with History(invalid_file) as history:
+            assert history.claim("existing-event", 111111111)
+            if file_kind in write_probe_cases:
+                history.set_marker("existing-marker", "true")
+        if file_kind == "version":
+            with closing(sqlite3.connect(invalid_file)) as database:
+                database.execute("PRAGMA user_version = 99")
+        elif file_kind == "extra-unique":
+            with closing(sqlite3.connect(invalid_file)) as database:
+                database.execute(
+                    "CREATE UNIQUE INDEX identity_only ON notifications(identity)"
+                )
+        elif file_kind == "missing-versioned-markers":
+            with closing(sqlite3.connect(invalid_file)) as database:
+                database.execute("DROP TABLE markers")
+        elif file_kind == "result-update":
+            with closing(sqlite3.connect(invalid_file)) as database:
+                database.execute(
+                    """
+                    CREATE TRIGGER block_result_write BEFORE UPDATE ON notifications
+                    BEGIN
+                        SELECT RAISE(ABORT, 'Fictional result write blocked');
+                    END
+                    """
+                )
+        elif file_kind in ("marker-insert", "marker-update"):
+            operation = "INSERT" if file_kind == "marker-insert" else "UPDATE"
+            with closing(sqlite3.connect(invalid_file)) as database:
+                database.execute(
+                    f"""
+                    CREATE TRIGGER block_marker_write BEFORE {operation} ON markers
+                    BEGIN
+                        SELECT RAISE(ABORT, 'Fictional marker write blocked');
+                    END
+                    """
+                )
+        else:
+            open_file = Path.open
+
+            def _open(
+                self: Path, mode: str = "r", *args: Any, **kwargs: Any
+            ) -> IO[Any]:
+                if self == invalid_file and mode == "r+b":
+                    raise PermissionError("Fictional file permission error")
+                return open_file(self, mode, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "open", _open)
+    if file_kind == "directory":
+        monkeypatch.setattr(
+            "tempfile.NamedTemporaryFile",
+            Mock(side_effect=PermissionError("Fictional directory permission error")),
+        )
+    contents = invalid_file.read_bytes() if invalid_file.exists() else None
+    entered_path = invalid_file
+    if file_kind == "normalized-path":
+        entered_path = directory / "missing" / ".." / invalid_file.name
+    _enter(monkeypatch, "2", "7", str(entered_path), "0", "1")
+
+    assert module.main() == 0
+
+    assert error in caplog.text
+    assert "Settings saved." not in caplog.text
+    assert str(invalid_file) not in caplog.text
+    assert settings.read_bytes() == previous
+    if contents is None:
+        assert not invalid_file.exists()
+    elif file_kind == "result-retry":
+        with closing(sqlite3.connect(invalid_file)) as database:
+            assert database.execute("SELECT * FROM notifications").fetchall() == []
+            assert database.execute("SELECT * FROM markers").fetchall() == []
+    elif file_kind in write_probe_cases:
+        with closing(sqlite3.connect(invalid_file)) as database:
+            assert database.execute(
+                "SELECT identity, recipient, outcome, attempts FROM notifications"
+            ).fetchall() == [("existing-event", 111111111, "unconfirmed", 0)]
+            assert database.execute("SELECT name, value FROM markers").fetchall() == [
+                ("existing-marker", "true")
+            ]
+    else:
+        assert invalid_file.read_bytes() == contents
+    assert launcher.call_args.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
+        directory / "notification-history.sqlite"
+    )
+
+
+@pytest.mark.parametrize("replace_probe", [False, True])
+def test_new_history_path_rejected_by_sqlite_keeps_previous_setting(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    replace_probe: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    settings = directory / "settings.json"
+    previous = settings.read_bytes()
+    candidate = directory / "new-history #%.sqlite"
+    replacement = directory / "concurrent-file.sqlite"
+    replacement.write_bytes(b"Fictional file created separately")
+    expected_uri = f"{candidate.resolve().as_uri()}?mode=rw"
+
+    def _reject(database: str, *, uri: bool) -> sqlite3.Connection:
+        assert database == expected_uri and uri
+        assert candidate.is_file()
+        if replace_probe:
+            replacement.replace(candidate)
+        raise sqlite3.OperationalError("Fictional SQLite open error")
+
+    connect = Mock(side_effect=_reject)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    _enter(monkeypatch, "2", "7", str(candidate), "0", "1")
+
+    assert module.main() == 0
+
+    connect.assert_called_once_with(expected_uri, uri=True)
+    assert settings.read_bytes() == previous
+    assert str(candidate) not in caplog.text
+    assert "Fictional SQLite open error" not in caplog.text
+    assert launcher.call_args.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
+        directory / "notification-history.sqlite"
+    )
+    if replace_probe:
+        assert candidate.read_bytes() == b"Fictional file created separately"
+        assert "The selected history file changed during validation." in caplog.text
+    else:
+        assert not candidate.exists()
+        assert "Cannot write to the selected history location." in caplog.text
+
+
+def test_first_setup_accepts_an_empty_writable_history_file(
+    deployment: _Deployment,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    history_path = tmp_path / "empty-history.sqlite"
+    history_path.touch()
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", str(history_path))
+
+    assert module.main() == 0
+
+    assert launcher.call_args.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
+        history_path
+    )
+    assert history_path.stat().st_size == 0
+    with History(history_path) as history:
+        assert history.claim("event", 111111111)
+    with closing(sqlite3.connect(history_path)) as database:
+        assert database.execute("PRAGMA user_version").fetchone() == (1,)
+
+
+@pytest.mark.parametrize(
+    ("filename", "use_symlink"),
+    [
+        ("settings.json", False),
+        ("SETTINGS.JSON", False),
+        ("settings.lock", False),
+        ("SETTINGS.LOCK", False),
+        ("SETTINGS.LOCK", True),
+    ],
+)
+def test_first_setup_reserves_launcher_files(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    filename: str,
+    use_symlink: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    candidate = directory / filename
+    if use_symlink:
+        directory.mkdir(parents=True)
+        alias = directory / "history-alias.sqlite"
+        _symlink(alias, candidate)
+        candidate = alias
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", str(candidate))
+
+    assert module.main() == 1
+
+    assert (
+        "Choose a history file separate from the launcher settings and lock files."
+        in caplog.text
+    )
+    assert str(candidate) not in caplog.text
+    assert not (directory / "settings.json").exists()
+    assert not (directory / "settings.lock").exists()
+    backend.set_password.assert_not_called()
+    launcher.assert_not_called()
+
+
+def _symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError:
+        if os.name != "nt":
+            raise
+        pytest.skip("Creating symlinks is unavailable on this Windows runner")
+
+
+@pytest.mark.parametrize("target_kind", ["missing", "denied", "writable"])
+def test_edit_history_path_checks_the_directory_of_a_symlink_target(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    target_kind: str,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    settings = directory / "settings.json"
+    previous = settings.read_bytes()
+    target_dir = directory / "target"
+    target = target_dir / "history.sqlite"
+    alias = directory / "alias.sqlite"
+    _symlink(alias, target)
+    if target_kind != "missing":
+        target_dir.mkdir()
+    if target_kind == "denied":
+        check_write = Mock(side_effect=PermissionError("Fictional target permission"))
+        monkeypatch.setattr("tempfile.NamedTemporaryFile", check_write)
+    confirmation = ["y"] if target_kind == "writable" else []
+    _enter(monkeypatch, "2", "7", str(alias), *confirmation, "0", "1")
+
+    assert module.main() == 0
+
+    expected_history_path = directory / "notification-history.sqlite"
+    if target_kind == "denied":
+        assert "Cannot write to the selected history location." in caplog.text
+        check_write.assert_called_once_with(dir=target_dir.resolve())
+    elif target_kind == "missing":
+        assert "The history file's parent directory must already exist." in caplog.text
+        assert not target_dir.exists()
+    else:
+        expected_history_path = alias
+        changed = json.loads(previous)
+        changed["notification_history_path"] = str(alias)
+        assert json.loads(settings.read_bytes()) == changed
+    if target_kind != "writable":
+        assert settings.read_bytes() == previous
+    assert not target.exists()
+    assert launcher.call_args.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
+        expected_history_path
+    )
+
+
+@pytest.mark.parametrize("stored_path", [False, True])
+def test_history_path_with_nul_reports_a_safe_error(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stored_path: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    path = directory / "settings.json"
+    invalid = str(directory / "private\x00history.sqlite")
+    launcher.reset_mock()
+    if stored_path:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+        settings["notification_history_path"] = invalid
+        path.write_text(json.dumps(settings), encoding="utf-8")
+        _enter(monkeypatch, "1")
+    else:
+        _enter(monkeypatch, "2", "7", invalid, "0", "0")
+    previous = path.read_bytes()
+
+    assert module.main() == (1 if stored_path else 0)
+
+    expected = (
+        "Unable to load saved settings."
+        if stored_path
+        else "The history database path could not be resolved."
+    )
+    assert expected in caplog.text
+    assert "history.sqlite" not in caplog.text
+    assert path.read_bytes() == previous
+    launcher.assert_not_called()
+
+
+def test_edit_history_path_rejects_cyclic_symlink_and_stays_in_menu(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    settings = directory / "settings.json"
+    previous = settings.read_bytes()
+    loop = directory / "history-loop.sqlite"
+    _symlink(loop, loop)
+    _enter(monkeypatch, "2", "7", str(loop), "0", "1")
+
+    assert module.main() == 0
+
+    assert "The history database path could not be resolved." in caplog.text
+    assert str(loop) not in caplog.text
+    assert settings.read_bytes() == previous
+    assert launcher.call_args.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
+        directory / "notification-history.sqlite"
+    )
+
+
+def test_start_rejects_a_previously_saved_lock_file_as_history(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    lock_file = directory / "settings.lock"
+    with History(lock_file) as history:
+        assert history.claim("existing-event", 111111111)
+    contents = lock_file.read_bytes()
+    settings_path = directory / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["notification_history_path"] = str(lock_file)
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    launcher.reset_mock()
+    _enter(monkeypatch, "1")
+
+    assert module.main() == 1
+
+    assert (
+        "Choose a history file separate from the launcher settings and lock files."
+        in caplog.text
+    )
+    assert str(lock_file) not in caplog.text
+    assert lock_file.read_bytes() == contents
+    launcher.assert_not_called()
+
+
+def test_cancelling_settings_edits_keeps_previous_settings_and_token(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _enter(
+        monkeypatch, "1", _IDS, "Fictional Street", "7", "logger.example.invalid", ""
+    )
+    assert module.main() == 0
+    path = directory / "settings.json"
+    previous = path.read_bytes()
+    monkeypatch.setattr(
+        "getpass.getpass", Mock(return_value="123456:FICTIONAL_REPLACEMENT")
+    )
+    _enter(monkeypatch, "2", "6", "new-logger.example.invalid", "n", "1", "n", "0", "1")
+
+    assert module.main() == 0
+
+    assert path.read_bytes() == previous
+    backend.set_password.assert_called_once()
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == _TOKEN
+
+
+def test_macos_failed_keychain_update_preserves_previous_token(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    _, _, backend = settings_backend
+    monkeypatch.setattr(sys, "platform", "darwin")
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    security = sys.modules["Security"]
+    security.SecItemUpdate.side_effect = None
+    security.SecItemUpdate.return_value = -25293
+
+    def _fail_after_delete(service: str, username: str, _token: str) -> None:
+        backend.delete_password(service, username)
+        raise PermissionError("FICTIONAL_BACKEND_FAILURE")
+
+    backend.set_password.side_effect = _fail_after_delete
+    new_token = "123456:FICTIONAL_REPLACEMENT"
+    monkeypatch.setattr("getpass.getpass", Mock(return_value=new_token))
+    _enter(monkeypatch, "2", "1", "y", "0", "1")
+
+    assert module.main() == 0
+
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == _TOKEN
+    assert security.SecItemUpdate.call_count == 2
+    security.SecItemAdd.assert_called_once()
+    backend.delete_password.assert_not_called()
+    assert "The system credential store is unavailable." in caplog.text
+    assert _TOKEN not in caplog.text and new_token not in caplog.text
+
+
+def test_windows_replace_updates_primary_and_removes_legacy_copy(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    _, _, backend = settings_backend
+    monkeypatch.setattr(sys, "platform", "win32")
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    service, account = _stored_token_identity(backend)
+    legacy = f"{account}@{service}"
+    backend.set_password(legacy, account, _TOKEN)
+    new_token = "123456:FICTIONAL_REPLACEMENT"
+    monkeypatch.setattr("getpass.getpass", Mock(return_value=new_token))
+    _enter(monkeypatch, "2", "1", "y", "0", "1")
+
+    assert module.main() == 0
+
+    assert service.startswith(f"{_TOKEN_SERVICE}:")
+    assert account == _TOKEN_ACCOUNT
+    assert backend.get_password(service, account) == new_token
+    assert backend.get_password(legacy, account) is None
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == new_token
+    native = sys.modules["win32ctypes.pywin32.win32cred"]
+    assert [call.args[0]["TargetName"] for call in native.CredWrite.call_args_list] == [
+        service
+    ] * 2
+
+
+@pytest.mark.parametrize("forget_first", [False, True])
+def test_windows_start_never_recovers_legacy_copy_when_primary_is_absent(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    forget_first: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    _, _, backend = settings_backend
+    monkeypatch.setattr(sys, "platform", "win32")
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    service, account = _stored_token_identity(backend)
+    legacy = f"{account}@{service}"
+    backend.set_password(legacy, account, _TOKEN)
+    backend.delete_password(service, account)
+    if forget_first:
+        _enter(monkeypatch, "2", "8", "0", "0")
+        assert module.main() == 0
+        assert backend.get_password(legacy, account) is None
+
+    new_token = "123456:FICTIONAL_REPLACEMENT"
+    hidden = Mock(return_value=new_token)
+    monkeypatch.setattr("getpass.getpass", hidden)
+    reader = _enter(monkeypatch, "1")
+    assert module.main() == 0
+
+    hidden.assert_called_once()
+    reader.assert_called_once()
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == new_token
+    assert backend.get_password(legacy, account) is None
+
+
+def test_replace_token_requires_first_setup(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, _, _ = deployment
+    directory, _, backend = settings_backend
+    hidden = Mock(side_effect=AssertionError("Do not prompt before first setup"))
+    monkeypatch.setattr("getpass.getpass", hidden)
+    _enter(monkeypatch, "2", "1", "0", "0")
+
+    assert module.main() == 0
+
+    hidden.assert_not_called()
+    backend.set_password.assert_not_called()
+    assert "Select Start to complete the initial setup first." in caplog.text
+    assert not (directory / "settings.json").exists()
+
+
+def test_history_path_visible_in_setup_but_absent_from_start_diagnostics(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module, _, _, _, _ = deployment
+    directory, _, _ = settings_backend
+    history = directory / "private-history.sqlite"
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", str(history))
+    assert module.main() == 0
+    assert str(history) in capsys.readouterr().out
+    assert str(history) not in caplog.text
+    caplog.clear()
+    _enter(monkeypatch, "1")
+
+    assert module.main() == 0
+
+    assert str(history) not in capsys.readouterr().out
+    assert str(history) not in caplog.text
+    assert "YASNO history configured." in caplog.text
+
+
+def test_saved_settings_start_with_one_time_token_when_keyring_is_locked(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    path = directory / "settings.json"
+    previous = path.read_bytes()
+    backend.get_password.reset_mock()
+    backend.get_password.side_effect = RuntimeError("FICTIONAL_PRIVATE_BACKEND_DETAIL")
+    token = "123456:FICTIONAL_ONE_TIME"
+    hidden = Mock(return_value=token)
+    monkeypatch.setattr("getpass.getpass", hidden)
+    reader = _enter(monkeypatch, "1")
+
+    assert module.main() == 0
+
+    reader.assert_called_once()
+    hidden.assert_called_once()
+    assert backend.get_password.call_count == 2
+    backend.set_password.assert_called_once()
+    assert path.read_bytes() == previous
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == token
+    assert "FICTIONAL_PRIVATE_BACKEND_DETAIL" not in caplog.text
+    assert token not in caplog.text
+
+
+def test_partial_reset_does_not_activate_old_token_for_new_settings(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    identity = _stored_token_identity(backend)
+
+    delete = backend.delete_password.side_effect
+    save = backend.set_password.side_effect
+    backend.delete_password.side_effect = PermissionError("Fictional locked store")
+    _enter(monkeypatch, "2", "9", "y", "0", "0")
+    assert module.main() == 0
+    path = directory / "settings.json"
+    assert not path.exists()
+    new_token = "123456:FICTIONAL_NEW_TOKEN"
+    hidden = Mock(return_value=new_token)
+    monkeypatch.setattr("getpass.getpass", hidden)
+    backend.set_password.side_effect = PermissionError("Fictional locked store")
+    _enter(monkeypatch, "1", "333333333", "n", "")
+    assert module.main() == 0
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == new_token
+
+    backend.delete_password.side_effect = delete
+    backend.set_password.side_effect = save
+    assert backend.get_password(*identity) == _TOKEN
+    hidden.reset_mock()
+    reader = _enter(monkeypatch, "1")
+    assert module.main() == 0
+
+    reader.assert_called_once()
+    hidden.assert_called_once()
+    env = launcher.call_args.kwargs["env"]
+    assert env["TELEGRAM_BOT_TOKEN"] == new_token
+    assert env["ALLOWED_TELEGRAM_USER_IDS"] == "333333333"
+    assert json.loads(path.read_text(encoding="utf-8"))["telegram_token_saved"] is True
+    hidden.reset_mock()
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    hidden.assert_not_called()
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == new_token
+
+
+def test_saved_settings_without_token_marker_prompt_once(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    path = directory / "settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    del settings["telegram_token_saved"]
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    token = "123456:FICTIONAL_CONFIRMED_TOKEN"
+    hidden = Mock(return_value=token)
+    monkeypatch.setattr("getpass.getpass", hidden)
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == token
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    hidden.assert_called_once()
+
+
+def test_linux_data_directories_do_not_share_tokens(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    first_directory, user_data_dir, _ = settings_backend
+    monkeypatch.setattr(sys, "platform", "linux")
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    user_data_dir.return_value = str(
+        first_directory.parent / "second" / "home-notify-bot"
+    )
+    second_token = "123456:FICTIONAL_OTHER_BOT"
+    monkeypatch.setattr("getpass.getpass", Mock(return_value=second_token))
+    _enter(monkeypatch, "1", "222222222", "n", "")
+    assert module.main() == 0
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == second_token
+
+    user_data_dir.return_value = str(first_directory)
+    hidden = Mock(
+        side_effect=AssertionError("Expected the first profile's saved token")
+    )
+    monkeypatch.setattr("getpass.getpass", hidden)
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    env = launcher.call_args.kwargs["env"]
+    assert env["TELEGRAM_BOT_TOKEN"] == _TOKEN
+    assert env["ALLOWED_TELEGRAM_USER_IDS"] == "111111111"
+
+
+def test_upgrade_from_shared_credential_prompts_only_for_token(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    _, _, backend = settings_backend
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    backend.delete_password(*_stored_token_identity(backend))
+    backend.set_password(_TOKEN_SERVICE, _TOKEN_ACCOUNT, _TOKEN)
+    token = "123456:FICTIONAL_SCOPED_TOKEN"
+    hidden = Mock(return_value=token)
+    monkeypatch.setattr("getpass.getpass", hidden)
+
+    reader = _enter(monkeypatch, "1")
+    assert module.main() == 0
+
+    reader.assert_called_once()
+    hidden.assert_called_once()
+    env = launcher.call_args.kwargs["env"]
+    assert env["TELEGRAM_BOT_TOKEN"] == token
+    assert env["ALLOWED_TELEGRAM_USER_IDS"] == "111111111"
+    assert backend.get_password(_TOKEN_SERVICE, _TOKEN_ACCOUNT) == _TOKEN
+    hidden.reset_mock()
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    hidden.assert_not_called()
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == token
+
+
+@pytest.mark.parametrize("setup_complete", [False, True])
+def test_concurrent_recipient_change_stops_start_without_overwriting_settings(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    setup_complete: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    path = directory / "settings.json"
+    current = json.loads(path.read_text(encoding="utf-8"))
+    current["telegram_token_saved"] = False
+    if setup_complete:
+        path.write_text(json.dumps(current), encoding="utf-8")
+    else:
+        path.unlink()
+    launcher.reset_mock()
+    backend.set_password.reset_mock()
+
+    def _token_during_edit(_prompt: str) -> str:
+        current["allowed_telegram_user_ids"] = [333333333]
+        path.write_text(json.dumps(current), encoding="utf-8")
+        return "123456:FICTIONAL_PENDING_TOKEN"
+
+    monkeypatch.setattr("getpass.getpass", _token_during_edit)
+    _enter(monkeypatch, "1", *([] if setup_complete else ["111111111", "n", ""]))
+
+    assert module.main() == 1
+
+    assert json.loads(path.read_text(encoding="utf-8")) == current
+    assert "Settings changed in another session." in caplog.text
+    launcher.assert_not_called()
+    backend.set_password.assert_not_called()
+
+
+@pytest.mark.parametrize("initially_locked", [False, True])
+def test_start_preserves_token_saved_in_settings_during_its_prompt(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    initially_locked: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    identity = _stored_token_identity(backend)
+    settings = directory / "settings.json"
+    previous = settings.read_bytes()
+    _enter(monkeypatch, "2", "8", "0", "0")
+    assert module.main() == 0
+    assert backend.get_password(*identity) is None
+    launcher.reset_mock()
+    backend.set_password.reset_mock()
+    read_credential = backend.get_password.side_effect
+    if initially_locked:
+        backend.get_password.side_effect = PermissionError("Fictional locked store")
+    newer_token = "123456:FICTIONAL_NEWER_TOKEN"
+
+    def _token_entered_after_settings_update(_prompt: str) -> str:
+        backend.get_password.side_effect = read_credential
+        with monkeypatch.context() as second_session:
+            second_session.setattr("getpass.getpass", Mock(return_value=newer_token))
+            _enter(second_session, "2", "1", "y", "0", "0")
+            assert module.main() == 0
+        return "123456:FICTIONAL_PENDING_TOKEN"
+
+    monkeypatch.setattr("getpass.getpass", _token_entered_after_settings_update)
+    _enter(monkeypatch, "1")
+
+    assert module.main() == 1
+
+    message = (
+        "A saved Telegram token is now available. Retry Start."
+        if initially_locked
+        else "The saved Telegram token changed. Retry Start."
+    )
+    assert message in caplog.text
+    assert newer_token not in caplog.text
+    assert settings.read_bytes() == previous
+    backend.set_password.assert_called_once_with(*identity, newer_token)
+    launcher.assert_not_called()
+    hidden = Mock(side_effect=AssertionError("Expected the new stored token"))
+    monkeypatch.setattr("getpass.getpass", hidden)
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    hidden.assert_not_called()
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == newer_token
+
+
+@pytest.mark.parametrize("history_kind", ["default", "custom", "legacy"])
+def test_new_release_directory_preserves_settings_and_history(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    history_kind: str,
+) -> None:
+    module, project, installer, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    history_path = directory / "notification-history.sqlite"
+    if history_kind == "legacy":
+        old_release = tmp_path / "Previous release before persistent setup"
+        old_release.mkdir()
+        history_path = old_release / "notification-history.sqlite"
+        with History(history_path) as history:
+            assert history.claim("legacy-event", 111111111)
+    elif history_kind == "custom":
+        history_path = tmp_path / "custom-history.sqlite"
+    _enter(
+        monkeypatch,
+        "1",
+        _IDS,
+        "Fictional Street",
+        "7",
+        "logger.example.invalid",
+        "" if history_kind == "default" else str(history_path),
+    )
+    assert module.main() == 0
+    first = load_config(launcher.call_args.kwargs["env"])
+    assert first.yasno is not None and first.yasno.history_path == history_path
+    if history_kind != "legacy":
+        with History(history_path) as history:
+            assert history.claim("legacy-event", 111111111)
+    previous = (directory / "settings.json").read_bytes()
+
+    second_release = tmp_path / "New release with a different name"
+    shutil.copytree(project, second_release)
+    new_module = _load_release(second_release)
+    monkeypatch.setenv("DEYE_HOST", "different-inherited.example.invalid")
+    monkeypatch.setenv("NOTIFICATION_HISTORY_PATH", str(tmp_path / "wrong.sqlite"))
+    hidden = Mock(side_effect=AssertionError("The saved token should be reused"))
+    monkeypatch.setattr("getpass.getpass", hidden)
+    reader = _enter(monkeypatch, "1")
+
+    assert new_module.main() == 0
+
+    reader.assert_called_once()
+    hidden.assert_not_called()
+    backend.set_password.assert_called_once()
+    assert installer.call_count == 3
+    assert launcher.call_args.kwargs["cwd"] == second_release
+    assert load_config(launcher.call_args.kwargs["env"]) == first
+    assert (directory / "settings.json").read_bytes() == previous
+    with History(history_path) as history:
+        assert not history.claim("legacy-event", 111111111)
+
+
+def test_disabling_integrations_persists_without_discarding_the_history_path(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    _enter(
+        monkeypatch, "1", _IDS, "Fictional Street", "7", "logger.example.invalid", ""
+    )
+    assert module.main() == 0
+    monkeypatch.setenv("DEYE_HOST", "other.example.invalid")
+    monkeypatch.setenv("DEYE_PORT", "1502")
+    monkeypatch.setenv("YASNO_STREET", "Other Fictional Street")
+    _enter(monkeypatch, "2", "3", "n", "y", "5", "n", "y", "0", "1")
+
+    assert module.main() == 0
+
+    saved = json.loads((directory / "settings.json").read_text(encoding="utf-8"))
+    assert saved["yasno_enabled"] is False and saved["deye_enabled"] is False
+    assert saved["notification_history_path"] == str(
+        directory / "notification-history.sqlite"
+    )
+    env = launcher.call_args.kwargs["env"]
+    assert load_config(env).yasno is None and load_config(env).deye is None
+    assert "DEYE_PORT" not in env
+
+
+def test_forgetting_token_preserves_configuration_and_only_prompts_for_token(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    identity = _stored_token_identity(backend)
+    settings = directory / "settings.json"
+    previous = settings.read_bytes()
+    history_path = directory / "notification-history.sqlite"
+    with History(history_path) as history:
+        assert history.claim("retained-event", 111111111)
+    token = "123456:FICTIONAL_NEW_TOKEN"
+    hidden = Mock(return_value=token)
+    monkeypatch.setattr("getpass.getpass", hidden)
+    reader = _enter(monkeypatch, "2", "8", "8", "0", "1")
+
+    assert module.main() == 0
+
+    assert reader.call_count == 5
+    assert "Local Telegram token removed." in caplog.text
+    assert "Local Telegram token is already absent." in caplog.text
+    hidden.assert_called_once()
+    backend.delete_password.assert_called_once_with(*identity)
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == token
+    assert settings.read_bytes() == previous
+    with History(history_path) as history:
+        assert not history.claim("retained-event", 111111111)
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_reset_requires_confirmation_and_keeps_yasno_history(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    confirm: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    history_path = directory / "notification-history.sqlite"
+    with History(history_path) as history:
+        assert history.claim("retained-event", 111111111)
+    answers = iter(["2", "9", "y" if confirm else "", "0", "0"])
+
+    def _answer(prompt: str) -> str:
+        if "Remove the saved settings" in prompt:
+            assert str(history_path) in prompt
+            assert str(history_path) not in caplog.text
+        return next(answers)
+
+    monkeypatch.setattr("builtins.input", _answer)
+    assert module.main() == 0
+    assert (directory / "settings.json").exists() is (not confirm)
+    assert backend.delete_password.call_count == int(confirm)
+    assert launcher.call_count == 1
+    with History(history_path) as history:
+        assert not history.claim("retained-event", 111111111)
+    if confirm:
+        reader = _enter(monkeypatch, "1", "111111111", "n", "")
+        assert module.main() == 0
+        assert (
+            reader.call_args_list[1]
+            .args[0]
+            .startswith("Allowed numeric Telegram user IDs")
+        )
+        assert "NOTIFICATION_HISTORY_PATH" not in launcher.call_args.kwargs["env"]
+
+
+@pytest.mark.parametrize("failed_item", ["settings", "token"])
+def test_partial_reset_reports_the_failure_and_is_safe_to_retry(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failed_item: str,
+) -> None:
+    module, _, _, _, _ = deployment
+    directory, _, backend = settings_backend
+    _enter(monkeypatch, "1", "111111111", "n", "")
+    assert module.main() == 0
+    identity = _stored_token_identity(backend)
+    path = directory / "settings.json"
+    protected_error = "FICTIONAL_PRIVATE_BACKEND_DETAIL"
+    delete_password = backend.delete_password.side_effect
+    unlink = Path.unlink
+
+    def _unlink(candidate: Path, missing_ok: bool = False) -> None:
+        if candidate == path:
+            raise PermissionError(protected_error)
+        unlink(candidate, missing_ok=missing_ok)
+
+    with monkeypatch.context() as blocked:
+        if failed_item == "settings":
+            blocked.setattr(Path, "unlink", _unlink)
+        else:
+            backend.delete_password.side_effect = RuntimeError(protected_error)
+        _enter(blocked, "2", "9", "y", "0", "0")
+        assert module.main() == 0
+
+    assert protected_error not in caplog.text
+    if failed_item == "settings":
+        assert "retry Reset settings" in caplog.text
+        assert "Local Telegram token removed." in caplog.text
+        assert path.exists()
+    else:
+        assert "Settings file removed." in caplog.text
+        assert "retry Forget Telegram token" in caplog.text
+        assert not path.exists()
+    backend.delete_password.side_effect = delete_password
+    _enter(monkeypatch, "2", "9", "y", "0", "0")
+
+    assert module.main() == 0
+
+    assert not path.exists()
+    assert backend.get_password(*identity) is None
+    assert (
+        "Local Telegram token is already absent."
+        if failed_item == "settings"
+        else "Settings file is already absent."
+    ) in caplog.text
 
 
 def test_failed_sync_never_starts_and_can_be_retried(
@@ -149,12 +1550,124 @@ def test_failed_sync_never_starts_and_can_be_retried(
         _IDS,
         "Fictional Street",
         "7",
-        str(Path.cwd() / "history.sqlite"),
         "",
+        str(Path.cwd() / "history.sqlite"),
     )
     assert module.main() == 0
     assert installer.call_count == 3
     process.wait.assert_called_once()
+
+
+@pytest.mark.parametrize("use_default", [True, False])
+@pytest.mark.parametrize("credential_platform", ["darwin", "linux", "win32"])
+def test_setup_saves_settings_and_token_outside_release(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    use_default: bool,
+    credential_platform: str,
+) -> None:
+    module, _, installer, launcher, _ = deployment
+    directory, user_data_dir, backend = settings_backend
+    monkeypatch.setattr(sys, "platform", credential_platform)
+    history = (
+        directory / "notification-history.sqlite"
+        if use_default
+        else directory / "existing.sqlite"
+    )
+    _enter(
+        monkeypatch,
+        "1",
+        _IDS,
+        "Fictional Street",
+        "7",
+        "logger.example.invalid",
+        "" if use_default else str(history),
+    )
+
+    assert module.main() == 0
+
+    user_data_dir.assert_called_once_with(
+        "home-notify-bot", appauthor=False, roaming=False
+    )
+    service, account = _stored_token_identity(backend)
+    if credential_platform == "win32":
+        assert service.startswith(f"{_TOKEN_SERVICE}:")
+        assert account == _TOKEN_ACCOUNT
+    else:
+        assert service == _TOKEN_SERVICE
+        assert account.startswith(f"{_TOKEN_ACCOUNT}:")
+    backend.set_password.assert_called_once_with(service, account, _TOKEN)
+    path = directory / "settings.json"
+    content = path.read_text(encoding="utf-8")
+    assert json.loads(content) == {
+        "schema_version": 1,
+        "allowed_telegram_user_ids": [111111111, 222222222],
+        "telegram_token_saved": True,
+        "yasno_enabled": True,
+        "yasno_street": "Fictional Street",
+        "yasno_house": "7",
+        "notification_history_path": str(history),
+        "deye_enabled": True,
+        "deye_host": "logger.example.invalid",
+    }
+    assert _TOKEN not in content + caplog.text
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert directory.stat().st_mode & 0o777 == 0o700
+    assert all(
+        "TELEGRAM_BOT_TOKEN" not in call.kwargs["env"]
+        for call in installer.call_args_list
+    )
+    assert _TOKEN not in launcher.call_args.args[0]
+
+
+def test_unavailable_keyring_uses_hidden_token_for_this_launch(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    backend.set_password.side_effect = RuntimeError(
+        f"Fictional backend error containing {_TOKEN}"
+    )
+    monkeypatch.setattr("builtins.input", Mock(side_effect=["1", _IDS, "n", ""]))
+
+    assert module.main() == 0
+
+    assert "Using the hidden token for this launch only" in caplog.text
+    path = directory / "settings.json"
+    assert _TOKEN not in path.read_text(encoding="utf-8") + caplog.text
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    assert settings["yasno_enabled"] is False and settings["deye_enabled"] is False
+    assert settings["notification_history_path"] is None
+    assert launcher.call_args.kwargs["env"]["TELEGRAM_BOT_TOKEN"] == _TOKEN
+    assert _TOKEN not in launcher.call_args.args[0]
+
+
+def test_invalid_deye_host_does_not_save_configuration(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    invalid_host = "https://fictional-user:FICTIONAL_PASSWORD@logger.example.invalid"
+    monkeypatch.setattr(
+        "builtins.input", Mock(side_effect=["1", _IDS, "n", invalid_host])
+    )
+
+    assert module.main() == 1
+
+    assert "DEYE_HOST" in caplog.text
+    assert "FICTIONAL_PASSWORD" not in caplog.text
+    assert not directory.exists()
+    backend.set_password.assert_not_called()
+    launcher.assert_not_called()
 
 
 def test_missing_project_files_stops_before_sync(
@@ -184,8 +1697,8 @@ def test_bot_exit_and_graceful_interrupt_are_propagated(
         _IDS,
         "Fictional Street",
         "7",
-        str(Path.cwd() / "history.sqlite"),
         "",
+        str(Path.cwd() / "history.sqlite"),
     )
     assert module.main() == exit_code
     assert process.wait.call_count == (2 if interrupted else 1)
@@ -212,8 +1725,8 @@ def test_hidden_input_failure_never_starts_and_can_be_retried(
         _IDS,
         "Fictional Street",
         "7",
-        str(Path.cwd() / "history.sqlite"),
         "",
+        str(Path.cwd() / "history.sqlite"),
     )
     assert module.main() == 0
 
@@ -225,7 +1738,8 @@ def test_exit_leaves_project_untouched(
     reader = _enter(monkeypatch, "0")
     assert module.main() == 0
     menu = reader.call_args.args[0]
-    assert "\n1) Set up and start\n" in menu
+    assert "\n1) Start\n" in menu
+    assert "\n2) Settings\n" in menu
     assert "\n0) Exit\n" in menu
     installer.assert_not_called()
     process.wait.assert_not_called()
@@ -262,8 +1776,8 @@ def test_invalid_tokens_are_retried_without_exposure(
         _IDS,
         "Fictional Street",
         "7",
-        str(Path.cwd() / "history.sqlite"),
         "",
+        str(Path.cwd() / "history.sqlite"),
     )
     assert module.main() == 0
     assert reader.call_count == len(invalid) + 1
@@ -296,8 +1810,8 @@ def test_deployment_reports_stages_and_process_exit(
         _IDS,
         "Fictional Street",
         "7",
-        str(Path.cwd() / "history.sqlite"),
         "",
+        str(Path.cwd() / "history.sqlite"),
     )
     assert module.main() == 7
     messages = [record.getMessage() for record in caplog.records]
@@ -331,8 +1845,8 @@ def test_address_retry_does_not_send_credentials_to_checker(
         "y",
         "Fictional Street",
         "8",
-        str(Path.cwd() / "history.sqlite"),
         "",
+        str(Path.cwd() / "history.sqlite"),
     )
     assert module.main() == 0
     for call in runner.call_args_list[1:]:
@@ -454,16 +1968,17 @@ def test_deye_prompt_configures_only_the_bot_launch(
         monkeypatch.setenv("DEYE_HOST", inherited)
     monkeypatch.setenv("DEYE_PORT", "1502")
     monkeypatch.setenv("DEYE_UNIT_ID", "7")
-    yasno_answers = ["y", "Fictional Street", "7", ""] if enable_yasno else ["n"]
-    reader = Mock(side_effect=["1", _IDS, *yasno_answers, entered])
+    yasno_answers = ["y", "Fictional Street", "7"] if enable_yasno else ["n"]
+    history_answers = [""] if enable_yasno else []
+    reader = Mock(side_effect=["1", _IDS, *yasno_answers, entered, *history_answers])
     monkeypatch.setattr("builtins.input", reader)
 
     assert module.main() == 0
-    assert reader.call_count == 3 + len(yasno_answers)
-    prompt = reader.call_args.args[0]
+    assert reader.call_count == 3 + len(yasno_answers) + len(history_answers)
+    prompt = reader.call_args_list[2 + len(yasno_answers)].args[0]
     if inherited:
         assert prompt == (
-            "Deye logger IP or hostname (Enter to accept configured address): "
+            "Deye logger IP or hostname (Enter to accept configured address, - to skip): "
         )
     else:
         assert prompt == "Deye logger IP or hostname (Enter to skip): "

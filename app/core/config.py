@@ -132,19 +132,14 @@ class Config:
         )
 
 
-def load_config(environ: Mapping[str, str] | None = None) -> Config:
+def parse_telegram_user_ids(raw_ids: str) -> tuple[int, ...]:
     """
-    Load and validate application configuration.
+    Parse the recipient IDs shared by the launcher and bot configuration.
 
-    :param environ: Environment values; defaults to os.environ when omitted.
-    :return: Validated configuration with one or more distinct user IDs.
-    :raises ConfigError: If required values are missing or invalid.
+    :param raw_ids: Comma-separated Telegram user IDs.
+    :return: Distinct positive IDs in the supplied order.
+    :raises ConfigError: If any ID is missing, invalid, or duplicated.
     """
-    env = os.environ if environ is None else environ
-    token = env.get("TELEGRAM_BOT_TOKEN", "")
-    if not token.strip():
-        raise ConfigError("TELEGRAM_BOT_TOKEN: a non-empty value is required.")
-    raw_ids = env.get("ALLOWED_TELEGRAM_USER_IDS", "")
     if not raw_ids.strip():
         raise ConfigError("ALLOWED_TELEGRAM_USER_IDS: at least one ID is required.")
     values = raw_ids.split(",")
@@ -164,9 +159,25 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         ids.append(number)
     if len(set(ids)) != len(ids):
         raise ConfigError("ALLOWED_TELEGRAM_USER_IDS: IDs must be different.")
+    return tuple(ids)
+
+
+def load_config(environ: Mapping[str, str] | None = None) -> Config:
+    """
+    Load and validate application configuration.
+
+    :param environ: Environment values; defaults to os.environ when omitted.
+    :return: Validated configuration with one or more distinct user IDs.
+    :raises ConfigError: If required values are missing or invalid.
+    """
+    env = os.environ if environ is None else environ
+    token = env.get("TELEGRAM_BOT_TOKEN", "")
+    if not token.strip():
+        raise ConfigError("TELEGRAM_BOT_TOKEN: a non-empty value is required.")
+    ids = parse_telegram_user_ids(env.get("ALLOWED_TELEGRAM_USER_IDS", ""))
     try:
         time_zone = ZoneInfo(env.get("TIME_ZONE", _DEFAULT_TIME_ZONE).strip())
-    except ZoneInfoNotFoundError, ValueError:
+    except (ZoneInfoNotFoundError, ValueError):
         raise ConfigError("TIME_ZONE: a valid IANA time zone is required.") from None
     deye = _load_deye(env)
     street = env.get("YASNO_STREET", "").strip()
@@ -175,7 +186,7 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         env.get(key, "").strip()
         for key in ("YASNO_STREET", "YASNO_HOUSE", "NOTIFICATION_HISTORY_PATH")
     ):
-        return Config(token, tuple(ids), deye=deye, time_zone=time_zone)
+        return Config(token, ids, deye=deye, time_zone=time_zone)
     if not street or not house:
         raise ConfigError("YASNO_STREET and YASNO_HOUSE are required.")
     history = Path(env.get("NOTIFICATION_HISTORY_PATH", ""))
@@ -183,9 +194,7 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         raise ConfigError(
             "NOTIFICATION_HISTORY_PATH: an absolute file path is required."
         )
-    return Config(
-        token, tuple(ids), street, house, history, deye=deye, time_zone=time_zone
-    )
+    return Config(token, ids, street, house, history, deye=deye, time_zone=time_zone)
 
 
 def _load_deye(env: Mapping[str, str]) -> DeyeConfig | None:

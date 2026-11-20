@@ -42,8 +42,10 @@ For first-time BotFather setup, tokens, recipient IDs, and a manual launch, see
 See [Setup and usage](docs/usage.md) for macOS and Windows PowerShell commands,
 configuration examples, logs, translation catalogs, and verification commands.
 
-For setup from a tagged checkout or source archive and manual version updates, see
-[Manual deployment](docs/deployment.md).
+For setup from a tagged checkout or source archive, run
+`uv run --no-project scripts/deploy.py`. The launcher saves settings and uses
+the system credential store for the Telegram token. Later releases can use the
+same settings and YASNO history. See [Manual deployment](docs/deployment.md).
 
 ## Layout
 

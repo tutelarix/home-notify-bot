@@ -1,6 +1,10 @@
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+import pytest
 
 from app.bot.delivery import DeliveryResult, DeliveryStatus
 from app.bot.yasno_history import History
@@ -21,6 +25,40 @@ def test_claim_survives_restart_and_is_per_recipient(tmp_path: Path) -> None:
         assert not history.claim("interrupted", 123)
         assert history.claim("event", 456)
         assert history.outcome("interrupted", 123) == "unconfirmed"
+
+
+def test_claim_surfaces_a_storage_constraint_added_after_opening(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "history.sqlite"
+    with History(path) as history:
+        assert history.claim("event", 123)
+        with closing(sqlite3.connect(path)) as database:
+            database.execute(
+                "CREATE UNIQUE INDEX identity_only ON notifications(identity)"
+            )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            history.claim("event", 456)
+
+        assert history.outcome("event", 123) == "unconfirmed"
+        assert history.outcome("event", 456) is None
+
+
+def test_new_history_is_versioned_and_legacy_history_keeps_its_data(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "history.sqlite"
+    with History(path) as history:
+        assert history.claim("event", 123)
+    with closing(sqlite3.connect(path)) as database:
+        assert database.execute("PRAGMA user_version").fetchone() == (1,)
+        # Reproduce the metadata of a database produced before schema versioning.
+        database.execute("PRAGMA user_version = 0")
+    with History(path) as history:
+        assert not history.claim("event", 123)
+    with closing(sqlite3.connect(path)) as database:
+        assert database.execute("PRAGMA user_version").fetchone() == (0,)
 
 
 def test_restart_uses_fresh_schedule_but_history_prevents_duplicate(
@@ -49,10 +87,6 @@ def test_restart_uses_fresh_schedule_but_history_prevents_duplicate(
 
 
 def test_corrupted_or_unwritable_storage_fails_closed(tmp_path: Path) -> None:
-    import sqlite3
-
-    import pytest
-
     path = tmp_path / "corrupt.sqlite"
     path.write_bytes(b"fictional invalid database")
     with pytest.raises(sqlite3.Error):
@@ -108,10 +142,6 @@ def test_state_and_identity_are_persisted_together(tmp_path: Path) -> None:
 
 
 def test_invalid_identity_rolls_back_observed_state(tmp_path: Path) -> None:
-    import sqlite3
-
-    import pytest
-
     with History(tmp_path / "history.sqlite") as history:
         history.set_marker("household:state", "invalid JSON")
         history.set_marker("household:emergency", "false")

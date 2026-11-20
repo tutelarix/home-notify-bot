@@ -33,6 +33,10 @@ source-exclude = [".DS_Store"]
 target-version = "py314"
 
 [tool.ruff.per-file-target-version]
+"app/core/config.py" = "py310"
+"app/core/deployment_settings.py" = "py310"
+"app/core/windows_credentials.py" = "py310"
+"app/schedules/yasno_history_schema.py" = "py310"
 "scripts/deploy.py" = "py310"
 
 [tool.poe.tasks]
