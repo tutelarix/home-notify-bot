@@ -43,6 +43,7 @@
   "status.no_outages": "За даними YASNO, для нашої групи заплановані відключення не застосовуються",
   "status.fresh_waiting": "Очікуємо свіжі дані YASNO",
   "status.check_failed": "⚠️ <b>Перевірка YASNO не вдалася</b>",
+  "status.check_failed_date": "⚠️ <b>Не вдалося перевірити графік на {date}</b>",
   "status.monitor_unavailable": "Монітор графіків недоступний",
   "status.checked": "🔄 Перевірено: {time}",
   "status.never_checked": "🔄 Успішної перевірки YASNO ще не було",

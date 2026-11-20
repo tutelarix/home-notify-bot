@@ -46,6 +46,8 @@ def _line(
     time_zone: ZoneInfo,
     stale: bool = False,
 ) -> str:
+    if tomorrow and stale and day is not None and day.status is ScheduleStatus.WAITING:
+        return ""
     today = expected - timedelta(days=int(tomorrow))
     prefix = (
         format_day_heading(expected, today=today if source_zone == time_zone else None)
@@ -172,6 +174,18 @@ def _emergency_is_current(snapshot: StatusSnapshot, today: date) -> bool:
     )
 
 
+def _check_failure_notice(snapshot: StatusSnapshot, source_zone: ZoneInfo) -> str:
+    if not snapshot.unavailable and snapshot.checked_at is not None:
+        today = snapshot.checked_at.astimezone(source_zone).date()
+        tomorrow = today + timedelta(days=1)
+        today_confirmed = snapshot.confirmed_today == today
+        tomorrow_confirmed = snapshot.confirmed_tomorrow == tomorrow
+        if today_confirmed != tomorrow_confirmed:
+            failed = tomorrow if today_confirmed else today
+            return translate("status.check_failed_date").format(date=f"{failed:%d.%m}")
+    return translate("status.check_failed")
+
+
 def format_schedule_overview(
     snapshot: StatusSnapshot,
     *,
@@ -192,7 +206,7 @@ def format_schedule_overview(
     if snapshot.unavailable:
         lines.append(translate("status.monitor_unavailable"))
     elif snapshot.failed:
-        lines.append(translate("status.check_failed"))
+        lines.append(_check_failure_notice(snapshot, source_zone))
     today = now.astimezone(source_zone).date()
     by_date = _display_days(snapshot, today)
     current = by_date.get(today)
@@ -236,7 +250,7 @@ def _status_sections(
         ),
     ]
     if snapshot.failed:
-        lines.append(translate("status.check_failed"))
+        lines.append(_check_failure_notice(snapshot, source_zone))
     if snapshot.unavailable:
         lines.append(translate("status.monitor_unavailable"))
     if snapshot.successful_at is None and not snapshot.days:
@@ -265,6 +279,12 @@ def _status_sections(
         key = "status.next_date." if dated else "status.next."
         today_text += "\n\n" + translate(key + kind).format(time=when)
     tomorrow_day = by_date.get(tomorrow)
+    if (
+        tomorrow_day is not None
+        and tomorrow_day.status is ScheduleStatus.EMERGENCY
+        and tomorrow not in confirmed
+    ):
+        tomorrow_day = None
     tomorrow_text = ""
     if local.hour >= _TOMORROW_WAITING_HOUR or (
         tomorrow_day is not None

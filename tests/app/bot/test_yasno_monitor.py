@@ -1062,6 +1062,187 @@ async def test_lost_telegram_response_does_not_duplicate_yasno_notification(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bot_app", [_yasno_app_config], indirect=True)
+@pytest.mark.parametrize(
+    ("forecast", "confirmed_emergency"),
+    [("waiting", False), ("waiting", True), ("published", False), ("invalid", False)],
+)
+async def test_yasno_response_is_reflected_in_both_commands(
+    bot_app: Any,
+    kyiv_zone: ZoneInfo,
+    monkeypatch: pytest.MonkeyPatch,
+    forecast: str,
+    confirmed_emergency: bool,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock, PropertyMock
+
+    from app.schedules.yasno_planner import Planner
+
+    monkeypatch.setattr(asyncio, "sleep", _REAL_SLEEP)
+    monkeypatch.setattr("app.bot.yasno_monitor._TICK_SECONDS", 0.01)
+    monkeypatch.setattr(Planner, "next_refresh_seconds", PropertyMock(return_value=0))
+    midnight = datetime(2026, 11, 20, tzinfo=kyiv_zone)
+    tomorrow = midnight + timedelta(days=1)
+    initial = midnight.replace(hour=15, minute=42)
+    checked = initial.replace(minute=51)
+    repeated = checked + timedelta(minutes=1)
+    placeholder = {"start": 0, "end": 1440, "type": "NotPlanned"}
+    current = {
+        "date": midnight.isoformat(),
+        "status": "ScheduleApplies",
+        "slots": [
+            {"start": start, "end": end, "type": kind}
+            for start, end, kind in (
+                (0, 270, "NotPlanned"),
+                (270, 450, "Definite"),
+                (450, 870, "NotPlanned"),
+                (870, 1170, "Definite"),
+                (1170, 1440, "NotPlanned"),
+            )
+        ],
+    }
+    tomorrow_record: dict[str, object] = {
+        "date": tomorrow.isoformat(),
+        "status": "WaitingForSchedule",
+        "slots": [placeholder],
+    }
+    if forecast == "published":
+        tomorrow_record.update(
+            status="ScheduleApplies",
+            slots=[
+                {"start": 0, "end": 480, "type": "NotPlanned"},
+                {"start": 480, "end": 600, "type": "Definite"},
+                {"start": 600, "end": 1440, "type": "NotPlanned"},
+            ],
+        )
+    elif forecast == "invalid":
+        tomorrow_record["slots"] = [{**placeholder, "type": "Definite"}]
+    initial_current = (
+        {"date": midnight.isoformat(), "status": "EmergencyShutdowns", "slots": []}
+        if confirmed_emergency
+        else current
+    )
+    initial_forecast = {
+        "date": tomorrow.isoformat(),
+        "status": "EmergencyShutdowns",
+        "slots": [],
+    }
+    responses = iter(
+        [
+            (initial, initial, initial_current, initial_forecast),
+            (checked, checked, current, tomorrow_record),
+            (repeated, checked, current, tomorrow_record),
+        ]
+    )
+    clock = Mock()
+    clock.now.return_value = initial
+    monkeypatch.setattr("app.bot.yasno_monitor.datetime", clock)
+    monkeypatch.setattr("app.bot.yasno_handlers.datetime", clock)
+    monkeypatch.setattr("app.bot.handlers.datetime", clock)
+    address = {
+        "regions": [
+            {"value": "Київ", "id": 25, "hasCities": False, "dsos": [{"id": 902}]}
+        ],
+        "streets": [{"value": "Fictional Street", "id": 5}],
+        "houses": [{"value": "7", "id": 8}],
+        "group": {"group": 49, "subgroup": 1},
+    }
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        if endpoint in address:
+            return httpx.Response(200, json=address[endpoint])
+        assert endpoint == "planned-outages"
+        response = next(responses, None)
+        if response is None:
+            await asyncio.Future[None]()
+            raise AssertionError("Unexpected extra refresh completion.")
+        stamp, updated, today_data, tomorrow_data = response
+        clock.now.return_value = stamp
+        return httpx.Response(
+            200,
+            json={
+                "49.1": {
+                    "updatedOn": updated.isoformat(),
+                    "today": today_data,
+                    "tomorrow": tomorrow_data,
+                }
+            },
+        )
+
+    app, calls, _ = bot_app
+    monitor = app.bot_data["schedule_monitor"]
+    assert isinstance(monitor, Monitor)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(
+            "app.bot.yasno_monitor.httpx", SimpleNamespace(AsyncClient=lambda: client)
+        )
+        await app.start()
+        try:
+            async with asyncio.timeout(2):
+                while monitor.status.checked_at != repeated:
+                    await asyncio.sleep(0.01)
+            notifications = calls.copy()
+            calls.clear()
+            for command in ("/power_schedule", "/status"):
+                update = Update.de_json(
+                    {
+                        "update_id": 1,
+                        "message": {
+                            "message_id": 1,
+                            "date": 1,
+                            "chat": {"id": 123, "type": "private"},
+                            "from": {
+                                "id": 123,
+                                "is_bot": False,
+                                "first_name": "Example",
+                            },
+                            "text": command,
+                            "entities": [
+                                {
+                                    "type": "bot_command",
+                                    "offset": 0,
+                                    "length": len(command),
+                                }
+                            ],
+                        },
+                    },
+                    app.bot,
+                )
+                await app.process_update(update)
+        finally:
+            await app.stop()
+
+    detail, overview = (call["text"] for call in calls)
+    assert translate("status.location").format(group="49.1") in detail
+    assert "04:30–07:30" in detail and "14:30–19:30" in detail
+    assert ("🗓" in detail) is (forecast == "published")
+    assert ("08:00–10:00" in detail) is (forecast == "published")
+    assert translate("status.next.restoration").format(time="19:30") in detail
+    assert translate("overview.next.restoration").format(time="19:30") in overview
+    for text in (detail, overview):
+        assert ("Не вдалося перевірити графік на 21.11" in text) is (
+            forecast == "invalid"
+        )
+        assert translate("status.check_failed") not in text
+        assert translate("schedule.stale") not in text
+        assert translate("status.emergency") not in text
+        assert translate("overview.emergency_stale") not in text
+        assert translate("schedule.resumed") not in text
+    if forecast == "invalid":
+        assert "20.11.2026 о 15:42" in detail
+    else:
+        assert translate("status.checked").format(time="20.11.2026 о 15:52") in detail
+    recipients = [
+        int(call["chat_id"])
+        for call in notifications
+        if translate("schedule.resumed") in call["text"]
+    ]
+    assert sorted(recipients) == ([123, 456] if confirmed_emergency else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_app", [_yasno_app_config], indirect=True)
 @pytest.mark.parametrize("newer_cancels", [False, True])
 async def test_older_tomorrow_preserves_reminder_and_power_schedule(
     bot_app: Any,
@@ -1418,7 +1599,11 @@ async def test_detailed_schedule_tracks_freshness_per_day_after_partial_refresh(
         max_text_length=_MAX_TEXT_LENGTH,
         source_zone=kyiv_zone,
     )
-    assert translate("status.check_failed") in text
+    if followed_by_failure:
+        assert translate("status.check_failed") in text
+    else:
+        failed_date = "17.11" if invalid_day == "today" else "18.11"
+        assert translate("status.check_failed_date").format(date=failed_date) in text
     today_text, tomorrow_text = text.split("🗓", 1)
     for day, section in (("today", today_text), ("tomorrow", tomorrow_text)):
         stale = followed_by_failure or day == invalid_day
@@ -1583,7 +1768,7 @@ async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
         in text
     )
     assert "10:00–12:00" in text
-    assert translate("status.check_failed") in text
+    assert translate("status.check_failed_date").format(date="16.11") in text
     for recipient in (123, 456):
         texts = [message for target, message in calls if target == recipient]
         assert len(texts) == (3 if emergency else 2)
@@ -1630,7 +1815,6 @@ async def test_overview_distinguishes_partial_yasno_response_from_transport_fail
     overview = format_schedule_overview(
         view, now=sequence[-1][0], source_zone=kyiv_zone
     )
-    assert translate("status.check_failed") in overview
     if emergency:
         assert view.emergency
         assert overview.splitlines()[:2] == [
@@ -1640,6 +1824,7 @@ async def test_overview_distinguishes_partial_yasno_response_from_transport_fail
         assert translate("status.emergency") not in overview
         assert translate("overview.emergency_stale") in overview
     else:
+        assert translate("status.check_failed_date").format(date="17.11") in overview
         assert translate("overview.next.outage").format(time="09:00") in overview
 
 

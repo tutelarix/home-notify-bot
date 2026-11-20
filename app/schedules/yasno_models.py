@@ -78,6 +78,16 @@ def decode_day(raw: object, expected: date, *, source_zone: ZoneInfo) -> DaySche
         slots = raw["slots"]
         if not isinstance(slots, list):
             raise TypeError("Invalid slots.")
+        if status is ScheduleStatus.WAITING:
+            # The source may represent pending publication with an all-day placeholder.
+            match slots:
+                case [{"start": slot_start, "end": slot_end, "type": "NotPlanned"}] if (
+                    type(slot_start) is int
+                    and type(slot_end) is int
+                    and slot_start == 0
+                    and slot_end == _MINUTES_PER_DAY
+                ):
+                    slots = []
         if status is not ScheduleStatus.APPLIES:
             if slots:
                 raise ValueError("Unexpected slots for inactive schedule.")
