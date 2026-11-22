@@ -99,6 +99,11 @@ delivery code. When testing how components are connected, create the bot
 through its normal application factory and substitute the source readers and
 Telegram transport.
 
+In bot behavior tests, build expected localized messages from explicit
+translation keys and test their values, structure, and delivery as relevant.
+Use literal translated text only when testing localization or specific approved
+wording.
+
 ## Code conventions
 
 - Replace numeric literals that encode behavior or policy with descriptive named
@@ -145,6 +150,11 @@ CLI diagnostics, and logs in English. Bot-facing messages default to Ukrainian.
 Use `translate` from `app.i18n.messages` and stable message keys.
 Add languages as JSON catalogs; unknown locales and missing translated keys
 fall back to Ukrainian. Missing default-language keys raise `KeyError`.
+
+Before implementing a new feature or changing an existing one, show the user
+every new or changed notification template and get their approval. Include the
+exact wording, icons, and layout. Preserve previously approved templates unless
+the user approves a specific change.
 
 Use the standard `logging` module rather than `print`, with application logger
 `home_notify_bot`. See [Operational logs](docs/usage.md#operational-logs) for
