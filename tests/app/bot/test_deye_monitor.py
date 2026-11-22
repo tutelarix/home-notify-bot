@@ -593,6 +593,8 @@ async def test_availability_notices_use_independent_delivery_cycles(
         await asyncio.wait_for(sleeping.get(), 1)
 
     async def assert_broadcast(expected: str) -> None:
+        stamp = clock().astimezone(kyiv_zone).strftime("%d.%m.%Y о %H:%M")
+        expected += "\n" + translate("inverter.notice.observed").format(time=stamp)
         assert {await asyncio.wait_for(sent.get(), 1) for _ in range(2)} == {
             (123, expected),
             (456, expected),
@@ -620,9 +622,14 @@ async def test_availability_notices_use_independent_delivery_cycles(
         assert sent.empty() and monitor.status.grid_present is None
         await advance(3840)
         expected = translate("inverter.notice.recovered")
-        if verified_signal:
-            expected += "\n" + translate("inverter.grid_absent")
-        expected += "\n" + translate("inverter.notice.relay_disconnected")
+        grid_line = (
+            f"⚡ <b>{translate('inverter.grid_unavailable')}</b>"
+            if verified_signal
+            else translate("inverter.grid_unknown")
+        )
+        expected += (
+            f"\n{grid_line}\n🏠 <b>{translate('inverter.apartment.disconnected')}</b>"
+        )
         expected += "\n" + translate("inverter.notice.time_unknown")
         await assert_broadcast(expected)
         assert monitor.status.grid_present is (False if verified_signal else None)
@@ -690,8 +697,8 @@ async def test_unavailable_deadline_is_checked_even_before_a_successful_poll(
     monitor.start()
     try:
         await asyncio.wait_for(sleeps.get(), 1)
-        for stamp in (30, 60, 90):
-            await advance(stamp)
+        for poll_at in (30, 60, 90):
+            await advance(poll_at)
         delay = await advance(120)
         assert sent.empty()
         if first_failure_seconds:
@@ -700,18 +707,27 @@ async def test_unavailable_deadline_is_checked_even_before_a_successful_poll(
                 30 - first_failure_seconds
             )
             assert reads == [0, 30, 60, 90, 120]
-            assert await asyncio.wait_for(sent.get(), 1) == translate(
-                "inverter.notice.unavailable"
+            stamp = clock().astimezone(kyiv_zone).strftime("%d.%m.%Y о %H:%M")
+            assert await asyncio.wait_for(sent.get(), 1) == (
+                translate("inverter.notice.unavailable")
+                + "\n"
+                + translate("inverter.notice.observed").format(time=stamp)
             )
         await advance(150)
         assert not monitor.status.failed
         if not first_failure_seconds:
-            assert await asyncio.wait_for(sent.get(), 1) == translate(
-                "inverter.notice.unavailable"
+            stamp = clock().astimezone(kyiv_zone).strftime("%d.%m.%Y о %H:%M")
+            assert await asyncio.wait_for(sent.get(), 1) == (
+                translate("inverter.notice.unavailable")
+                + "\n"
+                + translate("inverter.notice.observed").format(time=stamp)
             )
         await advance(180)
-        assert await asyncio.wait_for(sent.get(), 1) == translate(
-            "inverter.notice.recovered"
+        stamp = clock().astimezone(kyiv_zone).strftime("%d.%m.%Y о %H:%M")
+        assert await asyncio.wait_for(sent.get(), 1) == (
+            translate("inverter.notice.recovered")
+            + "\n"
+            + translate("inverter.notice.observed").format(time=stamp)
         )
         assert reads == [0, 30, 60, 90, 120, 150, 180]
         assert sent.empty()

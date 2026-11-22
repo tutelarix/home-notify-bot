@@ -24,7 +24,7 @@ from app.inverter.deye_charge import BatteryChargePlanner, ChargeCompleteNotice
 from app.inverter.deye_client import DeyeClient, DeyeReadError
 from app.inverter.deye_consumption import ConsumptionNotice, ConsumptionPlanner
 from app.inverter.deye_history import DailyHistory, DailyStatistics, GridPeriod
-from app.inverter.deye_models import InverterSnapshot, Reading
+from app.inverter.deye_models import DeyeFailure, InverterSnapshot, Reading
 from app.inverter.deye_planner import InverterNotice, InverterPlanner
 from app.utils.logging import LOGGER_NAME
 
@@ -95,7 +95,9 @@ class InverterMonitor:
         self._send = send
         self._recipient_ids = recipient_ids
         self._grid_presence = grid_presence
-        self._planner = InverterPlanner(time_zone=time_zone)
+        self._planner = InverterPlanner(
+            time_zone=time_zone, physical_grid_configured=grid_presence is not None
+        )
         self._consumption = ConsumptionPlanner(recipient_ids)
         self._charge = BatteryChargePlanner()
         self._daily = DailyHistory(time_zone=time_zone)
@@ -108,7 +110,7 @@ class InverterMonitor:
         """
         Check monotonic elapsed time and UTC observation age without I/O.
 
-        :return: One immutable snapshot; grid presence remains unverified.
+        :return: One immutable snapshot with fresh evidence, when available.
         """
         reading = self._snapshot.reading
         stale = (
@@ -156,7 +158,10 @@ class InverterMonitor:
         if self._task is None or self._task.done():
             self._snapshot = InverterSnapshot()
             self._last_success = None
-            self._planner = InverterPlanner(time_zone=self._time_zone)
+            self._planner = InverterPlanner(
+                time_zone=self._time_zone,
+                physical_grid_configured=self._grid_presence is not None,
+            )
             self._consumption = ConsumptionPlanner(self._recipient_ids)
             self._charge.gap()
             self._daily = DailyHistory(time_zone=self._time_zone)
@@ -292,14 +297,6 @@ class InverterMonitor:
             attempted.add(target)
         elif notice.kind == "recovered" and target not in attempted:
             notice = replace(notice, kind="grid")
-        if notice.battery_discharging:
-            snapshot = self.status
-            if (
-                snapshot.stale
-                or snapshot.reading is None
-                or snapshot.reading.battery_power_w <= 0
-            ):
-                notice = replace(notice, battery_discharging=False)
         return await send(
             target,
             text=format_inverter_notice(notice, time_zone=self._time_zone),
@@ -313,12 +310,12 @@ class InverterMonitor:
     ) -> None:
         while True:
             elapsed = self._monotonic()
-            notices = self._planner.due_unavailable(elapsed)
+            now = self._clock()
+            notices = self._planner.due_unavailable(elapsed, at=now)
             if queue is not None:
                 for notice in notices:
                     queue.put_nowait(notice)
             delay = poll_at - elapsed
-            now = self._clock()
             self._daily.observe_clock(now)
             until_snapshot = self._daily.seconds_until_snapshot(now)
             if until_snapshot is not None:
@@ -384,13 +381,12 @@ class InverterMonitor:
             raise DeyeReadError("Deye read crossed the daily counter boundary.")
         self._break_discontinuous_coverage(reading, started_at, sample_at)
         # A pending read can finish after the unavailability deadline.
-        unavailable = self._planner.due_unavailable(sample_at)
+        unavailable = self._planner.due_unavailable(sample_at, at=reading.observed_at)
         state_notices = self._planner.reading(
             reading.observed_at,
             grid_present=grid_present,
             relay_connected=reading.grid_relay_connected,
             frequency_visible=reading.grid_frequency_visible,
-            battery_discharging=reading.battery_power_w > 0,
         )
         consumption_notices = self._consumption.observe(reading, elapsed=sample_at)
         charge_notice = None
@@ -406,6 +402,7 @@ class InverterMonitor:
             checked_at,
             stale=False,
             grid_present=self._planner.grid_present,
+            physical_grid_configured=self._grid_presence is not None,
         )
         notices: tuple[_Notice, ...] = (
             *unavailable,
@@ -427,19 +424,25 @@ class InverterMonitor:
                 started = self._monotonic()
                 try:
                     notices = await self._poll(started)
-                except Exception:  # noqa: BLE001 - isolate acquisition from other integrations
+                except Exception as error:  # noqa: BLE001 - isolate acquisition from other integrations
                     self._consumption.gap()
                     self._charge.gap()
                     checked_at = self._clock()
                     notices = self._planner.failure(
                         checked_at, elapsed=self._monotonic()
                     )
+                    failure = None
+                    if isinstance(error, DeyeReadError):
+                        failure = error.reason
+                    elif isinstance(error, TimeoutError):
+                        failure = DeyeFailure.TIMEOUT
                     self._snapshot = replace(
                         self._snapshot,
                         checked_at=checked_at,
                         failed=True,
                         stale=True,
                         grid_present=None,
+                        failure=failure,
                     )
                     logger.warning(
                         "Deye acquisition failed; current measurements are unavailable."

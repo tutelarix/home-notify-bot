@@ -14,6 +14,7 @@ from pymodbus.pdu import ExceptionResponse, ModbusPDU
 from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
 
 from app.inverter.deye_client import DeyeClient, DeyeReadError
+from app.inverter.deye_models import DeyeFailure
 
 _NOW = datetime(2026, 11, 17, 10, tzinfo=UTC)
 _HOST = "inverter.example.invalid"
@@ -149,6 +150,9 @@ async def test_optional_soc_read_failure_keeps_valid_core_and_other_soc(
         "unit",
         "function",
         "exception",
+        "exception_unit",
+        "exception_function",
+        "exception_transaction",
         "protocol",
         "connect",
     ],
@@ -176,8 +180,13 @@ async def test_invalid_acquisition_fails_without_retry(kind: str) -> None:
             response.dev_id = _UNIT_ID + 1
         elif kind == "function":
             response.function_code = 4
-        elif kind == "exception":
-            response = ExceptionResponse(3, 2)
+        elif kind.startswith("exception"):
+            response = ExceptionResponse(
+                4 if kind == "exception_function" else 3,
+                6,
+                _UNIT_ID + 1 if kind == "exception_unit" else _UNIT_ID,
+                0 if kind == "exception_transaction" else 1,
+            )
         power = ReadHoldingRegistersResponse(
             dev_id=_UNIT_ID, transaction_id=2, registers=[0] * 26
         )
@@ -185,9 +194,29 @@ async def test_invalid_acquisition_fails_without_retry(kind: str) -> None:
     reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID, client=transport)
     with pytest.raises(DeyeReadError) as error:
         await reader.read()
+    expected = {
+        "protocol": None,
+        "exception": None,
+        "connect": DeyeFailure.CONNECTION,
+    }.get(kind, DeyeFailure.RESPONSE)
+    assert error.value.reason is expected
     assert "FICTIONAL_SECRET" not in str(error.value)
     assert transport.read_holding_registers.await_count <= 1
     transport.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_invalid_observation_clock_is_not_a_response_error() -> None:
+    reader = DeyeClient(
+        _HOST,
+        port=_PORT,
+        unit_id=_UNIT_ID,
+        client=_transport(),
+        clock=lambda: _NOW.replace(tzinfo=None),
+    )
+    with pytest.raises(DeyeReadError) as error:
+        await reader.read()
+    assert error.value.reason is None
 
 
 @pytest.mark.asyncio
@@ -210,8 +239,9 @@ async def test_timeout_and_cancellation_close_transport(cancel: bool) -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
     else:
-        with pytest.raises(DeyeReadError):
+        with pytest.raises(DeyeReadError) as error:
             await asyncio.wait_for(task, timeout=6)
+        assert error.value.reason is DeyeFailure.TIMEOUT
     transport.close.assert_called_once()
 
 

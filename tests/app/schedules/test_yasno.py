@@ -137,10 +137,14 @@ async def test_rollover_response_keeps_the_known_midnight_notification(
     if crossed:
         planner.reconcile(reply, now=received, elapsed=60)
         (notice,) = planner.due(now=received)
-        assert (notice.key, notice.values["kind"], notice.values["time"]) == (
+        assert (
+            notice.key,
+            notice.values["kind"],
+            datetime.fromisoformat(notice.values["event"]),
+        ) == (
             "schedule.at",
             "outage",
-            "00:00",
+            midnight,
         )
         assert planner.due(now=received) == ()
         assert reply.today == (previous if layout == "previous_day" else current)

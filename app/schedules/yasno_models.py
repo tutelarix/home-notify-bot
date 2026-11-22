@@ -42,6 +42,31 @@ class DaySchedule:
     outages: tuple[Interval, ...]
 
 
+def schedule_periods(
+    day: DaySchedule, *, source_zone: ZoneInfo
+) -> tuple[tuple[Interval, bool], ...]:
+    """
+    Derive alternating outage and supply periods from a confirmed schedule.
+
+    :param day: Validated schedule evidence for one source calendar date.
+    :param source_zone: Zone used to establish the day's boundaries.
+    :return: Each known interval paired with whether it represents an outage.
+    """
+    if day.status not in (ScheduleStatus.APPLIES, ScheduleStatus.NO_OUTAGES):
+        return ()
+    start = datetime.combine(day.day, time(), tzinfo=source_zone)
+    finish = datetime.combine(day.day + timedelta(days=1), time(), tzinfo=source_zone)
+    periods = []
+    for outage in day.outages:
+        if start.astimezone(UTC) < outage.start.astimezone(UTC):
+            periods.append((Interval(start, outage.start), False))
+        periods.append((outage, True))
+        start = outage.end
+    if start.astimezone(UTC) < finish.astimezone(UTC):
+        periods.append((Interval(start, finish), False))
+    return tuple(periods)
+
+
 def _boundary(day: date, minutes: int, source_zone: ZoneInfo) -> datetime:
     naive = datetime.combine(day, time()) + timedelta(minutes=minutes)
     candidates = {

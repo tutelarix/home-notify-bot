@@ -270,13 +270,17 @@ boundaries and durations are omitted.
 In `/power_schedule`, an unpublished tomorrow schedule is mentioned only from 19:00
 Kyiv time. A published tomorrow schedule is shown immediately, and automatic
 publication notifications are not delayed until 19:00.
+The short `/status` shows the current and following confirmed schedule intervals
+when a planned transition is known. If the group has no planned outages or the
+next day's schedule is unpublished, the reply can report that status directly.
 
-Each failed source check is logged immediately. After 1200 seconds of continuous
-failure the bot attempts one warning, then one recovery message after valid
-complete data returns. Rate limiting postpones requests. A request has a
-10-second timeout and a refresh cycle a 30-second budget; these are distinct
-from the ten-minute polling interval. Last-known applicable schedules in the
-current process carry a staleness label. Every restart requires fresh data.
+Each failed or incomplete source check is logged immediately. After 1200 seconds
+without a complete successful check, the bot attempts one warning, then one
+recovery message after valid complete data returns. Rate limiting postpones
+requests. A request has a 10-second timeout and a refresh cycle has a
+30-second budget. The polling interval is ten minutes. Last-known applicable
+schedules in the current process carry a staleness label. Every restart requires
+fresh data.
 
 History reserves each logical notification per recipient before sending.
 Confirmed, rejected, unconfirmed and interrupted cycles are not replayed.
@@ -376,24 +380,31 @@ detects the grid and 0 Hz means it does not. Register 194 reports whether the
 inverter relay connects the home to the grid. Other values leave the respective
 signal unknown. Zero grid import does not determine either state.
 
-`/status` and `/inverter` show whether the inverter detects the grid using
-the latest fresh frequency reading. If the frequency is invalid, the latest
-read failed, or the reading is stale or missing, they show an unknown state.
-`/inverter` reports the relay connection separately. It also shows voltage and
-frequency on the grid input (registers 150 and 79) and the home LOAD output
-(registers 157 and 192), including when the relay is open. A dash marks an
-unavailable value, including readings above the software limits of 500 V and
-100 Hz. When both readings are available but only one is zero, the affected
-line shows two dashes. When both readings are zero, both zero values are shown.
+`/status` and `/inverter` show grid availability first and apartment connection
+second. They normally use fresh observations of frequency and relay position.
+If a separate verified grid signal is supplied, commands and notifications use
+its confirmed state. They show grid availability as unknown while that signal
+is missing or disputed. The grid can be available while the relay is open.
+`/inverter` groups power, voltage, and frequency for the grid input and the
+apartment LOAD output. A dash marks an unavailable value, including readings
+above the software limits of 500 V and 100 Hz. When a voltage and frequency pair
+has one zero and one nonzero value,
+the response uses a dash for each. A pair of zero values appears as measured.
 The displayed voltages and LOAD frequency do not determine grid state.
+If readings are stale or a check fails, `/inverter` shows the status and time
+of the latest attempt. It includes a short failure reason when available and
+uses the general read-failure message for a valid Modbus refusal.
 
-Automatic notices require two matching readings per signal. The first confirmed state sets
-the baseline. Later notices show the time of the first matching reading during
-continuous observation. After a gap, two fresh matching readings are needed
-and a changed state is reported with an unknown transition time. Changes
-confirmed in the same poll share one message. Changes confirmed in later polls
-arrive separately. A transition confirmed in the same poll as Deye recovery
+Automatic notices require two matching readings per signal. The first confirmed
+state sets the baseline. Later notices list grid availability and apartment
+connection in the same order as the commands. They highlight confirmed changes
+and label an unconfirmed companion state as unknown. Each transition shows the
+time of the first matching reading during continuous observation. After a gap,
+two fresh matching readings are needed and the transition time is unknown.
+Changes confirmed in the same poll share one message. Changes confirmed in
+later polls arrive separately. A transition confirmed in the same poll as Deye recovery
 shares the recovery message for recipients of the unavailability warning.
+Availability warnings and recovery messages include the time of confirmation.
 The integration has offline tests; new Deye hardware operation and Windows runtime
 acceptance must be checked separately. Deye endpoint details are suppressed in
 library diagnostics; application failures use fixed safe messages.
@@ -431,10 +442,11 @@ level. Completion can be detected below 100% or with individual levels missing.
 
 Open `/power_stats` in your private chat and use the day buttons. The report shows
 the inverter's daily counters in kWh as of the displayed time, which can include
-energy accumulated before this bot run. Grid coverage is shown separately from
-those counters. Coverage starts from this run's observations and missing coverage
-is marked as unknown. The report shows up to 40 recent periods to fit Telegram's
-message size and indicates when earlier periods are omitted.
+energy accumulated before this bot run. The grid timeline appears when the run
+contains confirmed grid observations for the selected date. It identifies gaps
+in those observations and shows up to 40 recent periods. The default Deye
+configuration leaves verified physical grid observations unavailable for this
+timeline.
 
 The monitor schedules one serialized reading at 23:59 local time. The report uses
 the observed timestamp. A missed or failed final sample uses the last suitable

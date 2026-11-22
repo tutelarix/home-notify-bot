@@ -30,6 +30,41 @@ def _assert_no_next_event(text: str) -> None:
         assert translate(key).partition("{time}")[0] not in text
 
 
+@pytest.mark.parametrize(
+    ("state", "message_key", "expected_time"),
+    [
+        ("failed", "status.last_successful_check", "20.11.2026 о 13:43"),
+        ("unavailable", "status.last_successful_check", "20.11.2026 о 13:43"),
+        ("successful", "status.checked", "20.11.2026 о 15:52"),
+        ("never_successful", "status.never_checked", None),
+    ],
+)
+def test_power_schedule_labels_last_success_after_failed_checks(
+    kyiv_zone: ZoneInfo, state: str, message_key: str, expected_time: str | None
+) -> None:
+    checked = datetime(2026, 11, 20, 15, 52, tzinfo=kyiv_zone)
+    earlier = checked.replace(hour=13, minute=43)
+    day = DaySchedule(checked.date(), ScheduleStatus.NO_OUTAGES, ())
+    successful_at = {
+        "failed": earlier,
+        "unavailable": earlier,
+        "successful": checked,
+        "never_successful": None,
+    }[state]
+    snapshot = StatusSnapshot(
+        "2.1",
+        (day,) if successful_at is not None else (),
+        checked_at=checked,
+        successful_at=successful_at,
+        failed=state in ("failed", "never_successful"),
+        unavailable=state == "unavailable",
+    )
+    (message,) = format_status_messages(
+        snapshot, now=checked, source_zone=kyiv_zone, max_text_length=4096
+    )
+    assert message.splitlines()[-1] == translate(message_key).format(time=expected_time)
+
+
 def test_status_keeps_source_day_and_displays_event_in_configured_zone(
     kyiv_zone: ZoneInfo,
 ) -> None:
@@ -76,7 +111,8 @@ def test_confirmed_today_and_stale_tomorrow_are_distinguished_in_both_views(
     current, following = detailed.split("🗓", 1)
     assert translate("status.no_outages") in current
     assert translate("schedule.stale") not in current
-    assert translate("schedule.stale") in following and "08:00–10:00" in following
+    assert translate("status.check_failed_section") in following
+    assert "08:00–10:00" in following
     _assert_no_next_event(detailed)
 
 
@@ -98,6 +134,7 @@ def test_cached_emergency_is_labeled_in_both_views(
     for render in (format_schedule_overview, format_status):
         text = render(snapshot, now=schedule_now, source_zone=kyiv_zone)
         assert translate("overview.emergency_stale") in text
+        assert translate("overview.emergency") not in text
         assert translate("status.emergency") not in text
         _assert_no_next_event(text)
 
@@ -132,13 +169,16 @@ def test_emergency_requires_confirmed_cancellation_before_claiming_next_event(
     snapshot = StatusSnapshot(
         "2.1", (today,), schedule_now, schedule_now, failed=True, emergency=True
     )
-    for render, key in (
-        (format_schedule_overview, "overview.next.outage"),
-        (format_status, "status.next.outage"),
+    for render, label, event in (
+        (format_schedule_overview, "overview.emergency_stale", "15:00–17:00"),
+        (
+            format_status,
+            "overview.emergency_stale",
+            translate("status.next.outage").format(time="15:00"),
+        ),
     ):
-        event = translate(key).format(time="15:00")
         stale = render(snapshot, now=schedule_now, source_zone=kyiv_zone)
-        assert translate("overview.emergency_stale") in stale and event not in stale
+        assert translate(label) in stale and event not in stale
         fresh = replace(snapshot, emergency=False, confirmed_today=today.day)
         assert event in render(fresh, now=schedule_now, source_zone=kyiv_zone)
 
@@ -184,9 +224,15 @@ def test_emergency_is_current_only_after_confirmation_for_today(
         confirmed_today=current.day if current_confirmed else previous.day,
         confirmed_tomorrow=None if current_confirmed else current.day,
     )
-    expected = "status.emergency" if current_confirmed else "overview.emergency_stale"
-    unexpected = "overview.emergency_stale" if current_confirmed else "status.emergency"
-    for render in (format_schedule_overview, format_status):
+    for render, active, stale in (
+        (
+            format_schedule_overview,
+            "overview.emergency",
+            "overview.emergency_stale",
+        ),
+        (format_status, "status.emergency", "overview.emergency_stale"),
+    ):
+        expected, unexpected = (active, stale) if current_confirmed else (stale, active)
         text = render(view, now=now, source_zone=kyiv_zone)
         assert text.count(translate(expected)) == 1
         assert translate(unexpected) not in text
@@ -370,7 +416,7 @@ def test_each_day_has_schedule_basis_or_stale_label(
         source_zone=kyiv_zone,
     )
     assert translate("schedule.basis") not in failed
-    assert failed.count(translate("schedule.stale")) == 2
+    assert failed.count(translate("status.prior_schedule")) == 2
 
 
 def test_overview_dates_tomorrow_event_and_omits_it_when_suspended(
@@ -387,7 +433,16 @@ def test_overview_dates_tomorrow_event_and_omits_it_when_suspended(
     snapshot = StatusSnapshot("2.1", (today, next_day), now, now)
     assert format_schedule_overview(
         snapshot, now=now, source_zone=kyiv_zone
-    ) == translate("overview.next_date.outage").format(time="17.11.2026 о 08:00")
+    ).splitlines()[-2:] == [
+        translate("overview.following.outage"),
+        translate("schedule.period").format(
+            indent="",
+            icon="▪️",
+            start="17.11.2026 · 08:00",
+            end="10:00",
+            duration=translate("schedule.hours").format(count=2),
+        ),
+    ]
     assert format_schedule_overview(
         replace(snapshot, emergency=True), now=now, source_zone=kyiv_zone
     ) == translate("overview.emergency_stale")
@@ -402,9 +457,102 @@ def test_midnight_boundary_needs_following_day_evidence(
     day = DaySchedule(now.date(), ScheduleStatus.APPLIES, (Interval(start, midnight),))
     snapshot = StatusSnapshot("2.1", (day,), now, now)
     _assert_no_next_event(format_status(snapshot, now=now, source_zone=kyiv_zone))
-    assert format_schedule_overview(
-        snapshot, now=now, source_zone=kyiv_zone
-    ) == translate("overview.no_planned_event")
+    compact = format_schedule_overview(snapshot, now=now, source_zone=kyiv_zone)
+    assert compact.splitlines() == [
+        translate("overview.current.outage"),
+        translate("overview.outage_from").format(time="22:00"),
+    ]
+
+
+@pytest.mark.parametrize("restoration_known", [True, False])
+def test_overview_after_startup_does_not_infer_an_outage_start_at_midnight(
+    kyiv_zone: ZoneInfo,
+    schedule_now: datetime,
+    restoration_known: bool,
+) -> None:
+    midnight = schedule_now.replace(hour=0, minute=0)
+    now = midnight + timedelta(minutes=15)
+    end = midnight + (timedelta(hours=2) if restoration_known else timedelta(days=1))
+    today = DaySchedule(now.date(), ScheduleStatus.APPLIES, (Interval(midnight, end),))
+    snapshot = StatusSnapshot("2.1", (today,), now, now, confirmed_today=today.day)
+    text = format_schedule_overview(snapshot, now=now, source_zone=kyiv_zone)
+    expected = [translate("overview.current.outage")]
+    if restoration_known:
+        expected.append(translate("overview.next.restoration").format(time="02:00"))
+    assert text.splitlines() == expected
+
+
+def test_overview_preserves_confirmed_outage_duration_after_midnight(
+    kyiv_zone: ZoneInfo, schedule_now: datetime
+) -> None:
+    before = schedule_now.replace(hour=23, minute=59)
+    midnight = (before + timedelta(days=1)).replace(hour=0, minute=0)
+    yesterday = DaySchedule(
+        before.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(before.replace(hour=22, minute=0), midnight),),
+    )
+    current = DaySchedule(
+        midnight.date(),
+        ScheduleStatus.APPLIES,
+        (Interval(midnight, midnight.replace(hour=2)),),
+    )
+    snapshot = StatusSnapshot(
+        "2.1",
+        (yesterday, current),
+        before,
+        before,
+        confirmed_today=yesterday.day,
+        confirmed_tomorrow=current.day,
+    )
+    after = midnight + timedelta(minutes=1)
+    refreshed = replace(
+        snapshot,
+        days=(current,),
+        checked_at=after,
+        successful_at=after,
+        confirmed_today=current.day,
+        confirmed_tomorrow=None,
+        previous_day=yesterday,
+    )
+    for view, now, expected_start in (
+        (snapshot, before, "22:00"),
+        (snapshot, after, "16.11.2026 · 22:00"),
+        (refreshed, after, "16.11.2026 · 22:00"),
+    ):
+        text = format_schedule_overview(view, now=now, source_zone=kyiv_zone)
+        assert (
+            translate("schedule.period").format(
+                indent="",
+                icon="▪️",
+                start=expected_start,
+                end="17.11.2026 о 02:00",
+                duration=translate("schedule.hours").format(count=4),
+            )
+            in text
+        )
+
+
+@pytest.mark.parametrize("published_no_outages", [False, True])
+def test_overview_names_the_reason_when_no_transition_is_scheduled(
+    kyiv_zone: ZoneInfo, schedule_now: datetime, published_no_outages: bool
+) -> None:
+    now = schedule_now.replace(hour=23)
+    if published_no_outages:
+        day = DaySchedule(now.date(), ScheduleStatus.NO_OUTAGES, ())
+        expected = translate("overview.no_outages")
+    else:
+        day = DaySchedule(
+            now.date(),
+            ScheduleStatus.APPLIES,
+            (Interval(now.replace(hour=13), now.replace(hour=15)),),
+        )
+        expected = translate("overview.tomorrow_unpublished")
+    tomorrow = DaySchedule(now.date() + timedelta(days=1), ScheduleStatus.WAITING, ())
+    snapshot = StatusSnapshot("2.1", (day, tomorrow), now, now)
+    assert (
+        format_schedule_overview(snapshot, now=now, source_zone=kyiv_zone) == expected
+    )
 
 
 def test_overview_keeps_confirmed_emergency_when_tomorrow_check_fails(
@@ -426,7 +574,8 @@ def test_overview_keeps_confirmed_emergency_when_tomorrow_check_fails(
     )
     text = format_schedule_overview(snapshot, now=schedule_now, source_zone=kyiv_zone)
     assert translate("status.check_failed_date").format(date="17.11") in text
-    assert translate("status.emergency") in text
+    assert translate("overview.emergency") in text
+    assert translate("overview.emergency_stale") not in text
     assert "08:00" not in text
 
 
@@ -447,6 +596,9 @@ def test_overview_omits_midnight_transition_if_tomorrow_check_failed(
         failed=True,
         confirmed_today=today.day,
     )
-    assert format_schedule_overview(
-        snapshot, now=now, source_zone=kyiv_zone
-    ) == translate("status.check_failed_date").format(date="17.11")
+    text = format_schedule_overview(snapshot, now=now, source_zone=kyiv_zone)
+    assert text.splitlines() == [
+        translate("status.check_failed_date").format(date="17.11"),
+        translate("overview.current.outage"),
+        translate("overview.outage_from").format(time="22:00"),
+    ]

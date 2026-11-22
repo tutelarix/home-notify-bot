@@ -226,7 +226,7 @@ async def test_power_schedule_reads_monitor_snapshot_without_fetching(
         assert "16.11.2026 о 12:40" in text
     if mode == "failed":
         assert translate("status.check_failed") in text
-        assert translate("schedule.stale") in text
+        assert translate("status.prior_schedule") in text
     if mode == "emergency":
         assert translate("status.emergency") in text
         assert "08:00" not in text and "⏭" not in text
@@ -359,7 +359,7 @@ async def test_status_combines_only_relevant_cached_overview_lines(
         reading = None
         if deye_state != "waiting":
             registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
-            registers.update({184: 85, 194: 1})
+            registers.update({79: 5000, 184: 85, 194: 1})
             observed_at = now if deye_state == "current" else now - timedelta(hours=2)
             reading = decode_reading(registers, observed_at=observed_at)
         monitor = Mock(spec=InverterMonitor)
@@ -373,6 +373,11 @@ async def test_status_combines_only_relevant_cached_overview_lines(
         )
         app.bot_data["inverter_monitor"] = monitor
         lines = [translate("inverter.grid_unknown")]
+        if deye_state == "current":
+            lines = [
+                f"⚡ {translate('inverter.grid_available')}",
+                f"🏠 {translate('inverter.apartment.connected')}",
+            ]
         if deye_state == "waiting":
             lines.extend(
                 (translate("overview.soc_unknown"), translate("inverter.waiting"))
@@ -384,22 +389,59 @@ async def test_status_combines_only_relevant_cached_overview_lines(
             lines.append(translate("inverter.failed"))
         if deye_state in ("failed", "stale"):
             lines.append(
-                translate("inverter.checked").format(time="16.11.2026 о 10:40")
+                translate("inverter.last_measurement").format(time="16.11.2026 о 10:40")
             )
         expected.append("\n".join(lines))
     if yasno_state != "disabled":
         start = now - timedelta(hours=1)
         end = now.replace(hour=13, minute=0) if yasno_state != "finished" else now
         day = DaySchedule(now.date(), ScheduleStatus.APPLIES, (Interval(start, end),))
+        days: tuple[DaySchedule, ...] = (day,)
+        if yasno_state == "current":
+            midnight = (now + timedelta(days=1)).replace(hour=0, minute=0)
+            tomorrow = DaySchedule(
+                midnight.date(),
+                ScheduleStatus.APPLIES,
+                (Interval(midnight, midnight + timedelta(hours=2)),),
+            )
+            days = (day, tomorrow)
         schedule = Mock(spec=Monitor)
         type(schedule).status = PropertyMock(
             return_value=StatusSnapshot(
-                "2.1", (day,), now, now, failed=yasno_state == "failed"
+                "2.1", days, now, now, failed=yasno_state == "failed"
             )
         )
         app.bot_data["schedule_monitor"] = schedule
         if yasno_state == "current":
-            expected.append(translate("overview.next.restoration").format(time="13:00"))
+            period = translate("schedule.period")
+            outage_duration = " ".join(
+                (
+                    translate("schedule.hours").format(count=1),
+                    translate("schedule.minutes").format(count=20),
+                )
+            )
+            expected.append(
+                "\n".join(
+                    (
+                        translate("overview.current.outage"),
+                        period.format(
+                            indent="",
+                            icon="▪️",
+                            start="11:40",
+                            end="13:00",
+                            duration=outage_duration,
+                        ),
+                        translate("overview.following.restoration"),
+                        period.format(
+                            indent="",
+                            icon="💡",
+                            start="13:00",
+                            end="00:00",
+                            duration=translate("schedule.hours").format(count=11),
+                        ),
+                    )
+                )
+            )
         elif yasno_state == "failed":
             expected.append(translate("status.check_failed"))
         else:
@@ -597,11 +639,16 @@ async def test_power_stats_owner_can_switch_local_dates_using_cached_data(
     assert calls[1]["callback_query_id"] == "fictional-selection"
     assert int(calls[2]["chat_id"]) == 123 and calls[2]["message_id"] == 7
     assert translate("inverter.stats.partial") in calls[2]["text"]
-    assert "17.11.2026 о 23:57:15" in calls[2]["text"]
+    assert (
+        translate("inverter.stats.checked").format(
+            heading=translate("inverter.stats.title").format(date="17.11.2026"),
+            time="23:57:15",
+        )
+        in calls[2]["text"]
+    )
     assert translate("inverter.stats.load").format(energy="11,2") in calls[2]["text"]
     assert translate("inverter.stats.charge").format(energy="4,4") in calls[2]["text"]
-    assert translate("inverter.stats.unknown") in calls[2]["text"]
-    assert "23:27–23:57" in calls[2]["text"]
+    assert translate("inverter.stats.coverage") not in calls[2]["text"]
 
     await app.process_update(_stats_callback(app, selection="power_stats:today"))
     assert calls[3]["callback_query_id"] == "fictional-selection"

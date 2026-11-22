@@ -36,6 +36,42 @@ def _snapshot(schedule_now: datetime) -> Snapshot:
     return Snapshot("2.1", schedule_now, schedule_now, day, None, ())
 
 
+def test_yasno_partial_checks_warn_about_incomplete_verification(
+    kyiv_zone: ZoneInfo, schedule_now: datetime
+) -> None:
+    from dataclasses import replace
+
+    today = DaySchedule(schedule_now.date(), ScheduleStatus.NO_OUTAGES, ())
+    tomorrow = DaySchedule(today.day + timedelta(days=1), ScheduleStatus.WAITING, ())
+    full = Snapshot("2.1", schedule_now, schedule_now, today, tomorrow, ())
+    planner = Planner("fictional", source_zone=kyiv_zone)
+    planner.reconcile(full, now=schedule_now, elapsed=0)
+
+    for elapsed in (10, 610, 1209):
+        at = schedule_now + timedelta(seconds=elapsed)
+        partial = replace(
+            full, retrieved_at=at, updated_at=at, tomorrow=None, issues=("tomorrow",)
+        )
+        accepted, messages = planner.reconcile(partial, now=at, elapsed=elapsed)
+        assert accepted.today == today
+        assert messages == ()
+        assert planner.health(elapsed=elapsed) == ()
+    (warning,) = planner.health(elapsed=1210)
+    assert planner.health(elapsed=1220) == ()
+
+    at = schedule_now + timedelta(seconds=1810)
+    restored = replace(full, retrieved_at=at, updated_at=at)
+    _, (recovery,) = planner.reconcile(restored, now=at, elapsed=1810)
+    assert planner.reconcile(restored, now=at, elapsed=1810)[1] == ()
+    assert [
+        format_notification(message, source_zone=kyiv_zone)
+        for message in (warning, recovery)
+    ] == [
+        translate("schedule.source_failed"),
+        translate("schedule.source_recovered"),
+    ]
+
+
 def test_interval_rows_cover_full_day_with_indented_outages_and_electricity(
     kyiv_zone: ZoneInfo, schedule_now: datetime
 ) -> None:
@@ -75,20 +111,18 @@ def test_event_messages_show_period_and_previous_duration_without_duplicate_time
     text = format_notification(before, source_zone=kyiv_zone)
     assert (
         translate("schedule.before").format(
-            kind=translate("schedule.label.restoration"), minutes="30"
+            kind=translate("schedule.label.restoration").lower(), minutes="30"
         )
         in text
     )
     assert "💡 11:30–15:00" in text
-    assert translate("schedule.qualifier") in text.splitlines()[1]
+    assert translate("schedule.qualifier").casefold() in text.splitlines()[1].casefold()
     assert "YASNO" not in text and "<i>" not in text
     at = planner.due(now=schedule_now.replace(hour=11, minute=30))[0]
     text = format_notification(at, source_zone=kyiv_zone)
     assert text.count("<b>") == 1
     assert translate("schedule.qualifier") in text.splitlines()[1]
-    assert (
-        translate("schedule.qualifier").casefold() in text.splitlines()[-1].casefold()
-    )
+    assert translate("schedule.qualifier") not in text.splitlines()[-1]
     assert (
         translate("schedule.previous.restoration").format(
             duration=translate("schedule.hours").format(count=5)
@@ -241,7 +275,7 @@ def test_repeated_display_hour_distinguishes_outage_boundaries(
     rows = format_intervals(day, source_zone=kyiv_zone, time_zone=time_zone)
     assert row in rows
 
-    planner = Planner("fictional", source_zone=kyiv_zone, time_zone=time_zone)
+    planner = Planner("fictional", source_zone=kyiv_zone)
     planner.update(snapshot, now=start - timedelta(hours=1))
     before = planner.due(now=start - timedelta(minutes=30))[0]
     at = planner.due(now=start)[0]
@@ -249,7 +283,12 @@ def test_repeated_display_hour_distinguishes_outage_boundaries(
         before, source_zone=kyiv_zone, time_zone=time_zone
     )
     notice = format_notification(at, source_zone=kyiv_zone, time_zone=time_zone)
-    assert "01:45 (UTC-04:00) —" in notice
+    assert (
+        translate("schedule.at").format(
+            icon="🔴", kind=translate("schedule.label.outage")
+        )
+        in notice
+    )
 
 
 @pytest.mark.parametrize(

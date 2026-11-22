@@ -10,12 +10,14 @@ from struct import iter_unpack
 
 from pymodbus.client import AsyncModbusTcpClient
 from pymodbus.exceptions import ModbusException
-from pymodbus.pdu import ModbusPDU
+from pymodbus.pdu import ExceptionResponse, ModbusPDU
 from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
 
 from app.inverter.deye_models import (
     AC_VOLTAGE_REGISTERS,
     BATTERY_SOC_REGISTERS,
+    DeyeFailure,
+    DeyeMeasurementError,
     Reading,
     decode_reading,
 )
@@ -24,6 +26,7 @@ _READ_TIMEOUT_SECONDS = 5
 _OPTIONAL_READ_TIMEOUT_SECONDS = 0.5
 _READ_DEADLINE_RESERVE_SECONDS = 0.1
 _HOLDING_REGISTER_FUNCTION = 3
+_EXCEPTION_FUNCTION_FLAG = 0x80
 _REGISTER_BYTES = 2
 _REGISTER_MAX = 65535
 _READ_BLOCKS = ((70, 15), (169, 26))
@@ -34,6 +37,25 @@ class DeyeReadError(Exception):
     """
     Report acquisition failure without exposing endpoint or transport details.
     """
+
+    def __init__(self, message: str, *, reason: DeyeFailure | None = None) -> None:
+        """
+        Attach a safe category when the acquisition failure is identifiable.
+
+        :param message: Fixed internal description of the failure.
+        :param reason: Optional category for user-facing diagnostics.
+        """
+        super().__init__(message)
+        self._reason = reason
+
+    @property
+    def reason(self) -> DeyeFailure | None:
+        """
+        Expose the category independently of the internal message.
+
+        :return: The known category, or None when the cause is uncertain.
+        """
+        return self._reason
 
 
 class _ValidatedHoldingRegistersResponse(ReadHoldingRegistersResponse):
@@ -117,7 +139,9 @@ class DeyeClient:
                         self._client.register(_ValidatedHoldingRegistersResponse)
                     client = self._client
                     if not client.connected and not await client.connect():
-                        raise DeyeReadError("Deye connection failed.")
+                        raise DeyeReadError(
+                            "Deye connection failed.", reason=DeyeFailure.CONNECTION
+                        )
                     registers: dict[int, int] = {}
                     for address, count in _READ_BLOCKS:
                         block = await self._read_block(client, address, count)
@@ -140,11 +164,18 @@ class DeyeClient:
                         except DeyeReadError, ModbusException, OSError, ValueError:
                             # Each auxiliary value is best effort. Keep the core sample.
                             continue
-                    return decode_reading(
-                        registers,
-                        observed_at=observed_at,
-                        post_observation_seconds=self._monotonic() - core_received_at,
-                    )
+                    post_observation_seconds = self._monotonic() - core_received_at
+                    try:
+                        return decode_reading(
+                            registers,
+                            observed_at=observed_at,
+                            post_observation_seconds=post_observation_seconds,
+                        )
+                    except DeyeMeasurementError:
+                        raise DeyeReadError(
+                            "Invalid Deye register measurements.",
+                            reason=DeyeFailure.RESPONSE,
+                        ) from None
             except asyncio.CancelledError:
                 if self._client is not None:
                     self._client.close()
@@ -160,7 +191,12 @@ class DeyeClient:
                     self._client.close()
                 if isinstance(error, DeyeReadError):
                     raise
-                raise DeyeReadError("Deye measurement acquisition failed.") from None
+                reason = (
+                    DeyeFailure.TIMEOUT if isinstance(error, TimeoutError) else None
+                )
+                raise DeyeReadError(
+                    "Deye measurement acquisition failed.", reason=reason
+                ) from None
 
     async def _read_block(
         self, client: AsyncModbusTcpClient, address: int, count: int
@@ -171,17 +207,28 @@ class DeyeClient:
         # PyModbus matches nonzero transaction IDs. TCP never sends zero.
         if (
             not isinstance(response, ModbusPDU)
-            or response.isError()
             or response.transaction_id == 0
-            or response.function_code != _HOLDING_REGISTER_FUNCTION
             or response.dev_id != self._unit_id
+        ):
+            raise DeyeReadError(
+                "Invalid Deye Modbus response.", reason=DeyeFailure.RESPONSE
+            )
+        if isinstance(response, ExceptionResponse) and response.function_code == (
+            _HOLDING_REGISTER_FUNCTION | _EXCEPTION_FUNCTION_FLAG
+        ):
+            raise DeyeReadError("Deye refused the Modbus register read.")
+        if (
+            response.isError()
+            or response.function_code != _HOLDING_REGISTER_FUNCTION
             or len(response.registers) != count
             or any(
                 type(value) is not int or not 0 <= value <= _REGISTER_MAX
                 for value in response.registers
             )
         ):
-            raise DeyeReadError("Invalid Deye Modbus response.")
+            raise DeyeReadError(
+                "Invalid Deye Modbus response.", reason=DeyeFailure.RESPONSE
+            )
         return response.registers
 
     async def close(self) -> None:

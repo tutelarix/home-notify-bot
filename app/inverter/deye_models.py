@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from enum import StrEnum
 
 BATTERY_SOC_REGISTERS = (10047, 10085)
 _GRID_VOLTAGE_REGISTER = 150
@@ -37,6 +38,12 @@ _MAX_PLAUSIBLE_AC_VOLTAGE_V = 500
 _MAX_PLAUSIBLE_AC_FREQUENCY_HZ = 100
 _MIN_VISIBLE_GRID_FREQUENCY_HZ = 45
 _MAX_VISIBLE_GRID_FREQUENCY_HZ = 55
+
+
+class DeyeMeasurementError(ValueError):
+    """
+    Report invalid or missing required data in a Deye register response.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +153,8 @@ def decode_reading(
     :param observed_at: Aware time when the required blocks were received.
     :param post_observation_seconds: Seconds from the required reads to the end of acquisition.
     :return: Immutable decoded measurement evidence.
-    :raises ValueError: If required evidence is absent, invalid or undated.
+    :raises DeyeMeasurementError: If required register data is absent or invalid.
+    :raises ValueError: If the observation time is not timezone-aware.
     """
     if observed_at.utcoffset() is None:
         raise ValueError("An aware observation time is required.")
@@ -160,7 +168,7 @@ def decode_reading(
     def _raw(address: int) -> int:
         value = _unsigned(address)
         if value is None:
-            raise ValueError("Missing or invalid Deye register.")
+            raise DeyeMeasurementError("Missing or invalid Deye register.")
         return value
 
     def _signed(address: int) -> int:
@@ -185,7 +193,7 @@ def decode_reading(
     relay = _unsigned(_GRID_RELAY_REGISTER)
     battery_1_soc, battery_2_soc = map(_battery_soc, BATTERY_SOC_REGISTERS)
     if soc > _SOC_MAX_PERCENT:
-        raise ValueError("Invalid Deye SOC evidence.")
+        raise DeyeMeasurementError("Invalid Deye SOC evidence.")
     return Reading(
         observed_at=observed_at,
         grid_power_w=_signed(_GRID_POWER_REGISTER),
@@ -218,6 +226,16 @@ def decode_reading(
     )
 
 
+class DeyeFailure(StrEnum):
+    """
+    Identify a read failure without exposing its transport details.
+    """
+
+    CONNECTION = "connection"
+    TIMEOUT = "timeout"
+    RESPONSE = "response"
+
+
 @dataclass(frozen=True, slots=True)
 class InverterSnapshot:
     """
@@ -229,3 +247,19 @@ class InverterSnapshot:
     failed: bool = False
     stale: bool = True
     grid_present: bool | None = None
+    failure: DeyeFailure | None = None
+    physical_grid_configured: bool = False
+
+    @property
+    def grid_available(self) -> bool | None:
+        """
+        Select the grid state supported by the current snapshot.
+
+        :return: Physical grid presence when configured, frequency detection
+            otherwise, or None when the selected evidence is unavailable.
+        """
+        if self.stale or self.failed:
+            return None
+        if self.physical_grid_configured or self.grid_present is not None:
+            return self.grid_present
+        return self.reading.grid_frequency_visible if self.reading is not None else None

@@ -237,16 +237,9 @@ def test_recreated_tomorrow_summary_does_not_consume_late_reminder(
     assert planner.due(now=now)[0].key == "schedule.before"
 
 
-@pytest.mark.parametrize(
-    ("zone_name", "display_time"),
-    [(None, "00:00"), ("UTC", "22:00")],
-)
-def test_midnight_refresh_keeps_due_restoration(
-    kyiv_zone: ZoneInfo, zone_name: str | None, display_time: str
-) -> None:
+def test_midnight_refresh_keeps_due_restoration(kyiv_zone: ZoneInfo) -> None:
     from dataclasses import replace
 
-    time_zone = ZoneInfo(zone_name) if zone_name is not None else None
     midnight = datetime(2026, 11, 17, tzinfo=kyiv_zone)
     previous = DaySchedule(
         date(2026, 11, 16),
@@ -254,7 +247,7 @@ def test_midnight_refresh_keeps_due_restoration(
         (Interval(midnight - timedelta(hours=1), midnight),),
     )
     current = DaySchedule(midnight.date(), ScheduleStatus.NO_OUTAGES, ())
-    planner = Planner("fictional-household", source_zone=kyiv_zone, time_zone=time_zone)
+    planner = Planner("fictional-household", source_zone=kyiv_zone)
     planner.update(
         replace(snapshot(), today=previous, tomorrow=current),
         now=midnight - timedelta(hours=2),
@@ -269,7 +262,7 @@ def test_midnight_refresh_keeps_due_restoration(
     assert messages[0].key == "schedule.at"
     assert messages[0].values["kind"] == "restoration"
     assert messages[0].values["date"] == "2026-11-17"
-    assert messages[0].values["time"] == display_time
+    assert datetime.fromisoformat(messages[0].values["event"]) == midnight
 
 
 @pytest.mark.parametrize("published", [True, False])
@@ -301,8 +294,7 @@ def test_group_change_includes_tomorrow_in_one_message(
     assert messages[0].key == "schedule.group_changed"
     assert messages[0].values["tomorrow_date"] == "2026-11-17"
     assert messages[0].values["tomorrow_status"] == new.status.value
-    if published:
-        assert messages[0].values["tomorrow_intervals"] == "10:00–12:00"
+    assert messages[0].days[-1] == new
     assert planner.update(fresh, now=_NOW) == ()
     due = planner.due(now=_NOW + timedelta(minutes=30))
     assert due and all(item.values["group"] == "3.1" for item in due)
@@ -587,10 +579,14 @@ def test_new_day_response_does_not_invalidate_yesterday_when_state_regresses(
     assert "regressing_state" in accepted.issues
 
     (notice,) = planner.due(now=received)
-    assert (notice.key, notice.values["kind"], notice.values["time"]) == (
+    assert (
+        notice.key,
+        notice.values["kind"],
+        datetime.fromisoformat(notice.values["event"]),
+    ) == (
         "schedule.at",
         "outage",
-        "00:00",
+        midnight,
     )
 
 
@@ -763,7 +759,7 @@ def test_future_change_does_not_hide_current_restoration(kyiv_zone: ZoneInfo) ->
     assert any(
         item.key == "schedule.at"
         and item.values["kind"] == "restoration"
-        and item.values["time"] == "13:00"
+        and datetime.fromisoformat(item.values["event"]) == clock.replace(hour=13)
         for item in messages[0].included
     )
 
@@ -793,13 +789,13 @@ def test_change_includes_late_warning_without_consuming_at_event(
     assert len(included) == 1
     assert included[0].values["kind"] == kind
     assert included[0].values["minutes"] == "15"
-    assert included[0].values["time"] == "13:00"
+    assert datetime.fromisoformat(included[0].values["event"]) == now.replace(hour=13)
     assert planner.update(fresh, now=now.replace(minute=46)) == ()
     at_event = planner.due(now=now.replace(hour=13, minute=0))
     assert len(at_event) == 1
     assert at_event[0].key == "schedule.at"
     assert at_event[0].values["kind"] == kind
-    assert at_event[0].values["time"] == "13:00"
+    assert datetime.fromisoformat(at_event[0].values["event"]) == now.replace(hour=13)
 
 
 def test_invalid_today_still_publishes_and_updates_tomorrow(

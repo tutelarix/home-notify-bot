@@ -23,7 +23,7 @@ def _digest(value: str) -> str:
 @dataclass(frozen=True)
 class Notification:
     """
-    Describe a logical localized message independent of delivery.
+    Describe a schedule event and its supporting evidence.
     """
 
     identity: str
@@ -33,6 +33,7 @@ class Notification:
     covers: tuple[str, ...] = ()
     included: tuple[Notification, ...] = ()
     days: tuple[DaySchedule, ...] = ()
+    evaluated_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -73,7 +74,6 @@ class Planner:
         namespace: str,
         *,
         source_zone: ZoneInfo,
-        time_zone: ZoneInfo | None = None,
         emergency: bool = False,
     ) -> None:
         """
@@ -81,15 +81,13 @@ class Planner:
 
         :param namespace: Stable household namespace without raw address text.
         :param source_zone: YASNO calendar zone for comparing dated evidence.
-        :param time_zone: Display zone, defaulting to the source zone.
         :param emergency: Last known emergency latch from transition metadata.
         """
         self._namespace = namespace
         self._source_zone = source_zone
-        self._time_zone = time_zone if time_zone is not None else source_zone
         self._emergency = emergency
         self._group: str | None = None
-        self._pending_group_change = False
+        self._previous_group: str | None = None
         self._days: dict[date, DaySchedule] = {}
         self._summary_days: dict[date, DaySchedule] = {}
         self._day_versions: dict[tuple[str, date], datetime] = {}
@@ -137,9 +135,7 @@ class Planner:
         :param group: Address-resolved group, independent of schedule availability.
         """
         if self._group != group:
-            self._pending_group_change = (
-                self._pending_group_change or self._group is not None
-            )
+            self._previous_group = self._group
             self._group = group
             self._days.clear()
             self._summary_days.clear()
@@ -228,6 +224,21 @@ class Planner:
         return day in self._midnight_missing_days and event == _midnight(
             day, self._source_zone
         )
+
+    def confirmed_previous_day(self, today: date) -> DaySchedule | None:
+        """
+        Expose the previous day's validated schedule at the current day boundary.
+
+        :param today: Current source calendar date.
+        :return: Prior coverage for the current group, if it is still reliable.
+        """
+        yesterday = today - timedelta(days=1)
+        if (
+            yesterday in self._unconfirmed_schedule_days
+            or yesterday in self._midnight_missing_days.get(today, {})
+        ):
+            return None
+        return self._days.get(yesterday)
 
     def _rebuild(self, *, now: datetime) -> None:
         known_at = {item.identity: item.known_at for item in self._reminders}
@@ -495,8 +506,8 @@ class Planner:
                 if not missing:
                     del self._midnight_missing_days[today]
         tomorrow = snapshot.tomorrow
-        group_changed = self._pending_group_change or (
-            old_group is not None and old_group != snapshot.group
+        previous_group = (
+            old_group if old_group != snapshot.group else self._previous_group
         )
         transition: str | None = None
         if current.status is ScheduleStatus.EMERGENCY:
@@ -513,8 +524,12 @@ class Planner:
                 if current.status is ScheduleStatus.APPLIES
                 else "schedule.no_outages"
             )
-        if group_changed:
-            messages.append(self._group_summary(current, tomorrow, now, snapshot.group))
+        if previous_group is not None:
+            messages.append(
+                self._group_summary(
+                    current, tomorrow, now, snapshot.group, previous_group
+                )
+            )
         elif transition:
             message = self._notification(
                 transition,
@@ -553,10 +568,10 @@ class Planner:
             )
         messages.extend(
             self._update_tomorrow(
-                tomorrow, today=today, now=now, group_changed=group_changed
+                tomorrow, today=today, now=now, group_changed=previous_group is not None
             )
         )
-        self._pending_group_change = False
+        self._previous_group = None
         return snapshot, self._finish_update(messages, now=now)
 
     def _update_tomorrow(
@@ -614,21 +629,13 @@ class Planner:
     def _summary(
         self, key: str, day: DaySchedule, now: datetime, group: str
     ) -> Notification:
-        intervals = (
-            ", ".join(
-                f"{span.start:%H:%M}–{span.end:%H:%M}"
-                for span in day.outages
-                if span.end > now
-            )
-            or "—"
-        )
+        signature = _signature(day, now)
         message = self._notification(
             key,
-            f"{group}:{_signature(day, now)}",
+            f"{group}:{signature}",
             group=group,
             date=day.day.isoformat(),
-            intervals=intervals,
-            revision=_digest(f"{group}:{_signature(day, now)}"),
+            revision=_digest(f"{group}:{signature}"),
             after=now.isoformat(),
         )
         return replace(message, days=(day,))
@@ -639,6 +646,7 @@ class Planner:
         tomorrow: DaySchedule | None,
         now: datetime,
         group: str,
+        previous_group: str,
     ) -> Notification:
         today_message = self._summary("schedule.changed", current, now, group)
         tomorrow_date = current.day + timedelta(days=1)
@@ -651,21 +659,19 @@ class Planner:
         )
         values = dict(today_message.values)
         values.update(
+            previous_group=previous_group,
             today_status=current.status.value,
             tomorrow_date=tomorrow_date.isoformat(),
             tomorrow_status=tomorrow.status.value
             if tomorrow is not None
             else "unknown",
-            tomorrow_intervals=tomorrow_message.values["intervals"]
-            if tomorrow_message
-            else "—",
             tomorrow_revision=tomorrow_message.values["revision"]
             if tomorrow_message
             else "unknown",
         )
         message = self._notification(
             "schedule.group_changed",
-            f"{values['revision']}:{values['tomorrow_revision']}",
+            f"{previous_group}:{values['revision']}:{values['tomorrow_revision']}",
             **values,
         )
         return replace(message, days=(current,) + ((tomorrow,) if tomorrow else ()))
@@ -719,14 +725,11 @@ class Planner:
                     if reminder.when == reminder.event
                     else "schedule.before",
                     {
-                        **self._event_context(reminder, now),
+                        **self._event_context(reminder),
                         "group": reminder.group,
                         "date": reminder.event.astimezone(self._source_zone)
                         .date()
                         .isoformat(),
-                        "time": reminder.event.astimezone(self._time_zone).strftime(
-                            "%H:%M"
-                        ),
                         "kind": reminder.kind,
                         "minutes": str(
                             max(
@@ -741,12 +744,13 @@ class Planner:
                             )
                         ),
                     },
-                    self._stale,
+                    stale=self._stale,
+                    evaluated_at=now,
                 )
             )
         return tuple(messages)
 
-    def _event_context(self, reminder: _Reminder, now: datetime) -> dict[str, str]:
+    def _event_context(self, reminder: _Reminder) -> dict[str, str]:
         events = sorted(self._events(), key=lambda item: item[0])
         event = reminder.event
         earlier = [
@@ -758,10 +762,6 @@ class Planner:
         values = {
             "event": event.isoformat(),
             "phase": "at" if reminder.when == event else "before",
-            "display_date": event.astimezone(self._time_zone).strftime("%d.%m.%Y")
-            if event.astimezone(self._time_zone).date()
-            != now.astimezone(self._time_zone).date()
-            else "",
         }
         uncertain_midnights = self._midnight_missing_days.keys() | {
             day + timedelta(days=1) for day in self._unconfirmed_schedule_days

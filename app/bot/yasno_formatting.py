@@ -5,17 +5,21 @@ Format schedule evidence as compact, escaped HTML.
 import re
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from html import escape, unescape
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from app.bot.icons import OUTAGE_PERIOD_ICON, SUPPLY_PERIOD_ICON
 from app.i18n.messages import translate
-from app.schedules.yasno_models import DaySchedule, ScheduleStatus
+from app.schedules.yasno_models import DaySchedule, ScheduleStatus, schedule_periods
 from app.utils.duration import format_duration
 
 if TYPE_CHECKING:
     from app.schedules.yasno_planner import Notification
+
+_OUTAGE_EVENT_ICON = "🔴"
+_RESTORATION_EVENT_ICON = "🟢"
 
 
 def message_text_length(text: str) -> int:
@@ -71,9 +75,12 @@ def split_schedule_day(
     """
     heading, _, body = day.partition("\n")
     continuation = continuation_prefix + heading
-    stale = translate("schedule.stale")
-    if body.startswith(stale):
-        continuation += "\n" + stale
+    first_line = body.partition("\n")[0]
+    if first_line in (
+        translate("status.prior_schedule"),
+        translate("status.check_failed_section"),
+    ):
+        continuation += "\n" + first_line
     pages = []
     page = [opening + heading]
     length = message_text_length(page[0])
@@ -107,7 +114,7 @@ def format_schedule_time(local: datetime, *, dated: bool = False) -> str:
     return label
 
 
-def _period(
+def format_schedule_period(
     start: datetime,
     end: datetime,
     *,
@@ -115,18 +122,33 @@ def _period(
     icon: str,
     indent: bool,
     source_day: date | None = None,
+    display_date: str = "",
 ) -> str:
+    """
+    Render one schedule interval with its local clock times and duration.
+
+    :param start: Aware start time.
+    :param end: Aware end time.
+    :param time_zone: Zone used for visible times.
+    :param icon: Supply or outage icon.
+    :param indent: Whether to indent the row within a schedule block.
+    :param source_day: Source schedule date, when it labels the enclosing block.
+    :param display_date: Explicit date label for a standalone row.
+    :return: Localized interval row.
+    """
     start_local, end_local = start.astimezone(time_zone), end.astimezone(time_zone)
+    start_label = format_schedule_time(
+        start_local,
+        dated=source_day is not None and start_local.date() != source_day,
+    )
     return translate("schedule.period").format(
         indent="    " if indent else "",
         icon=icon,
-        start=format_schedule_time(
-            start_local,
-            dated=source_day is not None and start_local.date() != source_day,
-        ),
+        start=f"{display_date} · {start_label}" if display_date else start_label,
         end=format_schedule_time(
             end_local,
-            dated=end_local.date() > start_local.date() and end_local.time() != time(),
+            dated=(end_local.date() > start_local.date() and end_local.time() != time())
+            or end_local.date() > start_local.date() + timedelta(days=1),
         ),
         duration=format_duration(start, end),
     )
@@ -152,51 +174,63 @@ def format_intervals(
         return translate("status.empty")
     if time_zone is None:
         time_zone = source_zone
-    start = datetime.combine(day.day, time(), tzinfo=source_zone)
-    finish = datetime.combine(day.day + timedelta(days=1), time(), tzinfo=source_zone)
-    periods = []
-    for span in day.outages:
-        if start < span.start:
-            periods.append((start, span.start, "💡"))
-        periods.append((span.start, span.end, "▪️"))
-        start = span.end
-    if start < finish:
-        periods.append((start, finish, "💡"))
     rows = [
-        _period(
-            start, end, time_zone=time_zone, icon=icon, indent=True, source_day=day.day
+        format_schedule_period(
+            span.start,
+            span.end,
+            time_zone=time_zone,
+            icon=OUTAGE_PERIOD_ICON if outage else SUPPLY_PERIOD_ICON,
+            indent=True,
+            source_day=day.day,
         )
-        for start, end, icon in periods
-        if after is None or end > after
+        for span, outage in schedule_periods(day, source_zone=source_zone)
+        if after is None or span.end.astimezone(UTC) > after.astimezone(UTC)
     ]
     return "\n".join(rows) or translate("status.empty")
 
 
-def _event(values: Mapping[str, str], time_zone: ZoneInfo) -> str:
+def _event(
+    values: Mapping[str, str], time_zone: ZoneInfo, *, evaluated_at: datetime | None
+) -> str:
     kind = values["kind"]
     before = values["phase"] == "before"
     start = datetime.fromisoformat(values["event"])
-    clock = format_schedule_time(start.astimezone(time_zone))
-    text = translate("schedule.before" if before else "schedule.at").format(
-        kind=translate("schedule.label." + kind)
-        if before
-        else translate("schedule.label." + kind).lower(),
-        minutes=values["minutes"],
-        time=clock,
-        icon="🔴" if kind == "outage" else "🟢",
+    local_start = start.astimezone(time_zone)
+    display_date = (
+        local_start.strftime("%d.%m.%Y")
+        if evaluated_at is not None
+        and local_start.date() != evaluated_at.astimezone(time_zone).date()
+        else ""
     )
-    if values.get("display_date"):
-        text += "\n📅 " + values["display_date"]
-    if values.get("end"):
-        text += "\n" + _period(
+    clock = format_schedule_time(local_start)
+    has_end = bool(values.get("end"))
+    label = translate("schedule.label." + kind)
+    key = (
+        "schedule.before"
+        if before
+        else "schedule.at"
+        if has_end
+        else "schedule.at.timed"
+    )
+    text = translate(key).format(
+        kind=(label.lower() if before or not has_end else label),
+        minutes=values["minutes"],
+        time=f"{display_date} · {clock}" if display_date else clock,
+        icon=_OUTAGE_EVENT_ICON if kind == "outage" else _RESTORATION_EVENT_ICON,
+    )
+    icon = OUTAGE_PERIOD_ICON if kind == "outage" else SUPPLY_PERIOD_ICON
+    if has_end:
+        text += "\n" + format_schedule_period(
             start,
             datetime.fromisoformat(values["end"]),
             time_zone=time_zone,
-            icon="▪️" if kind == "outage" else "💡",
+            icon=icon,
             indent=False,
+            display_date=display_date,
         )
     elif before:
-        text += "\n" + ("▪️" if kind == "outage" else "💡") + " " + clock
+        time = f"{display_date} · {clock}" if display_date else clock
+        text += f"\n{icon} {time}"
     if not before and values.get("previous"):
         text += "\n" + translate("schedule.previous." + kind).format(
             duration=format_duration(datetime.fromisoformat(values["previous"]), start)
@@ -234,7 +268,7 @@ def format_notification(
         time_zone = source_zone
     values = {key: escape(value) for key, value in message.values.items()}
     if message.key in ("schedule.before", "schedule.at"):
-        text = _event(values, time_zone)
+        text = _event(values, time_zone, evaluated_at=message.evaluated_at)
     elif message.key == "schedule.resumed":
         blocks = [translate(message.key)]
         if message.days:
@@ -253,32 +287,35 @@ def format_notification(
                 blocks.append(heading + "\n" + detail)
         text = "\n\n".join(blocks)
     else:
-        values["basis"] = translate("schedule.basis")
         for prefix, field in (("", "intervals"), ("tomorrow_", "tomorrow_intervals")):
             date_value = values.get(prefix + "date")
             day = next(
                 (day for day in message.days if day.day.isoformat() == date_value), None
             )
             if day is not None:
-                if day.status.value == "ScheduleApplies":
-                    values[field] = format_intervals(
-                        day,
-                        source_zone=source_zone,
-                        time_zone=time_zone,
-                        after=datetime.fromisoformat(values["after"])
-                        if "after" in values
-                        else None,
+                if day.status is ScheduleStatus.APPLIES:
+                    values[field] = (
+                        translate("schedule.basis")
+                        + "\n"
+                        + format_intervals(
+                            day,
+                            source_zone=source_zone,
+                            time_zone=time_zone,
+                            after=datetime.fromisoformat(values["after"])
+                            if "after" in values
+                            else None,
+                        )
                     )
                 else:
                     key = {
-                        "NoOutages": "status.no_outages",
-                        "EmergencyShutdowns": "status.emergency",
-                        "WaitingForSchedule": "status.waiting_tomorrow"
+                        ScheduleStatus.NO_OUTAGES: "status.no_outages",
+                        ScheduleStatus.EMERGENCY: "status.emergency",
+                        ScheduleStatus.WAITING: "schedule.tomorrow_unpublished"
                         if prefix
                         else "status.waiting",
-                    }.get(day.status.value, "status.unknown")
+                    }.get(day.status, "status.unknown")
                     values[field] = translate(key)
-            elif field in values:
+            elif date_value:
                 values[field] = translate("status.unknown")
             if date_value:
                 day_date = date.fromisoformat(date_value)
@@ -286,15 +323,22 @@ def format_notification(
                     day_date, values, source_zone, time_zone
                 )
                 values[prefix + "date"] = day_date.strftime("%d.%m.%Y")
-        text = translate(message.key).format(**values)
+        key = message.key
+        if key == "schedule.group_changed" and not values.get("previous_group"):
+            key = "schedule.group_changed_unknown"
+        text = translate(key).format(**values)
     for included in message.included:
         event_values = included.values
         period = (
-            _period(
+            format_schedule_period(
                 datetime.fromisoformat(event_values["event"]),
                 datetime.fromisoformat(event_values["end"]),
                 time_zone=time_zone,
-                icon="▪️" if event_values["kind"] == "outage" else "💡",
+                icon=(
+                    OUTAGE_PERIOD_ICON
+                    if event_values["kind"] == "outage"
+                    else SUPPLY_PERIOD_ICON
+                ),
                 indent=False,
             )
             if included.key == "schedule.before" and event_values.get("end")

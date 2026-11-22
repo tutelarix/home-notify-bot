@@ -19,17 +19,18 @@ class InverterNotice:
     """
     Describe one event without assuming anything about Telegram delivery.
 
-    A missing timestamp on a transition means its time is unknown.
+    Each state reflects the evidence at confirmation. A missing timestamp on a
+    changed state means the transition time is unknown.
     """
 
-    kind: Literal["unavailable", "recovered", "grid", "relay", "frequency"]
-    grid_present: bool | None = None
-    observed_at: datetime | None = None
+    kind: Literal["unavailable", "recovered", "grid", "relay"]
+    grid_available: bool | None = None
     relay_connected: bool | None = None
-    frequency_visible: bool | None = None
-    frequency_observed_at: datetime | None = None
-    grid_still_visible: bool = False
-    battery_discharging: bool = False
+    grid_changed: bool = False
+    relay_changed: bool = False
+    grid_observed_at: datetime | None = None
+    relay_observed_at: datetime | None = None
+    confirmed_at: datetime | None = None
 
     @property
     def has_transition(self) -> bool:
@@ -38,11 +39,7 @@ class InverterNotice:
 
         :return: Whether at least one transition was confirmed this cycle.
         """
-        return (
-            self.grid_present is not None
-            or self.relay_connected is not None
-            or self.frequency_visible is not None
-        )
+        return self.grid_changed or self.relay_changed
 
 
 class _SignalConfirmation:
@@ -84,13 +81,18 @@ class InverterPlanner:
     Confirm inverter frequency, relay and physical grid evidence independently.
     """
 
-    def __init__(self, *, time_zone: ZoneInfo) -> None:
+    def __init__(
+        self, *, time_zone: ZoneInfo, physical_grid_configured: bool = False
+    ) -> None:
         """
         Initialize confirmation and history for a monitoring run.
 
         :param time_zone: Zone used to determine retained coverage dates.
+        :param physical_grid_configured: Whether a physical grid source is
+            configured, including when it has yet to return a valid sample.
         """
         self._history = GridHistory(time_zone=time_zone)
+        self._physical_grid_configured = physical_grid_configured
         self._last_supported_sample: datetime | None = None
         self._candidate: tuple[bool, datetime] | None = None
         self._last_confirmed: bool | None = None
@@ -107,9 +109,9 @@ class InverterPlanner:
         """
         Report confirmed grid evidence during the current observation run.
 
-        :return: Confirmed physical grid presence, or None if unknown.
+        :return: Confirmed physical grid presence, or None if unknown or disputed.
         """
-        return self._grid_present
+        return self._grid_present if self._candidate is None else None
 
     @property
     def periods(self) -> tuple[GridPeriod, ...]:
@@ -151,7 +153,7 @@ class InverterPlanner:
         self.gap(at)
         if self._failure_since is None:
             self._failure_since = elapsed
-        return self.due_unavailable(elapsed)
+        return self.due_unavailable(elapsed, at=at)
 
     def unavailable_deadline(self) -> float | None:
         """
@@ -166,18 +168,21 @@ class InverterPlanner:
             deadline = max(deadline, self._last_alert + _UNAVAILABLE_REPEAT_SECONDS)
         return deadline
 
-    def due_unavailable(self, elapsed: float) -> tuple[InverterNotice, ...]:
+    def due_unavailable(
+        self, elapsed: float, *, at: datetime
+    ) -> tuple[InverterNotice, ...]:
         """
         Emit one unavailable notice when its deadline is reached.
 
         :param elapsed: Current monotonic time.
+        :param at: Aware time of the alert decision.
         :return: An unavailable alert or reminder when due.
         """
         deadline = self.unavailable_deadline()
         if deadline is None or elapsed < deadline:
             return ()
         self._last_alert = elapsed
-        return (InverterNotice("unavailable"),)
+        return (InverterNotice("unavailable", confirmed_at=at),)
 
     def reading(
         self,
@@ -186,7 +191,6 @@ class InverterPlanner:
         grid_present: bool | None,
         relay_connected: bool | None = None,
         frequency_visible: bool | None = None,
-        battery_discharging: bool = False,
     ) -> tuple[InverterNotice, ...]:
         """
         Record one valid read and decide which source or state events to announce.
@@ -195,58 +199,48 @@ class InverterPlanner:
         :param grid_present: Verified physical presence only, or None if unavailable.
         :param relay_connected: Observed inverter relay connection, if available.
         :param frequency_visible: Whether the inverter sees grid frequency, if known.
-        :param battery_discharging: Whether this reading shows battery discharge.
         :return: Transition notices or one combined recovery notice.
         """
         self._failure_since = None
         self._successes = min(self._successes + 1, _RECOVERY_SAMPLES)
+        if grid_present is not None:
+            self._physical_grid_configured = True
         grid_event = self._observe_grid(at, grid_present)
         relay_event = self._relay._observe(at, relay_connected)
-        previous_frequency_was_visible = self._frequency.supported_state is True
         frequency_event = self._frequency._observe(at, frequency_visible)
-        relay_change, relay_time = (
-            relay_event if relay_event is not None else (None, None)
-        )
-        frequency_change, frequency_time = (
-            frequency_event if frequency_event is not None else (None, None)
-        )
+        grid_state = self.grid_present
+        if not self._physical_grid_configured:
+            grid_state = self._frequency.supported_state
+            grid_event = frequency_event
         recovering = (
             self._last_alert is not None and self._successes >= _RECOVERY_SAMPLES
         )
         if recovering:
             self._last_alert = None
-        notices = () if recovering or grid_event is None else (grid_event,)
-        if not recovering and relay_event is None and frequency_event is None:
-            return notices
+        if relay_event is None and grid_event is None:
+            return (InverterNotice("recovered", confirmed_at=at),) if recovering else ()
         return (
-            *notices,
             InverterNotice(
                 kind=(
                     "recovered"
                     if recovering
-                    else "frequency"
-                    if frequency_event is not None
+                    else "grid"
+                    if grid_event is not None
                     else "relay"
                 ),
-                grid_present=grid_event.grid_present
-                if recovering and grid_event
-                else None,
-                observed_at=relay_time,
-                relay_connected=relay_change,
-                frequency_visible=frequency_change,
-                frequency_observed_at=frequency_time,
-                grid_still_visible=(
-                    relay_change is False
-                    and previous_frequency_was_visible
-                    and frequency_visible is True
-                ),
-                battery_discharging=relay_change is False and battery_discharging,
+                grid_available=grid_state,
+                relay_connected=self._relay.supported_state,
+                grid_changed=grid_event is not None,
+                relay_changed=relay_event is not None,
+                grid_observed_at=grid_event[1] if grid_event is not None else None,
+                relay_observed_at=relay_event[1] if relay_event is not None else None,
+                confirmed_at=at if recovering else None,
             ),
         )
 
     def _observe_grid(
         self, at: datetime, present: bool | None
-    ) -> InverterNotice | None:
+    ) -> tuple[bool, datetime | None] | None:
         if present is None:
             self._grid_gap(at)
             return None
@@ -271,4 +265,4 @@ class InverterPlanner:
         self._after_gap = False
         self._history.mark(first, present)
         self._history.mark(at, present)
-        return InverterNotice("grid", present, event_at) if changed else None
+        return (present, event_at) if changed else None

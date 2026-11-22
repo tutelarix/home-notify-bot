@@ -370,12 +370,48 @@ async def test_group_transition_delivers_one_combined_schedule(
     assert len(calls) == 4
     assert [recipient for recipient, _ in calls[-2:]] == [123, 456]
     assert calls[-2][1] == calls[-1][1]
-    assert "3.1" in calls[-1][1]
+    assert (
+        translate("schedule.group_changed")
+        .splitlines()[0]
+        .format(previous_group="2.1", group="3.1")
+        in calls[-1][1]
+    )
     assert "16.11.2026" in calls[-1][1] and "17.11.2026" in calls[-1][1]
     assert translate("status.no_outages") in calls[-1][1]
     assert (
-        "10:00–12:00" if published else translate("status.waiting_tomorrow")
+        "10:00–12:00" if published else translate("schedule.tomorrow_unpublished")
     ) in calls[-1][1]
+
+
+@pytest.mark.asyncio
+async def test_group_notification_distinguishes_previous_groups_after_partial_check(
+    kyiv_zone: ZoneInfo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.schedules.yasno import Snapshot
+    from app.schedules.yasno_models import DaySchedule, ScheduleStatus
+
+    start = datetime(2026, 11, 17, 12, tzinfo=kyiv_zone)
+    today = DaySchedule(start.date(), ScheduleStatus.NO_OUTAGES, ())
+    tomorrow = DaySchedule(start.date() + timedelta(days=1), ScheduleStatus.WAITING, ())
+    sequence: list[tuple[datetime, object]] = []
+    for minute, group, current, following, issues in (
+        (0, "51.3", today, tomorrow, ()),
+        (1, "49.1", today, tomorrow, ()),
+        (2, "52.2", None, None, ("today", "tomorrow")),
+        (3, "49.1", today, tomorrow, ()),
+    ):
+        at = start + timedelta(minutes=minute)
+        sequence.append((at, Snapshot(group, at, at, current, following, issues)))
+    calls, _ = await _run_notification_sequence(
+        tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
+    )
+    title = translate("schedule.group_changed").splitlines()[0]
+    for recipient in (123, 456):
+        titles = [text.splitlines()[1] for target, text in calls if target == recipient]
+        assert titles == [
+            title.format(previous_group="51.3", group="49.1"),
+            title.format(previous_group="52.2", group="49.1"),
+        ]
 
 
 @pytest.mark.asyncio
@@ -755,7 +791,7 @@ async def test_midnight_outage_requires_a_confirmed_transition(
             if missing_current
             else (),
         )
-    calls, _ = await _run_notification_sequence(
+    calls, view = await _run_notification_sequence(
         tmp_path,
         monkeypatch,
         [
@@ -767,9 +803,33 @@ async def test_midnight_outage_requires_a_confirmed_transition(
         kyiv_zone=kyiv_zone,
         defer_refresh_at=midnight if timer_first else None,
     )
+    if mode == "continuous":
+        from app.bot.yasno_status import StatusSnapshot
+
+        assert isinstance(view, StatusSnapshot)
+        assert view.previous_day == previous
+        text = format_schedule_overview(
+            view, now=midnight + timedelta(seconds=1), source_zone=kyiv_zone
+        )
+        duration = " ".join(
+            (
+                translate("schedule.hours").format(count=3),
+                translate("schedule.minutes").format(count=45),
+            )
+        )
+        assert (
+            translate("schedule.period").format(
+                indent="",
+                icon="▪️",
+                start="16.11.2026 · 22:15",
+                end="17.11.2026 о 02:00",
+                duration=duration,
+            )
+            in text
+        )
     kind = translate("schedule.label.outage")
-    before = translate("schedule.before").format(kind=kind, minutes="30")
-    at = translate("schedule.at").format(icon="🔴", time="00:00", kind=kind.lower())
+    before = translate("schedule.before").format(kind=kind.lower(), minutes="30")
+    at = translate("schedule.at").format(icon="🔴", kind=kind)
     for recipient in (123, 456):
         events = [
             label
@@ -833,7 +893,7 @@ async def test_refresh_crossing_midnight_keeps_dated_schedule_as_unconfirmed(
     )
     assert view.checked_at == finished
     assert view.confirmed_today is None and view.emergency
-    assert translate("schedule.stale") in text and "08:00–10:00" in text
+    assert translate("status.prior_schedule") in text and "08:00–10:00" in text
     assert translate("overview.emergency_stale") in text
     expected = (
         translate("status.location").format(group="2.1")
@@ -1219,9 +1279,29 @@ async def test_yasno_response_is_reflected_in_both_commands(
     assert ("🗓" in detail) is (forecast == "published")
     assert ("08:00–10:00" in detail) is (forecast == "published")
     assert translate("status.next.restoration").format(time="19:30") in detail
-    assert translate("overview.next.restoration").format(time="19:30") in overview
+    if forecast == "published":
+        assert translate("overview.following.restoration") in overview
+        duration = " ".join(
+            (
+                translate("schedule.hours").format(count=12),
+                translate("schedule.minutes").format(count=30),
+            )
+        )
+        assert (
+            translate("schedule.period").format(
+                indent="",
+                icon="💡",
+                start="19:30",
+                end="21.11.2026 о 08:00",
+                duration=duration,
+            )
+            in overview
+        )
+    else:
+        assert translate("overview.next.restoration").format(time="19:30") in overview
+        assert "19:30–00:00" not in overview
     for text in (detail, overview):
-        assert ("Не вдалося перевірити графік на 21.11" in text) is (
+        assert (translate("status.check_failed_date").format(date="21.11") in text) is (
             forecast == "invalid"
         )
         assert translate("status.check_failed") not in text
@@ -1230,7 +1310,10 @@ async def test_yasno_response_is_reflected_in_both_commands(
         assert translate("overview.emergency_stale") not in text
         assert translate("schedule.resumed") not in text
     if forecast == "invalid":
-        assert "20.11.2026 о 15:42" in detail
+        assert (
+            translate("status.last_successful_check").format(time="20.11.2026 о 15:42")
+            in detail
+        )
     else:
         assert translate("status.checked").format(time="20.11.2026 о 15:52") in detail
     recipients = [
@@ -1335,7 +1418,7 @@ async def test_older_tomorrow_preserves_reminder_and_power_schedule(
     assert ("00:10–02:10" in tomorrow_text) is not newer_cancels
     assert (translate("status.no_outages") in tomorrow_text) is newer_cancels
     before = translate("schedule.before").format(
-        kind=translate("schedule.label.outage"), minutes="30"
+        kind=translate("schedule.label.outage").lower(), minutes="30"
     )
     reminder_attempts = [
         int(call["chat_id"]) for call in notifications if before in call["text"]
@@ -1500,7 +1583,11 @@ async def test_dense_group_change_delivers_and_records_each_date_separately(
     sequence = [(initial, first), (changed, new), (changed + timedelta(minutes=1), new)]
     today_heading = format_day_heading(today.day, today=today.day)
     tomorrow_heading = format_day_heading(tomorrow.day, today=today.day)
-    title = translate("schedule.group_changed").splitlines()[0].format(group="3.1")
+    title = (
+        translate("schedule.group_changed")
+        .splitlines()[0]
+        .format(previous_group="2.1", group="3.1")
+    )
     calls, _ = await _run_notification_sequence(
         tmp_path,
         monkeypatch,
@@ -1602,12 +1689,16 @@ async def test_detailed_schedule_tracks_freshness_per_day_after_partial_refresh(
     if followed_by_failure:
         assert translate("status.check_failed") in text
     else:
-        failed_date = "17.11" if invalid_day == "today" else "18.11"
-        assert translate("status.check_failed_date").format(date=failed_date) in text
+        assert text.count(translate("status.check_failed_section")) == 1
     today_text, tomorrow_text = text.split("🗓", 1)
     for day, section in (("today", today_text), ("tomorrow", tomorrow_text)):
         stale = followed_by_failure or day == invalid_day
-        assert (translate("schedule.stale") in section) is stale
+        label = (
+            "status.prior_schedule"
+            if followed_by_failure
+            else "status.check_failed_section"
+        )
+        assert (translate(label) in section) is stale
         assert (translate("schedule.basis") in section) is not stale
     assert ("17:00–18:00" if invalid_day == "tomorrow" else "16:00–17:00") in today_text
     assert ("09:00–10:00" if invalid_day == "today" else "08:00–09:00") in tomorrow_text
@@ -1668,8 +1759,7 @@ async def test_changed_summary_delivers_covered_event_exactly_once(
         )
         line = translate("schedule.at").format(
             icon="🟢",
-            time="13:00",
-            kind=translate("schedule.label.restoration").lower(),
+            kind=translate("schedule.label.restoration"),
         )
         assert len(calls) == 2
         assert all(text.count(line) == 1 and "17:00–18:00" in text for _, text in calls)
@@ -1690,13 +1780,16 @@ async def test_changed_summary_delivers_covered_event_exactly_once(
             tmp_path, monkeypatch, sequence, kyiv_zone=kyiv_zone
         )
         kind = "outage" if mode == "late_outage" else "restoration"
+        label = translate("schedule.label." + kind)
         before = translate(
             "schedule.before.compact" if kind == "outage" else "schedule.before"
-        ).format(kind=translate("schedule.label." + kind), minutes="15")
-        at = translate("schedule.at").format(
+        ).format(kind=label if kind == "outage" else label.lower(), minutes="15")
+        at = translate(
+            "schedule.at" if kind == "outage" else "schedule.at.timed"
+        ).format(
             icon="🔴" if kind == "outage" else "🟢",
             time="13:00",
-            kind=translate("schedule.label." + kind).lower(),
+            kind=label if kind == "outage" else label.lower(),
         )
         assert len(calls) == 4
         for recipient in (123, 456):
@@ -1768,7 +1861,12 @@ async def test_invalid_today_publishes_valid_tomorrow_and_preserves_health(
         in text
     )
     assert "10:00–12:00" in text
-    assert translate("status.check_failed_date").format(date="16.11") in text
+    warning = (
+        translate("status.check_failed_date").format(date="16.11")
+        if emergency
+        else translate("status.check_failed_section")
+    )
+    assert warning in text
     for recipient in (123, 456):
         texts = [message for target, message in calls if target == recipient]
         assert len(texts) == (3 if emergency else 2)
@@ -1817,15 +1915,22 @@ async def test_overview_distinguishes_partial_yasno_response_from_transport_fail
     )
     if emergency:
         assert view.emergency
-        assert overview.splitlines()[:2] == [
-            translate("status.location").format(group="2.1"),
-            translate("status.check_failed"),
-        ]
+        assert overview.splitlines()[0] == translate("status.check_failed")
         assert translate("status.emergency") not in overview
         assert translate("overview.emergency_stale") in overview
     else:
         assert translate("status.check_failed_date").format(date="17.11") in overview
-        assert translate("overview.next.outage").format(time="09:00") in overview
+        assert translate("overview.following.outage") in overview
+        assert (
+            translate("schedule.period").format(
+                indent="",
+                icon="▪️",
+                start="09:00",
+                end="11:00",
+                duration=translate("schedule.hours").format(count=2),
+            )
+            in overview
+        )
 
 
 @pytest.mark.asyncio
@@ -1887,8 +1992,8 @@ async def test_rejected_emergency_keeps_the_known_schedule_and_reminders(
         assert translate("overview.emergency_stale") not in text
         assert translate("status.emergency") not in text
     kind = translate("schedule.label.outage")
-    before = translate("schedule.before").format(kind=kind, minutes="30")
-    at = translate("schedule.at").format(icon="🔴", time="08:00", kind=kind.lower())
+    before = translate("schedule.before").format(kind=kind.lower(), minutes="30")
+    at = translate("schedule.at").format(icon="🔴", kind=kind)
     for recipient in (123, 456):
         texts = [text for target, text in calls if target == recipient]
         assert len(texts) == 3
@@ -1953,7 +2058,7 @@ async def test_confirmed_emergency_takes_effect_despite_newer_forecast(
 
     assert isinstance(view, StatusSnapshot)
     assert view.emergency and view.confirmed_today == emergency.day
-    assert translate("status.emergency") in format_schedule_overview(
+    assert translate("overview.emergency") in format_schedule_overview(
         view, now=event, source_zone=kyiv_zone
     )
     for recipient in (123, 456):
@@ -2045,7 +2150,7 @@ async def test_confirmed_recovery_takes_effect_despite_newer_emergency_forecast(
     assert isinstance(view, StatusSnapshot)
     assert not view.emergency and view.confirmed_today == midnight.date()
     kind = translate("schedule.label.outage")
-    before = translate("schedule.before").format(kind=kind, minutes="30")
+    before = translate("schedule.before").format(kind=kind.lower(), minutes="30")
     key = "schedule.no_outages" if no_outages else "schedule.resumed"
     for recipient in (123, 456):
         texts = [text for target, text in calls if target == recipient]
@@ -2119,8 +2224,8 @@ async def test_older_publication_after_midnight_keeps_emergency_latched(
     assert (view.confirmed_today == today.day) is fresh_recovery
     assert view.days == (today, tomorrow)
     kind = translate("schedule.label.outage")
-    before = translate("schedule.before").format(kind=kind, minutes="30")
-    at = translate("schedule.at").format(icon="🔴", time="08:00", kind=kind.lower())
+    before = translate("schedule.before").format(kind=kind.lower(), minutes="30")
+    at = translate("schedule.at").format(icon="🔴", kind=kind)
     resumed = translate("schedule.resumed")
     for recipient in (123, 456):
         texts = [text for target, text in calls if target == recipient]

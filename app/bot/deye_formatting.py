@@ -7,6 +7,7 @@ from decimal import Decimal
 from html import escape
 from zoneinfo import ZoneInfo
 
+from app.bot.icons import OUTAGE_PERIOD_ICON, SUPPLY_PERIOD_ICON
 from app.i18n.messages import translate
 from app.inverter.deye_charge import ChargeCompleteNotice
 from app.inverter.deye_consumption import Channel
@@ -18,6 +19,8 @@ from app.utils.duration import format_duration
 _WATTS_PER_KILOWATT = 1000
 _POWER_DECIMALS = 2
 _WATT_PRECISION_DECIMALS = 3
+_GRID_ICON = "⚡"
+_APARTMENT_ICON = "🏠"
 
 
 def _power(watts: int, *, exact: bool = False) -> str:
@@ -39,8 +42,9 @@ def _ac_measurement(value: Decimal | None, *, decimals: int, key: str) -> str:
     return translate(key).format(value=escape(number))
 
 
-def _ac_line(key: str, measurement: ACMeasurement) -> str:
+def _ac_line(key: str, power_w: int, measurement: ACMeasurement) -> str:
     return translate(key).format(
+        power=_power(power_w),
         voltage=_ac_measurement(
             measurement.voltage_v, decimals=1, key="inverter.measurement.voltage"
         ),
@@ -114,16 +118,27 @@ def format_consumption_notice(
     return "\n".join(lines)
 
 
-def _grid_status(snapshot: InverterSnapshot) -> str:
-    reading = snapshot.reading
-    if reading is None or snapshot.stale or snapshot.failed:
-        return translate("inverter.grid_unknown")
-    visible = reading.grid_frequency_visible
-    if visible is None:
-        return translate("inverter.grid_unknown")
-    return translate(
-        "inverter.frequency.visible" if visible else "inverter.frequency.absent"
-    )
+def _state_lines(
+    grid_available: bool | None,
+    relay_connected: bool | None,
+    *,
+    grid_changed: bool = False,
+    relay_changed: bool = False,
+) -> list[str]:
+    if grid_available is None:
+        grid_line = translate("inverter.grid_unknown")
+    else:
+        grid_key = (
+            "inverter.grid_available" if grid_available else "inverter.grid_unavailable"
+        )
+        grid = translate(grid_key)
+        grid_line = f"{_GRID_ICON} " + (f"<b>{grid}</b>" if grid_changed else grid)
+    apartment_state = {True: "connected", False: "disconnected", None: "unknown"}
+    apartment = translate(f"inverter.apartment.{apartment_state[relay_connected]}")
+    return [
+        grid_line,
+        f"{_APARTMENT_ICON} " + (f"<b>{apartment}</b>" if relay_changed else apartment),
+    ]
 
 
 def _transition_time(observed_at: datetime | None, time_zone: ZoneInfo) -> str:
@@ -142,60 +157,53 @@ def format_inverter_notice(notice: InverterNotice, *, time_zone: ZoneInfo) -> st
     :return: Telegram HTML for the event.
     """
     if notice.kind == "unavailable":
-        return translate("inverter.notice.unavailable")
+        text = translate("inverter.notice.unavailable")
+        if notice.confirmed_at is not None:
+            text += "\n" + _transition_time(notice.confirmed_at, time_zone)
+        return text
     recovered = notice.kind == "recovered"
     lines = [translate("inverter.notice.recovered")] if recovered else []
-    transitions: list[tuple[str, datetime | None]] = []
-    if notice.grid_present is not None:
-        if recovered:
-            key = (
-                "inverter.grid_present"
-                if notice.grid_present
-                else "inverter.grid_absent"
+    if notice.has_transition:
+        lines.extend(
+            _state_lines(
+                notice.grid_available,
+                notice.relay_connected,
+                grid_changed=notice.grid_changed,
+                relay_changed=notice.relay_changed,
             )
+        )
+        grid_at, relay_at = notice.grid_observed_at, notice.relay_observed_at
+        if notice.grid_changed and notice.relay_changed and grid_at != relay_at:
+            lines.append(f"{_GRID_ICON} {_transition_time(grid_at, time_zone)}")
+            lines.append(f"{_APARTMENT_ICON} {_transition_time(relay_at, time_zone)}")
         else:
-            key = (
-                "inverter.notice.grid_restored"
-                if notice.grid_present
-                else "inverter.notice.grid_lost"
+            lines.append(
+                _transition_time(
+                    grid_at if notice.grid_changed else relay_at, time_zone
+                )
             )
-        transitions.append((translate(key), notice.observed_at))
-    if notice.frequency_visible is True:
-        transitions.append(
-            (
-                translate("inverter.notice.frequency_visible"),
-                notice.frequency_observed_at,
-            )
-        )
-    if notice.relay_connected is not None:
-        key = (
-            "inverter.notice.relay_connected"
-            if notice.relay_connected
-            else "inverter.notice.relay_disconnected"
-        )
-        detail = [translate(key)]
-        if notice.grid_still_visible:
-            detail.append(translate("inverter.notice.grid_still_visible"))
-        if notice.battery_discharging:
-            detail.append(translate("inverter.notice.battery_discharging"))
-        transitions.append(("\n".join(detail), notice.observed_at))
-    if notice.frequency_visible is False:
-        transitions.append(
-            (translate("inverter.notice.frequency_lost"), notice.frequency_observed_at)
-        )
-    different_times = len({at for _, at in transitions}) > 1
-    for heading, at in transitions:
-        lines.append(heading)
-        if different_times:
-            lines.append(_transition_time(at, time_zone))
-    if transitions and not different_times:
-        lines.append(_transition_time(transitions[0][1], time_zone))
+    if recovered and notice.confirmed_at is not None:
+        lines.append(_transition_time(notice.confirmed_at, time_zone))
     return "\n".join(lines)
 
 
-def _last_measurement(reading: Reading, time_zone: ZoneInfo) -> str:
-    time = reading.observed_at.astimezone(time_zone).strftime("%d.%m.%Y о %H:%M")
-    return translate("inverter.checked").format(time=escape(time))
+def _checked_at(
+    stamp: datetime | None, time_zone: ZoneInfo, *, key: str = "inverter.checked"
+) -> str:
+    time = (
+        translate("inverter.measurement.unavailable")
+        if stamp is None
+        else stamp.astimezone(time_zone).strftime("%d.%m.%Y о %H:%M")
+    )
+    return translate(key).format(time=escape(time))
+
+
+def _failure_notice(snapshot: InverterSnapshot) -> str:
+    return translate(
+        f"inverter.failure.{snapshot.failure}"
+        if snapshot.failure is not None
+        else "inverter.failed"
+    )
 
 
 def format_inverter_overview(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
@@ -206,20 +214,23 @@ def format_inverter_overview(snapshot: InverterSnapshot, *, time_zone: ZoneInfo)
     :param time_zone: Zone used for visible timestamps.
     :return: Compact escaped Ukrainian Telegram HTML.
     """
-    lines = [_grid_status(snapshot)]
     reading = snapshot.reading
+    if reading is not None and not (snapshot.stale or snapshot.failed):
+        lines = _state_lines(snapshot.grid_available, reading.grid_relay_connected)
+        return "\n".join([*lines, _soc(reading)])
+    lines = [translate("inverter.grid_unknown")]
     if reading is None:
         lines.append(translate("overview.soc_unknown"))
-    elif snapshot.stale or snapshot.failed:
-        lines.append(_soc(reading, key="overview.soc_stale"))
     else:
-        lines.append(_soc(reading))
+        lines.append(_soc(reading, key="overview.soc_stale"))
     if snapshot.failed:
-        lines.append(translate("inverter.failed"))
+        lines.append(_failure_notice(snapshot))
     elif reading is None:
         lines.append(translate("inverter.waiting"))
-    if reading is not None and (snapshot.stale or snapshot.failed):
-        lines.append(_last_measurement(reading, time_zone))
+    if reading is not None:
+        lines.append(
+            _checked_at(reading.observed_at, time_zone, key="inverter.last_measurement")
+        )
     return "\n".join(lines)
 
 
@@ -231,36 +242,42 @@ def format_inverter(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
     :param time_zone: Zone used for visible timestamps.
     :return: Escaped Ukrainian Telegram HTML.
     """
-    lines = [translate("inverter.title"), _grid_status(snapshot)]
-    if snapshot.failed:
-        lines.append(translate("inverter.failed"))
+    lines = [translate("inverter.title")]
     reading = snapshot.reading
-    if reading is None:
+    if snapshot.failed:
+        lines.append(_failure_notice(snapshot))
+    elif reading is None:
         lines.append(translate("inverter.waiting"))
-        return "\n".join(lines)
-    if snapshot.stale:
+    elif snapshot.stale:
         lines.append(translate("inverter.stale"))
-    match reading.grid_relay_connected:
-        case True:
-            relay = translate("inverter.relay.connected")
-        case False:
-            relay = translate("inverter.relay.disconnected")
-        case None:
-            relay = translate("inverter.relay.unknown")
-    lines.append(translate("inverter.relay").format(state=relay))
-    lines.append(_ac_line("inverter.grid_input", reading.grid_input))
-    lines.append(_ac_line("inverter.load_output", reading.load_output))
-    lines.append(translate("inverter.load").format(power=_power(reading.load_power_w)))
-    lines.append(translate("inverter.grid").format(power=_power(reading.grid_power_w)))
-    lines.append(_soc(reading))
-    if reading.battery_power_w < 0:
-        key = "inverter.charge"
-    elif reading.battery_power_w > 0:
-        key = "inverter.discharge"
     else:
-        key = "inverter.idle"
-    lines.append(translate(key).format(power=_power(abs(reading.battery_power_w))))
-    lines.append(_last_measurement(reading, time_zone))
+        lines.extend(
+            _state_lines(snapshot.grid_available, reading.grid_relay_connected)
+        )
+        grid_key = (
+            "inverter.grid_output"
+            if reading.grid_power_w < 0
+            else "inverter.grid_input"
+        )
+        lines.append(_ac_line(grid_key, abs(reading.grid_power_w), reading.grid_input))
+        lines.append(
+            _ac_line("inverter.load_output", reading.load_power_w, reading.load_output)
+        )
+        detail = ""
+        if reading.battery_power_w:
+            direction = "charge" if reading.battery_power_w < 0 else "discharge"
+            detail = translate(f"inverter.battery.{direction}").format(
+                power=_power(abs(reading.battery_power_w))
+            )
+        lines.append(
+            translate("inverter.battery").format(
+                soc=escape(str(reading.battery_soc_percent)), detail=detail
+            )
+        )
+    stamp = snapshot.checked_at or (
+        reading.observed_at if reading is not None else None
+    )
+    lines.append(_checked_at(stamp, time_zone))
     return "\n".join(lines)
 
 
@@ -275,19 +292,21 @@ def format_power_stats(stats: DailyStatistics, *, time_zone: ZoneInfo) -> str:
     :param time_zone: Zone used for visible timestamps.
     :return: Ukrainian Telegram HTML.
     """
-    lines = [
-        translate("inverter.stats.title").format(date=stats.day.strftime("%d.%m.%Y"))
-    ]
+    heading = translate("inverter.stats.title").format(
+        date=stats.day.strftime("%d.%m.%Y")
+    )
     reading = stats.reading
     if reading is None:
-        lines.append(translate("inverter.stats.unavailable"))
+        lines = [heading, translate("inverter.stats.unavailable")]
     else:
+        stamp = reading.observed_at.astimezone(time_zone).strftime("%H:%M:%S")
+        lines = [
+            translate("inverter.stats.checked").format(
+                heading=heading, time=escape(stamp)
+            )
+        ]
         if stats.incomplete:
             lines.append(translate("inverter.stats.partial"))
-        stamp = reading.observed_at.astimezone(time_zone).strftime(
-            "%d.%m.%Y о %H:%M:%S"
-        )
-        lines.append(translate("inverter.stats.checked").format(time=escape(stamp)))
         energy = reading.energy
         for field, value in (
             ("load", energy.load_kwh),
@@ -301,22 +320,30 @@ def format_power_stats(stats: DailyStatistics, *, time_zone: ZoneInfo) -> str:
                 )
             )
 
-    lines.extend(("", translate("inverter.stats.coverage")))
-    if not stats.periods:
-        lines.append(translate("inverter.stats.unknown"))
+    confirmed_indices = [
+        index
+        for index, period in enumerate(stats.periods)
+        if period.present is not None
+    ]
+    if not confirmed_indices:
         return "\n".join(lines)
 
-    first = stats.periods[0].start.astimezone(time_zone).strftime("%H:%M")
-    lines.append(translate("inverter.stats.coverage_start").format(time=escape(first)))
-    omitted = len(stats.periods) - _MAX_DISPLAYED_GRID_PERIODS
+    periods = stats.periods[confirmed_indices[0] : confirmed_indices[-1] + 1]
+    lines.extend(("", translate("inverter.stats.coverage")))
+    omitted = len(periods) - _MAX_DISPLAYED_GRID_PERIODS
     if omitted > 0:
         lines.append(translate("inverter.stats.earlier_periods").format(count=omitted))
-    for period in stats.periods[-_MAX_DISPLAYED_GRID_PERIODS:]:
+    for period in periods[-_MAX_DISPLAYED_GRID_PERIODS:]:
         start = period.start.astimezone(time_zone).strftime("%H:%M")
         end = period.end.astimezone(time_zone).strftime("%H:%M")
-        state = {True: "present", False: "absent", None: "unknown"}[period.present]
+        icon, state = {
+            True: (SUPPLY_PERIOD_ICON, "present"),
+            False: (OUTAGE_PERIOD_ICON, "absent"),
+            None: ("❔", "unknown"),
+        }[period.present]
         lines.append(
             translate("inverter.stats.period").format(
+                icon=icon,
                 start=escape(start),
                 end=escape(end),
                 duration=format_duration(period.start, period.end),

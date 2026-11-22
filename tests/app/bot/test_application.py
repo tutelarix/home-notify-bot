@@ -376,15 +376,18 @@ async def test_deye_failure_keeps_commands_available_and_shutdown_closes_reader(
     kyiv_zone: ZoneInfo,
     bot_app: Any,
 ) -> None:
+    from datetime import UTC, datetime
+
     from app.bot.deye_monitor import InverterMonitor
     from app.bot.yasno_monitor import Monitor
     from app.bot.yasno_status import StatusSnapshot
     from app.core.config import DeyeConfig
     from app.inverter.deye_client import DeyeClient, DeyeReadError
+    from app.inverter.deye_models import DeyeFailure
 
     app, calls, _ = bot_app
     client = AsyncMock(spec=DeyeClient)
-    client.read.side_effect = DeyeReadError("fictional")
+    client.read.side_effect = DeyeReadError("fictional", reason=DeyeFailure.CONNECTION)
     polled = asyncio.Event()
 
     async def sleep(delay: float) -> None:
@@ -394,6 +397,7 @@ async def test_deye_failure_keeps_commands_available_and_shutdown_closes_reader(
     monitor = InverterMonitor(
         DeyeConfig("inverter.example.invalid"),
         client=client,
+        clock=lambda: datetime(2026, 11, 20, 18, 49, tzinfo=UTC),
         sleep=sleep,
         time_zone=kyiv_zone,
     )
@@ -406,7 +410,12 @@ async def test_deye_failure_keeps_commands_available_and_shutdown_closes_reader(
         await asyncio.wait_for(polled.wait(), 1)
         await app.process_update(make_update(app, "/inverter"))
         await app.process_update(make_update(app, "/status"))
-        assert translate("inverter.failed") in calls[0]["text"]
+        assert translate("inverter.failure.connection") in calls[0]["text"]
+        assert (
+            translate("inverter.checked").format(time="20.11.2026 о 20:49")
+            in calls[0]["text"]
+        )
+        assert "fictional" not in calls[0]["text"]
         assert translate("status.fresh_waiting") in calls[1]["text"]
         schedule.start.assert_called_once()
     finally:
@@ -435,6 +444,164 @@ def test_optional_deye_monitor_receives_independent_settings(
     )
     assert app.bot_data["inverter_monitor"] is factory.return_value
     assert "schedule_monitor" not in app.bot_data
+
+
+@pytest.mark.asyncio
+async def test_deye_commands_and_notices_use_same_verified_grid_source(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.core.config import DeyeConfig
+    from app.inverter.deye_client import DeyeClient
+    from app.inverter.deye_models import Reading, decode_reading
+
+    _, calls, _ = bot_app
+    start = datetime(2026, 11, 20, 18, 42, tzinfo=UTC)
+    elapsed = 0
+    physical = iter((None, True, True, False, False, None))
+    sleeping: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+
+    def clock() -> datetime:
+        return start + timedelta(seconds=elapsed)
+
+    async def sleep(delay: float) -> None:
+        sleeping.put_nowait(delay)
+        await resume.acquire()
+
+    async def read() -> Reading:
+        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+        registers[79] = 5000
+        return decode_reading(registers, observed_at=clock())
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(
+                config,
+                grid_presence=lambda _: next(physical),
+                clock=clock,
+                monotonic=lambda: elapsed,
+                sleep=sleep,
+                **kwargs,
+            )
+
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    monkeypatch.setattr(DeyeClient, "read", AsyncMock(side_effect=read))
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            deye=DeyeConfig("inverter.example.invalid"),
+        )
+    )
+    expected = (
+        _GRID_UNKNOWN,
+        _GRID_UNKNOWN,
+        _GRID_AVAILABLE,
+        _GRID_UNKNOWN,
+        _GRID_UNAVAILABLE,
+        _GRID_UNKNOWN,
+    )
+    async with app:
+        await app.start()
+        try:
+            for index, grid_line in enumerate(expected):
+                if index:
+                    elapsed += 30
+                    resume.release()
+                assert await asyncio.wait_for(sleeping.get(), 1) == 30
+                await app.process_update(make_update(app, "/status"))
+                await app.process_update(make_update(app, "/inverter"))
+                overview, details = [
+                    call["text"].splitlines()
+                    for call in calls
+                    if not call["text"].startswith("⚡ <b>")
+                ][-2:]
+                assert overview[0] == details[1] == grid_line
+        finally:
+            await app.stop()
+
+    assert [
+        call["text"].splitlines()[0]
+        for call in calls
+        if call["text"].startswith("⚡ <b>")
+    ] == [_GRID_LOST]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("busy", "message_key"),
+    [
+        (False, "inverter.failure.response"),
+        (True, "inverter.failed"),
+    ],
+)
+async def test_inverter_distinguishes_invalid_measurements_from_modbus_refusal(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch, busy: bool, message_key: str
+) -> None:
+    from datetime import UTC, datetime
+
+    from pymodbus.client import AsyncModbusTcpClient
+    from pymodbus.pdu import ExceptionResponse, ModbusPDU
+    from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.core.config import DeyeConfig
+
+    _, calls, _ = bot_app
+    checked = datetime(2026, 11, 20, 18, 49, tzinfo=UTC)
+    sleeping = asyncio.Event()
+
+    async def sleep(_: float) -> None:
+        sleeping.set()
+        await asyncio.Event().wait()
+
+    def response(address: int, *, count: int, device_id: int) -> ModbusPDU:
+        if busy:
+            return ExceptionResponse(3, 6, device_id, 1)
+        return ReadHoldingRegistersResponse(
+            dev_id=device_id,
+            transaction_id=1,
+            registers=[
+                101 if register == 184 else 0
+                for register in range(address, address + count)
+            ],
+        )
+
+    transport = Mock(spec=AsyncModbusTcpClient, connected=True)
+    transport.read_holding_registers = AsyncMock(side_effect=response)
+    monkeypatch.setattr(
+        "app.inverter.deye_client.AsyncModbusTcpClient", Mock(return_value=transport)
+    )
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(config, clock=lambda: checked, sleep=sleep, **kwargs)
+
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            deye=DeyeConfig("inverter.example.invalid"),
+        )
+    )
+    async with app:
+        await app.start()
+        try:
+            await asyncio.wait_for(sleeping.wait(), 1)
+            await app.process_update(make_update(app, "/inverter"))
+        finally:
+            await app.stop()
+
+    (reply,) = calls
+    assert reply["text"].splitlines() == [
+        translate("inverter.title"),
+        translate(message_key),
+        translate("inverter.checked").format(time="20.11.2026 о 20:49"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -508,7 +675,13 @@ async def test_inverter_shows_cached_grid_input_and_load_output(
             deye=DeyeConfig("inverter.example.invalid"),
         )
     )
-    grid_voltage = "228,0 В" if voltage_available else "—"
+    voltage = translate("inverter.measurement.voltage")
+    frequency = translate("inverter.measurement.frequency")
+    grid_voltage = (
+        voltage.format(value="228,0")
+        if voltage_available
+        else translate("inverter.measurement.unavailable")
+    )
     async with app:
         await app.start()
         try:
@@ -523,15 +696,56 @@ async def test_inverter_shows_cached_grid_input_and_load_output(
             await app.stop()
 
     fresh, stale = (call["text"] for call in calls)
-    for text in (fresh, stale):
-        assert f"🔌 Мережа — {grid_voltage} · 51,51 Гц" in text.splitlines()
-        assert "🏠 Квартира — 232,6 В · 50,00 Гц" in text.splitlines()
-        assert translate("inverter.relay.disconnected") in text
-        assert translate("inverter.discharge").format(power="0,47") in text
-        assert translate("inverter.checked").format(time="20.11.2026 о 20:42") in text
-    assert translate("inverter.frequency.visible") in fresh
+    assert (
+        translate("inverter.grid_input").format(
+            power="0,00",
+            voltage=grid_voltage,
+            frequency=frequency.format(value="51,51"),
+        )
+        in fresh.splitlines()
+    )
+    assert (
+        translate("inverter.load_output").format(
+            power="0,47",
+            voltage=voltage.format(value="232,6"),
+            frequency=frequency.format(value="50,00"),
+        )
+        in fresh.splitlines()
+    )
+    assert _APARTMENT_DISCONNECTED in fresh.splitlines()
+    assert (
+        translate("inverter.battery").format(
+            soc=0, detail=translate("inverter.battery.discharge").format(power="0,47")
+        )
+        in fresh.splitlines()
+    )
+    assert translate("inverter.checked").format(time="20.11.2026 о 20:42") in fresh
+    assert _GRID_AVAILABLE in fresh.splitlines()
     assert translate("inverter.stale") not in fresh
-    assert translate("inverter.stale") in stale
+    assert stale.splitlines() == [
+        translate("inverter.title"),
+        translate("inverter.stale"),
+        translate("inverter.checked").format(time="20.11.2026 о 20:42"),
+    ]
+
+
+_GRID_AVAILABLE = f"⚡ {translate('inverter.grid_available')}"
+_GRID_UNAVAILABLE = f"⚡ {translate('inverter.grid_unavailable')}"
+_GRID_RETURNED = f"⚡ <b>{translate('inverter.grid_available')}</b>"
+_GRID_LOST = f"⚡ <b>{translate('inverter.grid_unavailable')}</b>"
+_GRID_UNKNOWN = translate("inverter.grid_unknown")
+_APARTMENT_CONNECTED = f"🏠 {translate('inverter.apartment.connected')}"
+_APARTMENT_DISCONNECTED = f"🏠 {translate('inverter.apartment.disconnected')}"
+_APARTMENT_CONNECTED_EVENT = f"🏠 <b>{translate('inverter.apartment.connected')}</b>"
+_APARTMENT_DISCONNECTED_EVENT = (
+    f"🏠 <b>{translate('inverter.apartment.disconnected')}</b>"
+)
+_APARTMENT_UNKNOWN = f"🏠 {translate('inverter.apartment.unknown')}"
+_FIRST_OBSERVED = translate("inverter.notice.observed").format(time="{first}")
+_CHECK_OBSERVED = translate("inverter.notice.observed").format(time="{checked}")
+_TRANSITION_TIME_UNKNOWN = translate("inverter.notice.time_unknown")
+_DEYE_UNAVAILABLE = (translate("inverter.notice.unavailable"), _CHECK_OBSERVED)
+_DEYE_RECOVERED = translate("inverter.notice.recovered")
 
 
 @pytest.mark.asyncio
@@ -553,31 +767,44 @@ async def test_inverter_shows_cached_grid_input_and_load_output(
                 (5000, 1, 1740, 0),
             ),
             {
-                3: ("frequency_visible", "observed"),
-                13: ("relay_connected", "observed"),
+                3: (_GRID_RETURNED, _APARTMENT_DISCONNECTED, _FIRST_OBSERVED),
+                13: (_GRID_AVAILABLE, _APARTMENT_CONNECTED_EVENT, _FIRST_OBSERVED),
             },
             id="frequency-returns-before-relay-closes",
         ),
         pytest.param(
             ((5000, 1), (5000, 1), (0, 0), (0, 0), (5000, 1), (5000, 1), (5000, 1)),
             {
-                3: ("relay_disconnected", "frequency_lost", "observed"),
-                5: ("frequency_visible", "relay_connected", "observed"),
+                3: (_GRID_LOST, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED),
+                5: (_GRID_RETURNED, _APARTMENT_CONNECTED_EVENT, _FIRST_OBSERVED),
             },
             id="simultaneous-transitions",
         ),
         pytest.param(
             ((5000, 1), (5000, 1), (5000, 0), (5000, 0), (0, 0), (0, 0)),
             {
-                3: ("relay_disconnected", "grid_still_visible", "observed"),
-                5: ("frequency_lost", "observed"),
+                3: (_GRID_AVAILABLE, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED),
+                5: (_GRID_LOST, _APARTMENT_DISCONNECTED, _FIRST_OBSERVED),
             },
             id="relay-opens-before-frequency-is-lost",
         ),
         pytest.param(
             ((5000, 1), (5000, 1), (0, 0), (5000, 0), (5000, 0)),
-            {3: ("relay_disconnected", "observed")},
+            {3: (_GRID_AVAILABLE, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED)},
             id="one-zero-frequency-sample-while-relay-opens",
+        ),
+        pytest.param(
+            ((5000, 0), (5000, 0), (0, 0), (0, 0), (0, 0)),
+            {3: (_GRID_LOST, _APARTMENT_DISCONNECTED, _FIRST_OBSERVED)},
+            id="grid-lost-with-relay-already-open",
+        ),
+        pytest.param(
+            ((5000, 1), (5000, 1), (5000, 0), (0, 0), (0, 0)),
+            {
+                3: (_GRID_UNKNOWN, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED),
+                4: (_GRID_LOST, _APARTMENT_DISCONNECTED, _FIRST_OBSERVED),
+            },
+            id="grid-sample-disputed-when-relay-opens",
         ),
         pytest.param(((0, 0), (0, 0), (0, 0)), {}, id="disconnected-baseline"),
         pytest.param(
@@ -592,51 +819,77 @@ async def test_inverter_shows_cached_grid_input_and_load_output(
         ),
         pytest.param(
             ((5000, 1), (5000, 1), (0, 0), None, (0, 0), (0, 0)),
-            {5: ("relay_disconnected", "frequency_lost", "time_unknown")},
+            {5: (_GRID_LOST, _APARTMENT_DISCONNECTED_EVENT, _TRANSITION_TIME_UNKNOWN)},
             id="short-gap-resets-confirmation",
         ),
         pytest.param(
             ((5000, 1), (5000, 1), *(None,) * 5, (0, 0), (0, 0), (0, 0)),
             {
-                6: ("unavailable",),
+                6: _DEYE_UNAVAILABLE,
                 8: (
-                    "recovered",
-                    "relay_disconnected",
-                    "frequency_lost",
-                    "time_unknown",
+                    _DEYE_RECOVERED,
+                    _GRID_LOST,
+                    _APARTMENT_DISCONNECTED_EVENT,
+                    _TRANSITION_TIME_UNKNOWN,
+                    _CHECK_OBSERVED,
                 ),
             },
             id="combined-recovery",
         ),
         pytest.param(
+            ((0, 0), (0, 0), *(None,) * 5, (5000, 1), (5000, 1)),
+            {
+                6: _DEYE_UNAVAILABLE,
+                8: (
+                    _DEYE_RECOVERED,
+                    _GRID_RETURNED,
+                    _APARTMENT_CONNECTED_EVENT,
+                    _TRANSITION_TIME_UNKNOWN,
+                    _CHECK_OBSERVED,
+                ),
+            },
+            id="combined-recovery-with-grid-and-relay-return",
+        ),
+        pytest.param(
             ((0, 0), (0, 0), *(None,) * 5, (0, 0), (0, 0), (0, 0)),
-            {6: ("unavailable",), 8: ("recovered",)},
+            {6: _DEYE_UNAVAILABLE, 8: (_DEYE_RECOVERED, _CHECK_OBSERVED)},
             id="recovery-without-transition",
         ),
         pytest.param(
             ((5000, 1), (5000, 1), (65535, 0), (65535, 0), (0, 0), (0, 0)),
             {
-                3: ("relay_disconnected", "observed"),
-                5: ("frequency_lost", "time_unknown"),
+                3: (_GRID_UNKNOWN, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED),
+                5: (_GRID_LOST, _APARTMENT_DISCONNECTED, _TRANSITION_TIME_UNKNOWN),
             },
             id="invalid-frequency-does-not-interrupt-relay",
         ),
         pytest.param(
             ((5000, 1), (5000, 1), (65535, 1), (5000, 0), (5000, 0), (5000, 0)),
-            {4: ("relay_disconnected", "observed")},
+            {4: (_GRID_AVAILABLE, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED)},
             id="frequency-reconfirmed-when-relay-opens",
         ),
         pytest.param(
             ((0, 0), (0, 0), (5000, 2), (5001, 2), (5000, 1), (5000, 1)),
             {
-                3: ("frequency_visible", "observed"),
-                5: ("relay_connected", "time_unknown"),
+                3: (_GRID_RETURNED, _APARTMENT_UNKNOWN, _FIRST_OBSERVED),
+                5: (
+                    _GRID_AVAILABLE,
+                    _APARTMENT_CONNECTED_EVENT,
+                    _TRANSITION_TIME_UNKNOWN,
+                ),
             },
             id="invalid-relay-does-not-interrupt-frequency",
         ),
         pytest.param(
             ((5000, 1), (5000, 1), (65535, 1), (0, 0), (0, 0)),
-            {4: ("relay_disconnected", "observed", "frequency_lost", "time_unknown")},
+            {
+                4: (
+                    _GRID_LOST,
+                    _APARTMENT_DISCONNECTED_EVENT,
+                    "⚡ " + _TRANSITION_TIME_UNKNOWN,
+                    "🏠 " + _FIRST_OBSERVED,
+                )
+            },
             id="combined-notice-keeps-each-transition-time",
         ),
         pytest.param(
@@ -651,16 +904,15 @@ async def test_inverter_shows_cached_grid_input_and_load_output(
                 (5000, 0, 0, 470),
             ),
             {
-                3: ("relay_disconnected", "grid_still_visible", "observed"),
-                5: ("relay_connected", "observed"),
+                3: (_GRID_AVAILABLE, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED),
+                5: (_GRID_AVAILABLE, _APARTMENT_CONNECTED_EVENT, _FIRST_OBSERVED),
                 7: (
-                    "relay_disconnected",
-                    "grid_still_visible",
-                    "battery_discharging",
-                    "observed",
+                    _GRID_AVAILABLE,
+                    _APARTMENT_DISCONNECTED_EVENT,
+                    _FIRST_OBSERVED,
                 ),
             },
-            id="battery-discharge-requires-current-reading",
+            id="relay-notifications-omit-battery-discharge",
         ),
     ],
 )
@@ -728,13 +980,12 @@ async def test_deye_grid_and_relay_notifications_through_application(
                     resume.release()
                 assert await asyncio.wait_for(sleeping.get(), 1) == 30
                 if parts := notices.get(sample_index):
-                    first = (clock() - timedelta(seconds=30)).astimezone(kyiv_zone)
+                    checked = clock().astimezone(kyiv_zone)
+                    first = checked - timedelta(seconds=30)
                     expected.append(
-                        "\n".join(
-                            translate("inverter.notice." + key).format(
-                                time=first.strftime("%d.%m.%Y о %H:%M")
-                            )
-                            for key in parts
+                        "\n".join(parts).format(
+                            first=first.strftime("%d.%m.%Y о %H:%M"),
+                            checked=checked.strftime("%d.%m.%Y о %H:%M"),
                         )
                     )
                 for _ in range(3):
@@ -751,20 +1002,14 @@ async def test_deye_grid_and_relay_notifications_through_application(
             await app.process_update(make_update(app, "/inverter"))
             last_sample = samples[-1]
             assert last_sample is not None
-            grid_key = (
-                "inverter.frequency.absent"
-                if last_sample[0] == 0
-                else "inverter.frequency.visible"
+            grid = _GRID_AVAILABLE if last_sample[0] else _GRID_UNAVAILABLE
+            apartment = (
+                _APARTMENT_CONNECTED if last_sample[1] else _APARTMENT_DISCONNECTED
             )
-            assert translate(grid_key) in calls[-2]["text"]
-            assert translate(grid_key) in calls[-1]["text"]
-            relay_key = "connected" if last_sample[1] else "disconnected"
-            assert (
-                translate("inverter.relay").format(
-                    state=translate("inverter.relay." + relay_key)
-                )
-                in calls[-1]["text"]
-            )
+            for call in calls[-2:]:
+                lines = call["text"].splitlines()
+                grid_index = lines.index(grid)
+                assert lines[grid_index + 1] == apartment
         finally:
             await app.stop()
 

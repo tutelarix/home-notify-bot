@@ -25,6 +25,7 @@ from app.bot.yasno_history import History
 from app.bot.yasno_status import StatusSnapshot
 from app.core.config import YasnoConfig
 from app.schedules.yasno import Address, Snapshot, SourceError, YasnoClient
+from app.schedules.yasno_models import DaySchedule
 from app.schedules.yasno_planner import Notification, Planner
 from app.utils.logging import LOGGER_NAME
 
@@ -273,7 +274,12 @@ class Monitor:
             task.add_done_callback(self._deliveries.discard)
 
     def _publish_status(
-        self, snapshot: Snapshot, now: datetime, *, current_valid: bool
+        self,
+        snapshot: Snapshot,
+        now: datetime,
+        *,
+        current_valid: bool,
+        previous_day: DaySchedule | None,
     ) -> None:
         today = now.astimezone(self._source_zone).date()
         tomorrow = today + timedelta(days=1)
@@ -302,6 +308,7 @@ class Monitor:
                 and "tomorrow" not in snapshot.issues
                 else None
             ),
+            previous_day=previous_day,
         )
 
     def _apply_snapshot(
@@ -318,7 +325,14 @@ class Monitor:
         current_valid = (
             snapshot.today is not None and "regressing_state" not in snapshot.issues
         )
-        self._publish_status(snapshot, now, current_valid=current_valid)
+        self._publish_status(
+            snapshot,
+            now,
+            current_valid=current_valid,
+            previous_day=planner.confirmed_previous_day(
+                now.astimezone(self._source_zone).date()
+            ),
+        )
         self._status = replace(self._status, emergency=planner.emergency)
         if not current_valid:
             self._enqueue(messages)
@@ -370,7 +384,7 @@ class Monitor:
             planner.resolve_group(error.resolved_group)
             if self._status.group != error.resolved_group:
                 self._status = replace(
-                    self._status, group=error.resolved_group, days=()
+                    self._status, group=error.resolved_group, days=(), previous_day=None
                 )
         self._status = replace(
             self._status,
@@ -418,7 +432,6 @@ class Monitor:
             planner = Planner(
                 namespace,
                 source_zone=self._source_zone,
-                time_zone=self._time_zone,
                 emergency=history.marker(marker) == "true",
             )
             source = YasnoClient(client)
