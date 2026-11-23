@@ -61,11 +61,13 @@ computers or set an external `UV_PROJECT_ENVIRONMENT`.
       the exact Kyiv street name and house number. Enter `n` to skip YASNO.
    3. Enter a Deye logger IP address or hostname, or skip Deye at the
       [Deye prompt](#local-deye-setup).
-   4. If YASNO is enabled, press Enter to accept the proposed absolute path to
+   4. At `Enable Hikvision? [Y/n]:`, press Enter or enter `y` to follow
+      [Hikvision setup](#hikvision-setup). Enter `n` to skip the recorder.
+   5. If YASNO is enabled, press Enter to accept the proposed absolute path to
       `notification-history.sqlite` in the [user data directory](#saved-data).
       To reuse an existing database, enter its absolute file path. A custom path
       outside the user data directory requires an existing writable parent.
-   5. Review the summary of the enabled integrations, whether the token is
+   6. Review the summary of the enabled integrations, whether the token is
       configured, and the selected history path when YASNO is enabled. The bot
       starts after the summary.
 
@@ -100,11 +102,12 @@ a private chat with the bot and send `/start`.
 The stable application identifier is `home-notify-bot`, even if the release
 directory, repository, or Telegram bot is renamed. The data directory contains
 `settings.json` and, by default, `notification-history.sqlite` when YASNO is
-enabled. `settings.json` contains the selected Telegram recipient IDs, YASNO and
-Deye enable switches, the YASNO address, the absolute history path, and the Deye
-host. Keep the settings file and history database private.
+enabled. `settings.json` contains the selected Telegram recipient IDs,
+integration switches, the YASNO address and absolute history path, the Deye
+host, and the Hikvision recorder address and username. Keep the settings file
+and history database private.
 
-| Platform | Default data directory | Telegram credential store |
+| Platform | Default data directory | Credential store |
 | --- | --- | --- |
 | macOS | `~/Library/Application Support/home-notify-bot` | Keychain |
 | Windows | `%LOCALAPPDATA%\home-notify-bot` | Credential Manager |
@@ -115,6 +118,11 @@ the service `home-notify-bot` with an account beginning with
 `telegram-bot-token:`. Windows uses a target beginning with `home-notify-bot:`.
 On Linux, separate `XDG_DATA_HOME` directories have separate tokens. Moving or
 renaming the release directory keeps the same settings and token.
+
+Hikvision uses a separate entry whose account begins with `hikvision-recorder:`
+on macOS and Linux. On Windows, the target ends with `:hikvision-recorder`.
+The launcher keeps the password in the protected store and passes it to the
+bot process when the integration is enabled.
 
 If the store is locked or unavailable, enter a token at the hidden prompt for
 that launch. Linux requires a running, accessible Secret Service session to save
@@ -136,14 +144,21 @@ If another terminal saves a token while **Start** is waiting for hidden entry,
 or a saved token becomes accessible after unlocking the credential store, the
 launcher keeps the saved token and asks you to retry **Start**.
 
-After first setup, choose **Settings** to change a single value. The menu follows
-the setup order:
+After first setup, choose **Settings** to change a single value. At
+`Save this change? [Y/n]:`, press Enter or enter `y` to save, or enter `n`
+to discard the change.
 
 - **Telegram**: Replace the token through hidden entry, or edit recipient IDs.
   Use one launcher session at a time when replacing the token.
+  To save a changed recipient list, explicitly enter `y` at the confirmation.
 - **YASNO**: Toggle schedules or edit the address. When editing the address,
   Enter keeps the existing value for that field.
 - **Deye**: Toggle the integration or edit the logger address.
+- **Hikvision**: Toggle the integration, replace the password through hidden
+  entry, or remove just the recorder credential with **Forget Hikvision password**.
+  Choose **Edit Hikvision connection** to change the address or username for an
+  existing recorder. Enter keeps the current value for that field. A changed
+  connection requires a password entered through the hidden prompt before saving.
 - **YASNO notification history**: Edit its absolute file path. Enter keeps the
   current path. The launcher checks that the location is writable and that an
   existing SQLite database uses a compatible history schema and can reserve
@@ -164,7 +179,7 @@ settings. Disabling an integration preserves any details already saved for it.
 
 In **Maintenance**, choose **Forget Telegram token** to remove the local token
 and keep the saved settings and history. **Reset settings** shows the known history
-path and asks for confirmation before removing the settings file and local token.
+path and asks for confirmation before removing the settings file and local credentials.
 The reset keeps the history database on disk. If an operation fails, the menu
 reports which action to retry. Retrying accepts an already absent file or token.
 Removing a local token entry leaves the token active in Telegram. To revoke it,
@@ -187,6 +202,30 @@ port and unit ID unless `DEYE_PORT` or `DEYE_UNIT_ID` is already set in the term
 Deye statistics start fresh with each process. See
 [Local Deye measurements](usage.md#local-deye-measurements) for details.
 
+### Hikvision setup
+
+Enter the recorder's local IP address, hostname, or HTTP(S) origin, followed by
+the operator username and the password at the hidden prompt. To add Hikvision to
+an existing installation, choose **Settings → Enable or disable Hikvision**.
+If the password is missing or the credential store cannot be read, the launcher
+reports it and starts the other configured integrations.
+
+On the tested recorder, the operator needs **Remote: Notify Surveillance Center / …**
+for events and **Remote: Playback/Download** for archive frames. Use the existing
+detection and recording settings.
+
+For archived frames, install FFmpeg and check `ffmpeg -version` in the terminal
+used to launch the bot:
+
+- **macOS:** install it with `brew install ffmpeg` if you use Homebrew.
+- **Windows:** choose a build from the [FFmpeg downloads page](https://ffmpeg.org/download.html#build-windows),
+  add the directory containing `ffmpeg.exe` to `PATH`, and reopen PowerShell.
+- **Ubuntu:** install the system package with `sudo apt install ffmpeg`.
+
+With FFmpeg unavailable, the camera integration still sends text alerts.
+See [Hikvision recorder alerts](usage.md#hikvision-recorder-alerts) for the
+supported photo setup and acceptance checks.
+
 ## Update to a newer version
 
 1. Stop the old process with Ctrl+C and wait for exit.
@@ -202,6 +241,12 @@ To return to a previous release, stop the new process and use the previous
 release's script. A version with persistent setup uses the same settings. If an
 older version asks for configuration, enter the desired absolute history path.
 Each release uses its own `.venv` and `logs/`.
+
+Saving settings with a release that predates Hikvision can remove the recorder
+configuration from the shared settings file. To keep the Hikvision configuration,
+use a release with Hikvision support when changing settings. If the configuration
+was removed, open **Settings → Enable or disable Hikvision** when you return to a
+release with Hikvision support and enter the recorder details again.
 
 ### Move a database out of an old release
 
@@ -225,11 +270,11 @@ Each release uses its own `.venv` and `logs/`.
 ## Manual cleanup
 
 Before removing the last release, **Settings → Reset settings** removes the
-saved configuration and local credential. After removing the program, use
+saved configuration and local credentials. After removing the program, use
 Keychain Access on macOS, Credential Manager on Windows, or the Secret Service
 keyring manager on Linux to remove the [credential for this data directory](#saved-data).
-Use **Forget Telegram token** before uninstalling if you need to distinguish
-between multiple data directories sharing a credential store. Older launchers
+Use **Forget Telegram token** and **Forget Hikvision password** before uninstalling
+if you need to distinguish between multiple data directories sharing a credential store. Older launchers
 may have left a shared entry for service `home-notify-bot` and account
 `telegram-bot-token`. On Windows, check for the old targets `home-notify-bot`
 and `telegram-bot-token@home-notify-bot`. Delete `settings.json` and
@@ -249,9 +294,15 @@ from BotFather. Run first setup and stop the bot after it connects. Find the
 in Credential Manager. Start a second copy of the release from another directory and confirm
 the token prompt is skipped. Replace the token with another test token and verify
 that the next start connects as the replacement bot. On Windows, check that the
-credential store contains one entry for the test data directory. Then choose
+credential store contains one Telegram entry for the test data directory. Then choose
 **Forget Telegram token** and confirm the next `Start` asks only for the test token.
-Use **Reset settings** to clean up.
+
+With Hikvision enabled, verify a separate recorder entry beside the Telegram
+entry. Restart and check that the launcher uses the saved recorder password.
+Use **Replace Hikvision password** with a valid test recorder credential and
+verify the new credential on the next start. Then select **Forget Hikvision
+password** and verify that the recorder entry disappears and the Telegram
+entry remains. Use **Reset settings** to clean up.
 
 The script runs the bot in the foreground and does not configure autostart.
 CI checks code, not home-PC deployment or Telegram delivery; verify those on the

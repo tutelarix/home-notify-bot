@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _YASNO_SOURCE_TIME_ZONE = "Europe/Kyiv"
@@ -57,7 +58,7 @@ _HOST_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 _IPV6_SCOPE = re.compile(r"[a-zA-Z0-9_.-]+")
 
 
-def _is_deye_host(host: str) -> bool:
+def _is_host(host: str) -> bool:
     if ":" in host:
         try:
             address = IPv6Address(host)
@@ -95,7 +96,7 @@ class DeyeConfig:
 
         :raises ConfigError: If host, port or unit ID is invalid.
         """
-        if not _is_deye_host(self.host):
+        if not _is_host(self.host):
             raise ConfigError(
                 "DEYE_HOST: use a hostname or bare IP address and set the port separately."
             )
@@ -109,6 +110,79 @@ class DeyeConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class HikvisionRecorder:
+    """
+    Hold recorder connection settings safe to persist without its password.
+    """
+
+    address: str = field(repr=False)
+    username: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        """
+        Validate the recorder origin and username without making a connection.
+
+        :raises ConfigError: If the origin or username is invalid.
+        """
+        address = self.address
+        if address and "://" not in address:
+            host = f"[{address}]" if ":" in address and _is_host(address) else address
+            address = f"http://{host}"
+        try:
+            origin = urlsplit(address)
+            valid = (
+                origin.scheme in ("http", "https")
+                and origin.hostname is not None
+                and _is_host(origin.hostname)
+                and origin.username is None
+                and origin.path in ("", "/")
+                and not origin.query
+                and not origin.fragment
+                and origin.port != 0
+                and not any(
+                    character.isspace() or ord(character) < 32 or character in "\\?#"
+                    for character in address
+                )
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise ConfigError(
+                "HIKVISION_ADDRESS: use an IP, hostname or HTTP(S) origin without credentials."
+            )
+        if (
+            not self.username.strip()
+            or ":" in self.username
+            or not self.username.isprintable()
+        ):
+            raise ConfigError(
+                "HIKVISION_USERNAME: a valid recorder username is required."
+            )
+        object.__setattr__(
+            self, "address", f"{origin.scheme}://{origin.netloc.lower()}"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class HikvisionConfig:
+    """
+    Hold the recorder and runtime credentials for the Hikvision integration.
+    """
+
+    recorder: HikvisionRecorder = field(repr=False)
+    password: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        """
+        Validate that the password can be passed to the client.
+
+        :raises ConfigError: If the password is missing or contains a NUL.
+        """
+        if not self.password or "\0" in self.password:
+            raise ConfigError("HIKVISION_PASSWORD: a non-empty password is required.")
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     telegram_bot_token: str = field(repr=False)
     allowed_telegram_user_ids: tuple[int, ...]
@@ -117,6 +191,7 @@ class Config:
     notification_history_path: Path | None = field(default=None, repr=False)
     deye: DeyeConfig | None = field(default=None, repr=False)
     time_zone: ZoneInfo = field(default_factory=_default_time_zone, repr=False)
+    hikvision: HikvisionConfig | None = field(default=None, repr=False)
 
     @property
     def yasno(self) -> YasnoConfig | None:
@@ -180,13 +255,14 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
     except (ZoneInfoNotFoundError, ValueError):
         raise ConfigError("TIME_ZONE: a valid IANA time zone is required.") from None
     deye = _load_deye(env)
+    hikvision = _load_hikvision(env)
     street = env.get("YASNO_STREET", "").strip()
     house = env.get("YASNO_HOUSE", "").strip()
     if not any(
         env.get(key, "").strip()
         for key in ("YASNO_STREET", "YASNO_HOUSE", "NOTIFICATION_HISTORY_PATH")
     ):
-        return Config(token, ids, deye=deye, time_zone=time_zone)
+        return Config(token, ids, deye=deye, time_zone=time_zone, hikvision=hikvision)
     if not street or not house:
         raise ConfigError("YASNO_STREET and YASNO_HOUSE are required.")
     history = Path(env.get("NOTIFICATION_HISTORY_PATH", ""))
@@ -194,7 +270,16 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         raise ConfigError(
             "NOTIFICATION_HISTORY_PATH: an absolute file path is required."
         )
-    return Config(token, ids, street, house, history, deye=deye, time_zone=time_zone)
+    return Config(
+        token,
+        ids,
+        street,
+        house,
+        history,
+        deye=deye,
+        time_zone=time_zone,
+        hikvision=hikvision,
+    )
 
 
 def _load_deye(env: Mapping[str, str]) -> DeyeConfig | None:
@@ -206,3 +291,12 @@ def _load_deye(env: Mapping[str, str]) -> DeyeConfig | None:
     except ValueError:
         raise ConfigError("DEYE_PORT and DEYE_UNIT_ID must be integers.") from None
     return DeyeConfig(env.get("DEYE_HOST", "").strip(), port, unit_id)
+
+
+def _load_hikvision(env: Mapping[str, str]) -> HikvisionConfig | None:
+    address = env.get("HIKVISION_ADDRESS", "").strip()
+    username = env.get("HIKVISION_USERNAME", "").strip()
+    password = env.get("HIKVISION_PASSWORD", "")
+    if not (address or username or password):
+        return None
+    return HikvisionConfig(HikvisionRecorder(address, username), password)

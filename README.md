@@ -14,6 +14,8 @@ The application runs a private long-polling Telegram bot:
 - Deye alerts report when the inverter detects or loses grid frequency, when its
   relay connects or disconnects the home, extended read failures, sustained
   high grid import or battery discharge, and completion of a battery charging cycle.
+- Hikvision sends local intrusion and line-crossing alerts. For the tested Hall
+  camera, it can add three archive frames as one collage to the original message.
 - `/test` sends a notification per configured recipient and reports API-confirmed and unconfirmed counts.
 - Outbound messages retry transient failures, with at most three attempts and a 30-second budget per recipient. Duplicates remain possible.
 - Access requires an allowed sender in their own private chat.
@@ -29,8 +31,9 @@ uv sync --locked
 ```
 
 Set `TELEGRAM_BOT_TOKEN` and `ALLOWED_TELEGRAM_USER_IDS` as shown in the
-[configuration guide](docs/usage.md#configuration). Configure YASNO schedules
-or [local Deye measurements](docs/usage.md#local-deye-measurements) as needed, then run:
+[configuration guide](docs/usage.md#configuration). Configure YASNO schedules,
+[local Deye measurements](docs/usage.md#local-deye-measurements), or
+[Hikvision recorder alerts](docs/usage.md#hikvision-recorder-alerts) as needed, then run:
 
 ```text
 uv run python -m app
@@ -44,8 +47,9 @@ configuration examples, logs, translation catalogs, and verification commands.
 
 For setup from a tagged checkout or source archive, run
 `uv run --no-project scripts/deploy.py`. The launcher saves settings and uses
-the system credential store for the Telegram token. Later releases can use the
-same settings and YASNO history. See [Manual deployment](docs/deployment.md).
+the system credential store for the Telegram token and optional Hikvision
+password. Later releases can use the same settings and YASNO history.
+See [Manual deployment](docs/deployment.md).
 
 ## Layout
 
@@ -53,6 +57,7 @@ same settings and YASNO history. See [Manual deployment](docs/deployment.md).
 - `app/core/`: configuration.
 - `app/schedules/`: YASNO acquisition, schedule models, and planning.
 - `app/inverter/`: Deye acquisition, data models, and statistics.
+- `app/hikvision/`: local camera event acquisition and archive frame extraction.
 - `app/utils/`: shared utilities, including logging.
 - `app/i18n/`: message lookup and translation catalogs.
 - `tests/app/`: tests mirroring the application package layout.
@@ -76,6 +81,9 @@ uv run --locked poe verify
 
 Automated checks run locally on macOS and in CI on Ubuntu and Windows.
 The user has confirmed that `/start`, `/status`, and `/test` work with Telegram.
+The archive decoding test requires FFmpeg in `PATH` and skips when it is absent.
+The complete recorder-to-phone flow requires a separate
+[manual Hall check](docs/usage.md#manual-hikvision-acceptance).
 
 ## Outage notifications
 

@@ -1,5 +1,5 @@
 """
-Persist launcher settings and store the Telegram credential in a system keyring.
+Persist launcher settings and store secrets in the protected system keyring.
 """
 
 import json
@@ -17,6 +17,7 @@ from typing import Protocol
 from app.core.config import (
     ConfigError,
     DeyeConfig,
+    HikvisionRecorder,
     YasnoConfig,
     parse_telegram_user_ids,
 )
@@ -24,6 +25,7 @@ from app.core.windows_credentials import WindowsCredentials
 
 _APPLICATION_ID = "home-notify-bot"
 _TOKEN_ACCOUNT = "telegram-bot-token"
+_HIKVISION_ACCOUNT = "hikvision-recorder"
 _SETTINGS_FILENAME = "settings.json"
 _SETTINGS_LOCK_FILENAME = "settings.lock"
 _SCHEMA_VERSION = 1
@@ -47,6 +49,8 @@ class DeploymentSettings:
     yasno_enabled: bool = False
     deye_enabled: bool = False
     telegram_token_saved: bool = False
+    hikvision: HikvisionRecorder | None = field(default=None, repr=False)
+    hikvision_enabled: bool = False
 
 
 class CredentialStoreUnavailable(RuntimeError):
@@ -195,10 +199,33 @@ def _decode_settings(data: object) -> DeploymentSettings:
     if host is not None and not isinstance(host, str):
         raise ValueError
     deye = DeyeConfig(host) if host is not None else None
-    if (yasno_enabled and yasno is None) or (deye_enabled and deye is None):
+    recorder_address = data.get("hikvision_address")
+    recorder_username = data.get("hikvision_username")
+    hikvision_enabled = data.get("hikvision_enabled", False)
+    if not isinstance(hikvision_enabled, bool):
+        raise TypeError
+    hikvision = None
+    if (recorder_address, recorder_username) != (None, None):
+        if not isinstance(recorder_address, str) or not isinstance(
+            recorder_username, str
+        ):
+            raise ValueError
+        hikvision = HikvisionRecorder(recorder_address, recorder_username)
+    if (
+        (yasno_enabled and yasno is None)
+        or (deye_enabled and deye is None)
+        or (hikvision_enabled and hikvision is None)
+    ):
         raise ValueError
     return DeploymentSettings(
-        ids, yasno, deye, yasno_enabled, deye_enabled, telegram_token_saved
+        ids,
+        yasno,
+        deye,
+        yasno_enabled,
+        deye_enabled,
+        telegram_token_saved,
+        hikvision=hikvision,
+        hikvision_enabled=hikvision_enabled,
     )
 
 
@@ -231,6 +258,7 @@ def save_settings(directory: Path, configuration: DeploymentSettings) -> None:
     :raises OSError: If the settings file cannot be created or replaced.
     """
     yasno, deye = configuration.yasno, configuration.deye
+    hikvision = configuration.hikvision
     settings = {
         "schema_version": _SCHEMA_VERSION,
         "allowed_telegram_user_ids": configuration.recipients,
@@ -243,6 +271,9 @@ def save_settings(directory: Path, configuration: DeploymentSettings) -> None:
         else None,
         "deye_enabled": configuration.deye_enabled,
         "deye_host": deye.host if deye is not None else None,
+        "hikvision_enabled": configuration.hikvision_enabled,
+        "hikvision_address": hikvision.address if hikvision is not None else None,
+        "hikvision_username": hikvision.username if hikvision is not None else None,
     }
     directory.mkdir(mode=_PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
     temporary = None
@@ -274,13 +305,14 @@ def delete_settings(directory: Path) -> bool:
     return True
 
 
-def _credential_names(directory: Path) -> tuple[str, str]:
+def _credential_names(directory: Path, account: str) -> tuple[str, str]:
     # Resolve aliases to the same user data directory without disclosing its path.
     scope = sha256(os.fsencode(os.path.normcase(directory.resolve()))).hexdigest()
     if sys.platform == "win32":
         # Windows generic credentials are indexed by target, independent of username.
-        return f"{_APPLICATION_ID}:{scope}", _TOKEN_ACCOUNT
-    return _APPLICATION_ID, f"{_TOKEN_ACCOUNT}:{scope}"
+        suffix = f":{account}" if account != _TOKEN_ACCOUNT else ""
+        return f"{_APPLICATION_ID}:{scope}{suffix}", account
+    return _APPLICATION_ID, f"{account}:{scope}"
 
 
 def load_token(directory: Path) -> str | None:
@@ -291,21 +323,25 @@ def load_token(directory: Path) -> str | None:
     :return: The stored token or None if the entry is absent.
     :raises CredentialStoreUnavailable: If the store cannot read the entry.
     """
+    return _load_secret(directory, _TOKEN_ACCOUNT)
+
+
+def _load_secret(directory: Path, account: str) -> str | None:
     with _credential_operation():
-        service, username = _credential_names(directory)
+        service, username = _credential_names(directory, account)
         if sys.platform == "win32":
             return WindowsCredentials().get_password(service, username)
         return _system_keyring().get_password(service, username)
 
 
-def _save_macos_token(service: str, username: str, token: str) -> None:
+def _save_macos_secret(service: str, username: str, secret: str) -> None:
     security = import_module("Security")
     query = {
         security.kSecClass: security.kSecClassGenericPassword,
         security.kSecAttrService: service,
         security.kSecAttrAccount: username,
     }
-    value = {security.kSecValueData: token.encode("utf-8")}
+    value = {security.kSecValueData: secret.encode("utf-8")}
     # Keyring's macOS setter deletes the existing item before adding a new one.
     status = security.SecItemUpdate(query, value)
     if status == security.errSecItemNotFound:
@@ -322,14 +358,18 @@ def save_token(directory: Path, token: str) -> None:
     :param token: Token from the launcher's hidden prompt.
     :raises CredentialStoreUnavailable: If the protected store cannot save the token.
     """
+    _save_secret(directory, _TOKEN_ACCOUNT, token)
+
+
+def _save_secret(directory: Path, account: str, secret: str) -> None:
     with _credential_operation():
-        service, username = _credential_names(directory)
+        service, username = _credential_names(directory, account)
         if sys.platform == "darwin":
-            _save_macos_token(service, username, token)
+            _save_macos_secret(service, username, secret)
         elif sys.platform == "win32":
-            WindowsCredentials().set_password(service, username, token)
+            WindowsCredentials().set_password(service, username, secret)
         else:
-            _system_keyring().set_password(service, username, token)
+            _system_keyring().set_password(service, username, secret)
 
 
 def delete_token(directory: Path) -> bool:
@@ -340,8 +380,12 @@ def delete_token(directory: Path) -> bool:
     :return: Whether a credential was removed.
     :raises CredentialStoreUnavailable: If the local entry could not be removed.
     """
+    return _delete_secret(directory, _TOKEN_ACCOUNT)
+
+
+def _delete_secret(directory: Path, account: str) -> bool:
     with _credential_operation():
-        service, username = _credential_names(directory)
+        service, username = _credential_names(directory, account)
         if sys.platform == "win32":
             return WindowsCredentials().delete_password(service, username)
         backend = _system_keyring()
@@ -349,3 +393,50 @@ def delete_token(directory: Path) -> bool:
             return False
         backend.delete_password(service, username)
     return True
+
+
+def load_hikvision_password(directory: Path, recorder: HikvisionRecorder) -> str | None:
+    """
+    Read the password for a configured recorder.
+
+    :param directory: Launcher data directory.
+    :param recorder: Recorder that owns the credential.
+    :return: The password if present.
+    :raises CredentialStoreUnavailable: If the protected store cannot be read.
+    """
+    entry = _load_secret(directory, _HIKVISION_ACCOUNT)
+    if entry is None:
+        return None
+    identity, _, password = entry.partition("\n")
+    return password if identity == _recorder_identity(recorder) else None
+
+
+def save_hikvision_password(
+    directory: Path, recorder: HikvisionRecorder, password: str
+) -> None:
+    """
+    Store or replace the recorder password in the protected store.
+
+    :param directory: Launcher data directory.
+    :param recorder: Recorder that owns the credential.
+    :param password: Password from the hidden prompt.
+    :raises CredentialStoreUnavailable: If the protected store cannot save the password.
+    """
+    _save_secret(
+        directory, _HIKVISION_ACCOUNT, f"{_recorder_identity(recorder)}\n{password}"
+    )
+
+
+def delete_hikvision_password(directory: Path) -> bool:
+    """
+    Forget the recorder password in the protected store.
+
+    :param directory: Launcher data directory.
+    :return: Whether the password was present and removed.
+    :raises CredentialStoreUnavailable: If the protected store cannot remove the password.
+    """
+    return _delete_secret(directory, _HIKVISION_ACCOUNT)
+
+
+def _recorder_identity(recorder: HikvisionRecorder) -> str:
+    return sha256(f"{recorder.address}\0{recorder.username}".encode()).hexdigest()

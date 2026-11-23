@@ -23,6 +23,7 @@ from app.bot.access import is_allowed
 from app.bot.delivery import deliver_many
 from app.bot.deye_monitor import InverterMonitor
 from app.bot.handlers import POWER_STATS_CALLBACK_PATTERN, CommandHandlers
+from app.bot.hikvision_monitor import HikvisionMonitor
 from app.bot.yasno_handlers import ScheduleHandlers
 from app.bot.yasno_monitor import Monitor
 from app.core.config import Config, yasno_source_zone
@@ -47,16 +48,22 @@ class _Application(Application[Any, Any, Any, Any, Any, Any]):
         inverter = self.bot_data.get("inverter_monitor")
         if isinstance(inverter, InverterMonitor):
             inverter.start()
+        hikvision = self.bot_data.get("hikvision_monitor")
+        if isinstance(hikvision, HikvisionMonitor):
+            hikvision.start()
         logging.getLogger(LOGGER_NAME).info(
             "Bot is ready. Waiting for commands. Stop with Ctrl+C."
         )
 
     async def stop(self) -> None:
         """
-        Stop schedule work before draining Telegram operations.
+        Stop integration work before draining Telegram operations.
 
         :raises RuntimeError: If the application is not running.
         """
+        hikvision = self.bot_data.get("hikvision_monitor")
+        if isinstance(hikvision, HikvisionMonitor):
+            await hikvision.stop()
         monitor = self.bot_data.get("schedule_monitor")
         if isinstance(monitor, Monitor):
             await monitor.stop()
@@ -104,6 +111,13 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
         application.bot_data["inverter_monitor"] = InverterMonitor(
             config.deye,
             send=application.bot.send_message,
+            recipient_ids=config.allowed_telegram_user_ids,
+            time_zone=time_zone,
+        )
+    if config.hikvision is not None:
+        application.bot_data["hikvision_monitor"] = HikvisionMonitor(
+            config.hikvision,
+            application.bot,
             recipient_ids=config.allowed_telegram_user_ids,
             time_zone=time_zone,
         )

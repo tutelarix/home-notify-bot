@@ -1,4 +1,8 @@
 {
+  "hikvision.heading": "📹 <b>Камера {camera} — зафіксована подія</b>",
+  "hikvision.intrusion": "🟨 {time} · Входження в зону",
+  "hikvision.line_crossing": "↔️ {time} · Перетин лінії",
+  "hikvision.frames": "🖼 Кадри: {times}",
   "overview.next.outage": "🔴 Відключення за графіком о {time}",
   "overview.next.restoration": "🟢 Відновлення за графіком о {time}",
   "overview.next_date.outage": "🔴 Відключення за графіком {time}",

@@ -41,6 +41,10 @@ updates, see [Manual deployment](deployment.md).
 - `TIME_ZONE`: optional IANA time zone for Telegram timestamps and Deye
   calendar dates. Defaults to `Europe/Kyiv`. For Deye daily counters, use the
   same time zone as the inverter clock. YASNO's published days use Kyiv time.
+- `HIKVISION_ADDRESS`, `HIKVISION_USERNAME`, and `HIKVISION_PASSWORD`: optional
+  local recorder integration. Supply all three when configuring the runtime
+  directly. The [launcher](deployment.md#hikvision-setup) prompts for the
+  password privately and can load it from the system credential store.
 
 `.env.example` contains example configuration, including the requested address.
 Token and recipient examples are fictional. The application does not
@@ -114,6 +118,11 @@ as unconfirmed when Telegram may have accepted the request but the response is
 missing. The message may be missed. The history database retains the outcome for
 that recipient, including after restart.
 
+Hikvision uses the same ten-second read timeout and twelve-second attempt limit
+as YASNO. The bot sends a text alert first. If delivery is unconfirmed, it stops
+that initial send rather than risk a second alert. Later changes use the
+confirmed message ID for that recipient.
+
 Other messages have a five-second application timeout. Temporary network failures
 retry after two seconds and then five seconds. A response timeout may occur after
 Telegram accepted the request, so these retries can produce duplicates. A later
@@ -160,7 +169,9 @@ The application logger is `home_notify_bot`; raw Telegram/HTTP logs are suppress
 
 Telegram delivery warnings include a safe failure reason, attempt count, the
 duration of the last attempt, and whether a retry was scheduled. YASNO delivery
-warnings identify the notification source.
+warnings identify the notification source. Hikvision delivery warnings identify
+the operation, camera channel, and opening event timestamp. A final collage
+acquisition warning identifies the event, failed stage, and reason.
 
 Each run appends to `logs/home-notify-bot.jsonl`, relative to the working directory.
 Run from the repository root to keep logs in the intended location. The directory
@@ -464,3 +475,115 @@ history, so yesterday becomes unavailable. A read crossing midnight is discarded
   closes the reader and that a restart has empty local statistics history.
 - During a natural outage and recovery, compare the frequency and relay notices
   with the inverter screen.
+
+## Hikvision recorder alerts
+
+Hikvision sends active zone intrusion and line crossing events from the local
+recorder. The first event starts a 10-second window for that camera and sends a
+text alert to each configured recipient. An event before the end of the window
+updates the same message. An event at or after the end starts a new message.
+The bot remembers each window for five minutes after first receiving its opening
+event, so a delayed event can still update its original message.
+When the recorder has not supplied a camera name, the bot uses the channel label.
+If the name becomes available, the bot updates that camera's unnamed alerts from
+the previous five minutes of the current connection.
+After the event stream reconnects, the bot refreshes the camera list when the
+first event arrives. Until it can confirm the camera name, an unnamed event
+opens a separate alert even within an earlier window on the same channel. The
+bot updates the new alert when the name becomes available and keeps the names
+on earlier alerts.
+The caption groups repeats of the same event type in the same second using
+`×N` and fits the Telegram photo caption limit of 1024 characters.
+
+The archive collage requires channel D3, archive track 301, and a recorder
+camera name matching `Hall` regardless of letter case. With FFmpeg available,
+the bot looks for frames at −1, +1, and +6 seconds from the first event's
+`dateTime` in the recorder event stream. It uses the recorder's playback reference
+and the camera clock in the downloaded video to find the frames. Hall archive
+lookups use the recorder's Kyiv time zone independently of the Telegram display
+zone. During the autumn clock change, a target in the repeated hour can refer
+to two recordings. The bot keeps the text alert and logs the ambiguity for
+those targets. It also keeps the text and logs the cause if the search result
+is incomplete or an overlapping recording cannot be verified. It attaches
+confirmed frames in chronological order as one image
+and lists their times in the updated caption. For a retryable acquisition
+failure, the bot waits 30 seconds and tries the archive once more for the same
+event. Each download is capped at 96 MiB. If a recording needed to verify a
+target frame exceeds that limit, the bot keeps the text and logs the size
+failure without retrying. The original message stays as text until the collage
+is attached.
+Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-setup).
+
+### Known Hikvision limitations
+
+- **Case-sensitive IPv6 interface names.** The recorder address validator
+  lowercases the interface name after `%` in a scoped IPv6 address. A connection
+  can fail if the local interface name contains uppercase letters. The fix is
+  deferred because use of this address form has not been verified in the
+  current deployment.
+  See [recorder address validation](../app/core/config.py).
+- **Interrupted connection edit.** The launcher saves the password before
+  updating the settings file. If interrupted between those writes, or if both
+  saving the settings file and restoring the previous password fail, the next
+  start can skip Hikvision. Check the saved connection in Settings and use
+  **Replace Hikvision password** for that connection. The fix is deferred
+  because the interruption window is short, an ordinary settings write failure
+  restores the old credential, and other integrations remain available. See
+  [connection editing](../scripts/deploy.py).
+- **Late notice of a camera change on D3.** After D3 is reassigned or renamed,
+  an event with the new name can arrive out of order. Later events without a
+  name may still be labeled `Hall` and trigger a Hall archive lookup. This
+  limitation is accepted for the current release because D3 normally stays
+  assigned to Hall and the scenario also requires missing names and
+  out-of-order delivery. See [event handling](../app/bot/hikvision_monitor.py).
+- **Unknown time of a camera replacement on D3.** If the camera list is the
+  only source of the new name after reconnecting, it gives no replacement
+  timestamp. A late event without a name whose timestamp falls between the
+  last known event from the old camera and the first known event from the
+  replacement may be labeled `Hall` and receive a Hall collage even if the
+  event came from the old camera. This was reproduced offline. The limitation
+  is accepted because D3 normally stays assigned to Hall, and withholding
+  collages in this interval could suppress valid Hall collages. See
+  [event handling](../app/bot/hikvision_monitor.py#L313).
+- **Camera changed during a Hall collage window.** If another camera takes
+  over D3 between the first and last target frames, an archive response can
+  supply footage from both cameras for track 301. The original Hall alert can
+  then show a collage containing a frame from the replacement camera. This was
+  reproduced with simulated recordings. The fix is deferred because the
+  change must occur within the seven-second frame window and the archive
+  identifies the recordings by track. See
+  [archive frame lookup](../app/hikvision/hikvision_archive.py).
+- **Shorter recording interval after a search failure.** If a retry returns
+  the same recording with a shorter interval, a previously observed overlap
+  can disappear from the search results. The bot may attach a collage using
+  another recording for that frame without verifying the earlier overlap.
+  This sequence was reproduced offline. There is no confirmed occurrence in field use. The limitation is accepted for the current release because showing
+  text alone in this case could also suppress a valid collage when the
+  recorder correctly revises the interval. See
+  [archive lookup](../app/hikvision/hikvision_archive.py).
+- **Archive download failure can be reported as a frame error.** If a
+  required segment repeatedly returns HTTP 503 and another segment in the same
+  search result is processed successfully afterward, the final log can report
+  unavailable frames without mentioning the HTTP error. The alert stays text
+  only. The diagnostic fix is deferred because alert delivery and frame
+  verification still behave as expected. See
+  [archive frame lookup](../app/hikvision/hikvision_archive.py).
+
+### Manual Hikvision acceptance
+
+1. Start one bot instance with two allowed recipients. Confirm that both have
+   opened their private chats with the bot.
+2. Walk through Hall to trigger a zone entry and a line crossing in the same
+   10-second window. Check that the phone receives the initial text alert
+   immediately, before the photo is attached. Verify the recorder camera
+   name and the separate times of the events.
+3. Wait for the collage in the original message for both recipients. Compare
+   the camera clock on each frame with the times in the caption and the first
+   event's time. Check one phone for additional notifications during the edit.
+4. In a separate run, trigger a second event after 10 seconds while the first
+   photo is still pending. Check that the second event opens its own message
+   and the late photo updates the first message. If the archive responds
+   before the second event, use the offline regression test to cover this order.
+
+Run this check on the deployment platform. The offline tests use fictional
+events and mocked network transport.

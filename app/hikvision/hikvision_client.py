@@ -1,0 +1,404 @@
+"""
+Read Hikvision recorder events and channel names over an authenticated HTTP session.
+"""
+
+import asyncio
+import re
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+)
+from contextlib import aclosing
+from email.message import Message
+from functools import partial
+
+import httpx
+
+from app.hikvision.hikvision_models import (
+    CameraEvent,
+    decode_camera_name,
+    decode_channel_id,
+    decode_event,
+    decode_xml,
+)
+
+_EVENT_PATH = "/ISAPI/Event/notification/alertStream"
+_CHANNELS_PATH = "/ISAPI/ContentMgmt/InputProxy/channels"
+_STREAM_READ_TIMEOUT_SECONDS = 45
+_REQUEST_TIMEOUT_SECONDS = 5
+_INITIAL_RECONNECT_DELAY_SECONDS = 2
+_MAX_RECONNECT_DELAY_SECONDS = 60
+_XML_MAX_BYTES = 256 * 1024
+_MEDIA_MAX_BYTES = 16 * 1024 * 1024
+_HEADER_LIMIT_BYTES = 8 * 1024
+_PREAMBLE_LIMIT_BYTES = 8 * 1024
+_MAX_BOUNDARY_BYTES = 70
+_STREAM_CHUNK_BYTES = 8 * 1024
+_DELIMITER_SUFFIX = re.compile(rb"(--)?[ \t]*(?:\r?\n)?")
+
+
+class RecorderAuthenticationError(httpx.ProtocolError):
+    """
+    Report an unsupported recorder authentication challenge.
+    """
+
+
+class RecorderAuth(httpx.Auth):
+    """
+    Reuse Digest authentication while discarding unsupported cached challenges.
+    """
+
+    def __init__(self, username: str, password: str) -> None:
+        self._new_digest = partial(httpx.DigestAuth, username, password)
+        self._digest = self._new_digest()
+
+    def auth_flow(
+        self, request: httpx.Request
+    ) -> Generator[httpx.Request, httpx.Response]:
+        """
+        Authenticate with Digest and clear the cached challenge on failure.
+
+        :param request: Request to the recorder.
+        :return: Requests required by the Digest exchange.
+        :raises RecorderAuthenticationError: If the Digest challenge is unsupported.
+        """
+        digest = self._digest
+        try:
+            yield from digest.auth_flow(request)
+        except Exception as error:
+            if self._digest is digest:
+                self._digest = self._new_digest()
+            if isinstance(error, (KeyError, NotImplementedError, httpx.ProtocolError)):
+                raise RecorderAuthenticationError(
+                    "Recorder authentication is unsupported.", request=request
+                ) from None
+            raise
+
+
+class _AuthChallenge(httpx.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream) -> None:
+        self._stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        size = 0
+        async for chunk in self._stream:
+            size += len(chunk)
+            if size > _XML_MAX_BYTES:
+                raise httpx.ReadError("Recorder authentication response is too large.")
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class RecorderTransport(httpx.AsyncHTTPTransport):
+    """
+    Require identity encoding and limit Digest challenge bodies.
+    """
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """
+        Send a recorder request and validate the response before HTTPX reads it.
+
+        :param request: Request to the configured recorder.
+        :return: Original response with a limited stream for a 401 challenge.
+        :raises httpx.ReadError: If the response uses non-identity encoding.
+        """
+        response = await super().handle_async_request(request)
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            await response.aclose()
+            raise httpx.ReadError("Encoded recorder response.")
+        if response.status_code == 401 and isinstance(
+            response.stream, httpx.AsyncByteStream
+        ):
+            response.stream = _AuthChallenge(response.stream)
+        return response
+
+
+class HikvisionError(Exception):
+    """
+    Report a source failure without including a recorder URL or raw response.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self._status_code = status_code
+
+    @property
+    def status_code(self) -> int | None:
+        """
+        Get the HTTP status when the recorder rejected the request.
+
+        :return: HTTP status or None for a transport or format failure.
+        """
+        return self._status_code
+
+
+def _closing_delimiter(data: bytes | bytearray, start: int, end: int) -> bool | None:
+    match = _DELIMITER_SUFFIX.fullmatch(data, start, end)
+    if match is None:
+        return None
+    if match[1] is not None:
+        return True
+    return False if data.endswith(b"\n", start, end) else None
+
+
+class _Parts:
+    def __init__(self, chunks: AsyncIterator[bytes]) -> None:
+        self._chunks = chunks
+        self._buffer = bytearray()
+
+    async def _receive(self) -> bool:
+        chunk = await anext(self._chunks, None)
+        if chunk is None:
+            return False
+        self._buffer.extend(chunk)
+        return True
+
+    async def _line_end(self, start: int, limit: int) -> int:
+        while True:
+            index = self._buffer.find(b"\n", start)
+            if index >= 0:
+                return index + 1
+            start = len(self._buffer)
+            if start > limit or not await self._receive():
+                return start
+
+    async def _line(self, *, allow_eof: bool = False) -> bytes | None:
+        size = await self._line_end(0, _HEADER_LIMIT_BYTES)
+        if size > _HEADER_LIMIT_BYTES:
+            raise HikvisionError("Recorder event stream headers are too large.")
+        if not size or (not allow_eof and not self._buffer.endswith(b"\n", 0, size)):
+            return None
+        value = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return value
+
+    async def xml_parts(
+        self, boundary: bytes, alternate: bytes | None
+    ) -> AsyncIterator[bytes]:
+        delimiter: re.Pattern[bytes] | None = None
+        preamble_size = 0
+        while (line := await self._line(allow_eof=True)) is not None:
+            closing = (
+                _closing_delimiter(line, len(boundary), len(line))
+                if line.startswith(boundary)
+                else None
+            )
+            if delimiter is None:
+                # Some recorder firmware advertises a placeholder but writes
+                # the other delimiter consistently from the first part onward.
+                if (
+                    closing is None
+                    and alternate is not None
+                    and line.startswith(alternate)
+                ):
+                    closing = _closing_delimiter(line, len(alternate), len(line))
+                    if closing is not None:
+                        boundary = alternate
+                if closing is None:
+                    preamble_size += len(line)
+                    if preamble_size > _PREAMBLE_LIMIT_BYTES:
+                        raise HikvisionError(
+                            "Recorder event stream preamble is too large."
+                        )
+                    continue
+                delimiter = re.compile(
+                    rb"\r?\n(?=(?P<marker>" + re.escape(boundary) + rb"))"
+                )
+            elif not line.rstrip(b"\r\n"):
+                continue
+            if closing:
+                break
+            if closing is None:
+                raise HikvisionError("Invalid recorder event stream boundary.")
+            headers: dict[bytes, bytes] = {}
+            size = 0
+            while (line := await self._line()) and (header := line.rstrip(b"\r\n")):
+                size += len(header)
+                key, separator, value = header.partition(b":")
+                if not separator or size > _HEADER_LIMIT_BYTES:
+                    raise HikvisionError("Invalid recorder event stream headers.")
+                headers[key.strip().lower()] = value.strip().lower()
+            mime = headers.get(b"content-type", b"").partition(b";")[0].strip()
+            keep = mime in (b"application/xml", b"text/xml")
+            maximum = _XML_MAX_BYTES if keep else _MEDIA_MAX_BYTES
+            if b"content-length" not in headers:
+                data = await self._read_to_boundary(delimiter, maximum, keep)
+                if keep:
+                    yield data
+                continue
+            try:
+                length = int(headers[b"content-length"])
+            except ValueError:
+                raise HikvisionError("Invalid recorder event part length.") from None
+            if not 0 <= length <= maximum:
+                raise HikvisionError("Recorder event part exceeds its size limit.")
+            while len(self._buffer) < length:
+                if not await self._receive():
+                    raise HikvisionError("Incomplete recorder event part.")
+            if keep:
+                data = bytes(self._buffer[:length])
+                del self._buffer[:length]
+                yield data
+            else:
+                del self._buffer[:length]
+        if delimiter is None and preamble_size:
+            raise HikvisionError("Invalid recorder event stream boundary.")
+
+    async def _read_to_boundary(
+        self, delimiter: re.Pattern[bytes], maximum: int, keep: bool
+    ) -> bytes:
+        # Keep a partial newline and boundary marker between reads. Once the
+        # marker is found, scan its suffix without rescanning fragmented padding.
+        overlap = _MAX_BOUNDARY_BYTES + len(b"--\r")
+        limit = maximum + _HEADER_LIMIT_BYTES + len(b"\r\n")
+        start = 0
+        while True:
+            match = delimiter.search(self._buffer, start)
+            if match is None:
+                start = max(start, len(self._buffer) - overlap)
+                if start > maximum:
+                    raise HikvisionError("Recorder event part exceeds its size limit.")
+                if not await self._receive():
+                    raise HikvisionError("Incomplete recorder event part.")
+                continue
+            start = match.end("marker")
+            end = await self._line_end(start, limit)
+            if match.start() > maximum or end > limit:
+                raise HikvisionError("Recorder event part exceeds its size limit.")
+            if _closing_delimiter(self._buffer, start, end) is not None:
+                if end - match.end() > _HEADER_LIMIT_BYTES:
+                    raise HikvisionError("Recorder event stream headers are too large.")
+                data = bytes(self._buffer[: match.start()]) if keep else b""
+                del self._buffer[: match.end()]
+                return data
+
+
+def _boundary(response: httpx.Response) -> tuple[bytes, bytes | None]:
+    content_type = Message()
+    content_type["Content-Type"] = response.headers.get("Content-Type", "")
+    boundary = content_type.get_boundary()
+    if content_type.get_content_maintype() != "multipart" or not boundary:
+        raise HikvisionError("Recorder did not return a multipart event stream.")
+    if (
+        not boundary.isascii()
+        or not boundary.isprintable()
+        or len(boundary) > _MAX_BOUNDARY_BYTES
+    ):
+        raise HikvisionError("Invalid recorder event stream boundary.")
+    alternate = (
+        b"--boundary"
+        if boundary == "myboundary"
+        and content_type.get_content_type() == "multipart/mixed"
+        else None
+    )
+    return b"--" + boundary.encode("ascii"), alternate
+
+
+def _check_response(response: httpx.Response) -> None:
+    if not response.is_success:
+        raise HikvisionError(
+            "Recorder rejected the request.", status_code=response.status_code
+        )
+
+
+class HikvisionClient:
+    """
+    Use the caller's HTTP session to read a single recorder.
+    """
+
+    def __init__(self, http: httpx.AsyncClient) -> None:
+        self._http = http
+
+    async def camera_names(self) -> dict[int, str]:
+        """
+        Fetch names for digital recorder channels.
+
+        :return: Available camera names by recorder channel ID.
+        :raises HikvisionError: If the recorder request or XML document is invalid.
+        """
+        try:
+            async with asyncio.timeout(_REQUEST_TIMEOUT_SECONDS):
+                async with self._http.stream("GET", _CHANNELS_PATH) as response:
+                    _check_response(response)
+                    data = bytearray()
+                    async for chunk in response.aiter_bytes(_STREAM_CHUNK_BYTES):
+                        data.extend(chunk)
+                        if len(data) > _XML_MAX_BYTES:
+                            raise HikvisionError(
+                                "Recorder channel list exceeds its size limit."
+                            )
+            root = decode_xml(bytes(data))
+        except ValueError, httpx.HTTPError, TimeoutError, NotImplementedError:
+            raise HikvisionError("Unable to read the recorder channel list.") from None
+        if root.tag != "InputProxyChannelList":
+            raise HikvisionError("Invalid recorder channel list.")
+        names: dict[int, str] = {}
+        for channel in root.findall("InputProxyChannel"):
+            number = decode_channel_id(channel.findtext("id", ""))
+            name = decode_camera_name(channel.findtext("name", ""))
+            if number is not None and name is not None:
+                names[number] = name
+        return names
+
+    async def read_events(self) -> AsyncGenerator[CameraEvent]:
+        """
+        Read events from one connection, closing it on exit or cancellation.
+
+        :yields: Decoded active events in recorder stream order.
+        :raises HikvisionError: If the connection or stream framing fails.
+        """
+        try:
+            timeout = httpx.Timeout(
+                _REQUEST_TIMEOUT_SECONDS, read=_STREAM_READ_TIMEOUT_SECONDS
+            )
+            async with self._http.stream(
+                "GET", _EVENT_PATH, timeout=timeout
+            ) as response:
+                _check_response(response)
+                parts = _Parts(response.aiter_bytes())
+                async for data in parts.xml_parts(*_boundary(response)):
+                    if (event := decode_event(data)) is not None:
+                        yield event
+        except NotImplementedError, RecorderAuthenticationError:
+            raise HikvisionError(
+                "Recorder authentication is unsupported.", status_code=401
+            ) from None
+        except ValueError:
+            raise HikvisionError("Invalid recorder event response.") from None
+        except httpx.HTTPError:
+            raise HikvisionError("Recorder event stream connection failed.") from None
+
+    async def watch(
+        self,
+        *,
+        on_failure: Callable[[HikvisionError], None],
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> AsyncGenerator[CameraEvent]:
+        """
+        Reopen the event stream with a bounded wait after disconnects.
+
+        :param on_failure: Report sanitized recorder failures.
+        :param sleep: Cancellable delay implementation.
+        :yields: Active events until the caller stops reading.
+        """
+        delay = _INITIAL_RECONNECT_DELAY_SECONDS
+        while True:
+            try:
+                async with aclosing(self.read_events()) as events:
+                    async for event in events:
+                        delay = _INITIAL_RECONNECT_DELAY_SECONDS
+                        yield event
+                raise HikvisionError("Recorder event stream closed.")
+            except HikvisionError as error:
+                on_failure(error)
+                await sleep(
+                    _MAX_RECONNECT_DELAY_SECONDS
+                    if error.status_code in (401, 403)
+                    else delay
+                )
+                delay = min(delay * 2, _MAX_RECONNECT_DELAY_SECONDS)

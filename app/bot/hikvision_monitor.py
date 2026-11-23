@@ -1,0 +1,697 @@
+"""
+Connect recorder events to independent and editable Telegram notifications.
+"""
+
+import asyncio
+import logging
+from collections import deque
+from contextlib import aclosing
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from functools import partial
+from shutil import which
+from time import monotonic
+from zoneinfo import ZoneInfo
+
+import httpx
+from telegram import Bot, InputMediaPhoto, Message
+from telegram.constants import MessageLimit
+
+from app.bot.delivery import DeliveryPolicy, DeliveryResult, DeliveryStatus, deliver
+from app.bot.hikvision_formatting import camera_message_length, format_camera_message
+from app.core.config import HikvisionConfig
+from app.hikvision.hikvision_archive import (
+    ArchiveCollage,
+    ArchiveFailure,
+    HikvisionArchive,
+)
+from app.hikvision.hikvision_client import (
+    HikvisionClient,
+    HikvisionError,
+    RecorderAuth,
+    RecorderTransport,
+)
+from app.hikvision.hikvision_models import CameraEvent
+from app.utils.logging import LOGGER_NAME
+
+_WINDOW_SECONDS = 10
+_HALL_CHANNEL_ID = 3
+_HALL_ARCHIVE_TRACK_ID = 301
+_HALL_RECORDER_ZONE = ZoneInfo("Europe/Kyiv")
+_NAME_REFRESH_ATTEMPTS = 2
+_NAME_RETRY_SECONDS = 10
+_WINDOW_RETENTION_SECONDS = 5 * 60
+_ARCHIVE_RETRY_SECONDS = 30
+_TELEGRAM_ATTEMPT_TIMEOUT_SECONDS = 12
+_TELEGRAM_RESPONSE_TIMEOUT_SECONDS = 10
+_LOGGER = logging.getLogger(LOGGER_NAME)
+
+
+def _log_context(event: CameraEvent) -> str:
+    return f"channel=D{event.channel_id}, event={event.occurred_at.isoformat()}"
+
+
+def _delivery_policy(operation: str, context: str) -> DeliveryPolicy:
+    return DeliveryPolicy(
+        f"Hikvision {operation} ({context})",
+        _TELEGRAM_ATTEMPT_TIMEOUT_SECONDS,
+        retry_unconfirmed=False,
+    )
+
+
+@dataclass
+class _Recipient:
+    message_id: int | None = None
+    revision: int = 0
+    task: asyncio.Task[None] | None = None
+    finished: bool = False
+    photo_status: DeliveryStatus | None = None
+    last_text: str | None = None
+
+
+@dataclass
+class _Window:
+    name: str | None
+    events: list[CameraEvent]
+    observed_at: float
+    recipients: dict[int, _Recipient] = field(default_factory=dict)
+    revision: int = 1
+    archive_started: bool = False
+    collage: ArchiveCollage | None = None
+    named_at: datetime | None = None
+    stream_generation: int = 0
+
+    @property
+    def camera_label(self) -> str:
+        return self.name or f"D{self.events[0].channel_id}"
+
+    @property
+    def is_hall(self) -> bool:
+        return (
+            self.events[0].channel_id == _HALL_CHANNEL_ID
+            and self.name is not None
+            and self.name.casefold() == "hall"
+        )
+
+    def includes(self, event: CameraEvent) -> bool:
+        if (
+            (self.named_at is not None or self.collage is not None)
+            and event.channel_name is not None
+            and event.channel_name.casefold() != self.camera_label.casefold()
+        ):
+            return False
+        delta = event.occurred_at.astimezone(UTC) - self.events[
+            0
+        ].occurred_at.astimezone(UTC)
+        return 0 <= delta.total_seconds() < _WINDOW_SECONDS
+
+
+class HikvisionMonitor:
+    """
+    Keep one event stream and route each edit to the original camera message.
+    """
+
+    def __init__(
+        self,
+        config: HikvisionConfig,
+        bot: Bot,
+        *,
+        recipient_ids: tuple[int, ...],
+        time_zone: ZoneInfo,
+    ) -> None:
+        self._config = config
+        self._bot = bot
+        self._recipient_ids = recipient_ids
+        self._time_zone = time_zone
+        self._windows: dict[int, deque[_Window]] = {}
+        self._names: dict[int, str] = {}
+        self._previous_stream_cameras: dict[int, tuple[str, datetime | None]] = {}
+        self._latest_event_times: dict[int, datetime] = {}
+        self._explicitly_named_channels: set[int] = set()
+        self._name_changed_at: dict[int, datetime] = {}
+        self._stream_generation = 0
+        self._channel_resumed_at: dict[int, datetime] = {}
+        self._work: set[asyncio.Task[None]] = set()
+        self._task: asyncio.Task[None] | None = None
+        self._stopping = False
+
+    def start(self) -> None:
+        """
+        Start Hikvision in the background.
+        """
+        if self._task is None:
+            self._stopping = False
+            self._task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        """
+        Stop the reader and cancel in-flight work before Telegram shuts down.
+        """
+        self._stopping = True
+        tasks = list(self._work)
+        if self._task is not None:
+            tasks.append(self._task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._task = None
+        self._windows.clear()
+        self._names.clear()
+        self._previous_stream_cameras.clear()
+        self._latest_event_times.clear()
+        self._explicitly_named_channels.clear()
+        self._name_changed_at.clear()
+        self._channel_resumed_at.clear()
+        self._stream_generation = 0
+
+    async def _run(self) -> None:
+        ffmpeg = which("ffmpeg")
+        try:
+            async with self._http() as http, self._http() as archive_http:
+                client = HikvisionClient(http)
+                archive = (
+                    HikvisionArchive(
+                        archive_http, ffmpeg, recorder_zone=_HALL_RECORDER_ZONE
+                    )
+                    if ffmpeg
+                    else None
+                )
+                names_requested = asyncio.Event()
+                names_requested.set()
+                reconnecting = False
+
+                def stream_failed(error: HikvisionError) -> None:
+                    nonlocal reconnecting
+                    self._stream_failed(error)
+                    if not reconnecting:
+                        reconnecting = True
+                        self._stream_generation += 1
+                        self._previous_stream_cameras.update(
+                            (channel, (name, self._latest_event_times.get(channel)))
+                            for channel, name in self._names.items()
+                        )
+                        self._names.clear()
+                        self._explicitly_named_channels.clear()
+                        self._channel_resumed_at.clear()
+                        names_requested.clear()
+
+                names = asyncio.create_task(
+                    self._refresh_names(client, archive, names_requested)
+                )
+                try:
+                    async with aclosing(
+                        client.watch(on_failure=stream_failed)
+                    ) as events:
+                        async for event in events:
+                            if reconnecting:
+                                reconnecting = False
+                                names_requested.set()
+                            self._observe(event, archive, names_requested)
+                finally:
+                    names.cancel()
+                    await asyncio.gather(names, return_exceptions=True)
+        except Exception:  # noqa: BLE001 - keep recorder failures independent and sanitized
+            _LOGGER.error(
+                "Hikvision monitoring stopped. Other bot functions remain available."
+            )
+
+    def _http(self) -> httpx.AsyncClient:
+        recorder = self._config.recorder
+        return httpx.AsyncClient(
+            base_url=recorder.address,
+            auth=RecorderAuth(recorder.username, self._config.password),
+            trust_env=False,
+            transport=RecorderTransport(trust_env=False),
+            headers={"Accept-Encoding": "identity"},
+        )
+
+    @staticmethod
+    def _stream_failed(error: HikvisionError) -> None:
+        if error.status_code is None:
+            _LOGGER.warning("Hikvision event stream interrupted. %s", error)
+        else:
+            _LOGGER.warning(
+                "Hikvision event stream interrupted (HTTP %s).", error.status_code
+            )
+
+    async def _refresh_names(
+        self,
+        client: HikvisionClient,
+        archive: HikvisionArchive | None,
+        requested: asyncio.Event,
+    ) -> None:
+        while not self._stopping:
+            await requested.wait()
+            if not requested.is_set():
+                continue
+            generation = self._stream_generation
+            for _ in range(_NAME_REFRESH_ATTEMPTS):
+                if self._stopping:
+                    return
+                if generation != self._stream_generation:
+                    break
+                requested.clear()
+                self._expire_windows(monotonic())
+                missing_before = self._missing_names()
+                try:
+                    names = await client.camera_names()
+                except HikvisionError as error:
+                    _LOGGER.warning("Hikvision camera names unavailable. %s", error)
+                    names = {}
+                if self._stopping:
+                    return
+                if generation != self._stream_generation:
+                    await asyncio.sleep(_NAME_RETRY_SECONDS)
+                    break
+                self._expire_windows(monotonic())
+                for channel, name in names.items():
+                    if channel not in self._explicitly_named_channels:
+                        self._apply_name(channel, name, archive)
+
+                missing = self._missing_names()
+                # Keep demand that arrived mid-request for a newly observed channel.
+                if not missing - missing_before:
+                    requested.clear()
+                await asyncio.sleep(_NAME_RETRY_SECONDS)
+                self._expire_windows(monotonic())
+                if missing.isdisjoint(self._missing_names()):
+                    break
+
+    def _missing_names(self) -> set[int]:
+        return {
+            channel
+            for channel, windows in self._windows.items()
+            if channel not in self._names
+            and any(
+                window.stream_generation == self._stream_generation
+                for window in windows
+            )
+        }
+
+    def _expire_windows(self, now: float) -> None:
+        cutoff = now - _WINDOW_RETENTION_SECONDS
+        for channel, windows in list(self._windows.items()):
+            while windows and windows[0].observed_at < cutoff:
+                windows.popleft()
+            if not windows:
+                del self._windows[channel]
+
+    def _apply_name(
+        self, channel: int, name: str, archive: HikvisionArchive | None
+    ) -> None:
+        self._names[channel] = name
+        for window in self._windows.get(channel, ()):
+            if (
+                window.name is None
+                and window.stream_generation == self._stream_generation
+            ):
+                window.name = name
+                window.revision += 1
+                self._schedule_deliveries(window)
+                self._schedule_collage(window, archive)
+
+    def _observe(
+        self,
+        event: CameraEvent,
+        archive: HikvisionArchive | None,
+        names_requested: asyncio.Event,
+    ) -> None:
+        observed = monotonic()
+        self._expire_windows(observed)
+        event_time = event.occurred_at.astimezone(UTC)
+        channel = event.channel_id
+        recent = self._windows.get(channel)
+        if recent is None:
+            recent = deque()
+            self._windows[channel] = recent
+        cached_name = self._names.get(channel)
+        previous_stream_name, previous_stream_observed_at = (
+            self._previous_stream_cameras.get(channel, (None, None))
+        )
+        named_at = self._name_changed_at.get(channel)
+        # A different name from the camera list has no event timestamp. Only
+        # use it to distinguish events that predate a known old-camera event.
+        predates_replacement = (
+            previous_stream_observed_at is not None
+            and event_time < previous_stream_observed_at
+            and previous_stream_name is not None
+            and cached_name is not None
+            and previous_stream_name.casefold() != cached_name.casefold()
+        )
+        precedes_cached_name = predates_replacement or (
+            named_at is not None and event_time < named_at
+        )
+        historical_unnamed = event.channel_name is None and precedes_cached_name
+        # The cached name may refer to a camera that took over later.
+        name = None if historical_unnamed else (event.channel_name or cached_name)
+
+        def same_camera(entry: _Window) -> bool:
+            if name is None or entry.name is None:
+                return False
+            if entry.stream_generation != self._stream_generation:
+                return name == entry.name
+            return name.casefold() == entry.name.casefold()
+
+        latest_at = self._latest_event_times.get(channel, event_time)
+        resumed_at = self._channel_resumed_at.get(channel, latest_at)
+        previous_stream = False
+        if self._stream_generation:
+            agrees_with_current_name = (
+                cached_name is not None
+                and name is not None
+                and name.casefold() == cached_name.casefold()
+            )
+            confirms_new_window = any(
+                entry.stream_generation == self._stream_generation
+                and entry.name is None
+                and entry.includes(event)
+                for entry in recent
+            )
+            # A buffered event from an older window must not replace the
+            # current connection's name. An eligible unnamed window can gain
+            # its name directly from an event while the lookup is pending.
+            previous_stream = (
+                event.channel_name is not None
+                and not agrees_with_current_name
+                and not confirms_new_window
+                and (
+                    event_time < resumed_at
+                    or any(
+                        entry.stream_generation != self._stream_generation
+                        and same_camera(entry)
+                        and entry.includes(event)
+                        for entry in recent
+                    )
+                )
+            )
+            if not previous_stream:
+                self._channel_resumed_at.setdefault(channel, max(event_time, latest_at))
+        latest = event_time >= latest_at
+        if latest and not previous_stream:
+            self._latest_event_times[channel] = event_time
+        if (
+            not previous_stream
+            and event.channel_name is not None
+            and (latest or cached_name is None)
+        ):
+            previous_name = cached_name
+            if channel not in self._explicitly_named_channels:
+                previous_name = previous_stream_name or cached_name
+            if (
+                previous_name is not None
+                and event.channel_name.casefold() != previous_name.casefold()
+            ):
+                self._name_changed_at[channel] = event_time
+            self._explicitly_named_channels.add(channel)
+            self._apply_name(channel, event.channel_name, archive)
+
+        def matches(entry: _Window) -> bool:
+            if not entry.includes(event):
+                return False
+            current = entry.stream_generation == self._stream_generation
+            if not current:
+                return (
+                    same_camera(entry)
+                    or historical_unnamed
+                    or (entry.name is None and precedes_cached_name)
+                )
+            if previous_stream:
+                return False
+            if name is None or entry.name is None or same_camera(entry):
+                return True
+            # A late explicit name can still correct an inferred historical label.
+            return event.channel_name is not None and not latest
+
+        window = max(
+            (entry for entry in recent if matches(entry)),
+            key=lambda entry: (
+                same_camera(entry),
+                entry.stream_generation,
+                entry.events[0].occurred_at.astimezone(UTC),
+            ),
+            default=None,
+        )
+        if window is None:
+            window = _Window(
+                name,
+                [event],
+                observed,
+                {chat_id: _Recipient() for chat_id in self._recipient_ids},
+                named_at=event_time if event.channel_name is not None else None,
+                stream_generation=self._stream_generation - 1
+                if previous_stream or historical_unnamed
+                else self._stream_generation,
+            )
+            recent.append(window)
+        else:
+            window.events.append(event)
+            if (
+                window.collage is None
+                and event.channel_name is not None
+                and (window.named_at is None or event_time >= window.named_at)
+            ):
+                window.name = event.channel_name
+                window.named_at = event_time
+            window.revision += 1
+        self._schedule_deliveries(window)
+        self._schedule_collage(window, archive)
+        if not previous_stream and channel not in self._names:
+            names_requested.set()
+
+    def _schedule_collage(
+        self, window: _Window, archive: HikvisionArchive | None
+    ) -> None:
+        if self._stopping or window.archive_started or not window.is_hall:
+            return
+        window.archive_started = True
+        if archive is None:
+            self._archive_failed(
+                window.events[0], ArchiveFailure("prepare", "FFmpeg unavailable"), 0
+            )
+            return
+        self._track(asyncio.create_task(self._fetch_collage(window, archive)))
+
+    @staticmethod
+    def _archive_failed(
+        event: CameraEvent, failure: ArchiveFailure, attempts: int
+    ) -> None:
+        _LOGGER.warning(
+            "Hikvision collage unavailable (%s, stage=%s, reason=%s, attempts=%s).",
+            _log_context(event),
+            failure.stage,
+            failure.reason,
+            attempts,
+        )
+
+    async def _fetch_collage(self, window: _Window, archive: HikvisionArchive) -> None:
+        event = window.events[0]
+        result = await archive.collage(
+            event.occurred_at, track_id=_HALL_ARCHIVE_TRACK_ID
+        )
+        attempts = 1
+        if (
+            not self._stopping
+            and isinstance(result, ArchiveFailure)
+            and result.retryable
+            and window.is_hall
+        ):
+            await asyncio.sleep(_ARCHIVE_RETRY_SECONDS)
+            if not self._stopping and window.is_hall:
+                result = await archive.collage(
+                    event.occurred_at,
+                    track_id=_HALL_ARCHIVE_TRACK_ID,
+                    previous_failure=result,
+                )
+                attempts += 1
+        if self._stopping:
+            return
+        if not window.is_hall:
+            window.archive_started = False
+            return
+        if isinstance(result, ArchiveFailure):
+            self._archive_failed(event, result, attempts)
+            return
+        window.collage = result
+        window.revision += 1
+        self._schedule_deliveries(window)
+
+    def _schedule_deliveries(self, window: _Window) -> None:
+        if self._stopping:
+            return
+        for chat_id, recipient in window.recipients.items():
+            if not recipient.finished and (
+                recipient.task is None or recipient.task.done()
+            ):
+                task = asyncio.create_task(
+                    self._update_recipient(window, chat_id, recipient)
+                )
+                recipient.task = task
+                self._track(task)
+
+    def _track(self, task: asyncio.Task[None]) -> None:
+        self._work.add(task)
+        task.add_done_callback(self._delivery_done)
+
+    def _delivery_done(self, task: asyncio.Task[None]) -> None:
+        self._work.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            _LOGGER.error("Hikvision notification processing failed.")
+
+    async def _update_recipient(
+        self, window: _Window, chat_id: int, recipient: _Recipient
+    ) -> None:
+        if recipient.message_id is None:
+            revision = (
+                window.revision
+                if len(window.events) == 1 and window.collage is None
+                else 0
+            )
+            text = format_camera_message(
+                window.camera_label, window.events[:1], time_zone=self._time_zone
+            )
+            sent = await self._send_initial(
+                text, chat_id, _log_context(window.events[0])
+            )
+            if sent is None or sent.message_id <= 0:
+                recipient.finished = True
+                return
+            recipient.message_id = sent.message_id
+            recipient.revision = revision
+            recipient.last_text = text
+
+        while window.revision > recipient.revision:
+            recipient.revision = window.revision
+            await self._edit(window, chat_id, recipient, recipient.message_id)
+
+    async def _edit(
+        self, window: _Window, chat_id: int, recipient: _Recipient, message_id: int
+    ) -> None:
+        context = _log_context(window.events[0])
+        collage = window.collage
+        caption = None
+        if (
+            collage is not None
+            and recipient.photo_status is not DeliveryStatus.REJECTED
+        ):
+            caption = format_camera_message(
+                window.camera_label,
+                window.events,
+                time_zone=self._time_zone,
+                frame_times=collage.times,
+            )
+            if camera_message_length(caption) > MessageLimit.CAPTION_LENGTH:
+                _LOGGER.warning(
+                    "Hikvision archive caption exceeds the Telegram limit (%s).",
+                    context,
+                )
+                if recipient.photo_status in (
+                    DeliveryStatus.UNCONFIRMED,
+                    DeliveryStatus.CONFIRMED,
+                ):
+                    return
+                caption = None
+            elif await self._edit_photo(
+                chat_id, message_id, recipient, collage, caption, context
+            ):
+                return
+        text = format_camera_message(
+            window.camera_label, window.events, time_zone=self._time_zone
+        )
+        if (
+            text == recipient.last_text
+            or camera_message_length(text) > MessageLimit.CAPTION_LENGTH
+        ):
+            return
+        result = await deliver(
+            partial(
+                self._bot.edit_message_text,
+                text=text,
+                chat_id=chat_id,
+                message_id=message_id,
+                parse_mode="HTML",
+                read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
+            ),
+            policy=_delivery_policy("text edit", context),
+        )
+        if result.status is DeliveryStatus.CONFIRMED:
+            recipient.last_text = text
+        # The previous media request could have changed the original message to a photo.
+        elif (
+            result.category == "rejected"
+            and recipient.photo_status is DeliveryStatus.UNCONFIRMED
+            and caption is not None
+            and (await self._edit_caption(chat_id, message_id, caption, context)).status
+            is DeliveryStatus.CONFIRMED
+        ):
+            recipient.photo_status = DeliveryStatus.CONFIRMED
+
+    async def _edit_photo(
+        self,
+        chat_id: int,
+        message_id: int,
+        recipient: _Recipient,
+        collage: ArchiveCollage,
+        caption: str,
+        context: str,
+    ) -> bool:
+        if recipient.photo_status is DeliveryStatus.CONFIRMED:
+            await self._edit_caption(chat_id, message_id, caption, context)
+            return True
+
+        async def attempt() -> None:
+            await self._bot.edit_message_media(
+                chat_id=chat_id,
+                message_id=message_id,
+                media=InputMediaPhoto(
+                    collage.jpeg,
+                    caption=caption,
+                    parse_mode="HTML",
+                    filename="hall.jpg",
+                ),
+                read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
+            )
+
+        result = await deliver(attempt, policy=_delivery_policy("photo edit", context))
+        if result.status is DeliveryStatus.CONFIRMED:
+            recipient.photo_status = result.status
+            return True
+        if result.status is DeliveryStatus.UNCONFIRMED:
+            recipient.photo_status = result.status
+            return False
+        if result.category == "rejected" and recipient.photo_status is None:
+            recipient.photo_status = DeliveryStatus.REJECTED
+        # A rate limit applies to other requests in this chat too. A future
+        # revision can still attach the photo when the limit is lifted.
+        return result.category == "rate_limit"
+
+    async def _edit_caption(
+        self, chat_id: int, message_id: int, caption: str, context: str
+    ) -> DeliveryResult:
+        return await deliver(
+            partial(
+                self._bot.edit_message_caption,
+                chat_id=chat_id,
+                message_id=message_id,
+                caption=caption,
+                parse_mode="HTML",
+                read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
+            ),
+            policy=_delivery_policy("caption edit", context),
+        )
+
+    async def _send_initial(
+        self, text: str, chat_id: int, context: str
+    ) -> Message | None:
+        sent: Message | None = None
+
+        async def attempt() -> None:
+            nonlocal sent
+            sent = await self._bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="HTML",
+                read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
+            )
+
+        result = await deliver(attempt, policy=_delivery_policy("text send", context))
+        return sent if result.status is DeliveryStatus.CONFIRMED else None

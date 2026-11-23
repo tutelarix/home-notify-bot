@@ -33,16 +33,21 @@ if __name__ == "__main__":
 from app.core.config import (
     ConfigError,
     DeyeConfig,
+    HikvisionConfig,
+    HikvisionRecorder,
     YasnoConfig,
     parse_telegram_user_ids,
 )
 from app.core.deployment_settings import (
     CredentialStoreUnavailable,
     DeploymentSettings,
+    delete_hikvision_password,
     delete_settings,
     delete_token,
+    load_hikvision_password,
     load_settings,
     load_token,
+    save_hikvision_password,
     save_settings,
     save_token,
     settings_lock,
@@ -67,12 +72,21 @@ _TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
 _SETTINGS_CHANGED = "Settings changed in another session. Retry the action."
 _TOKEN_CHANGED = "The saved Telegram token changed. Retry Start."
 _TOKEN_AVAILABLE = "A saved Telegram token is now available. Retry Start."
+_SAVE_CHANGE_PROMPT = "Save this change? [Y/n]: "
 _DEYE_ENVIRONMENT_KEYS = ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID")
+_HIKVISION_ENVIRONMENT_KEYS = (
+    "HIKVISION_ADDRESS",
+    "HIKVISION_USERNAME",
+    "HIKVISION_PASSWORD",
+)
 _SETTINGS_MENU = (
     "\nSettings\n\n"
     "Telegram\n1) Replace Telegram token\n2) Edit allowed Telegram user IDs\n\n"
     "YASNO\n3) Enable or disable YASNO\n4) Edit YASNO address\n\n"
     "Deye\n5) Enable or disable Deye\n6) Edit Deye logger address\n\n"
+    "Hikvision\n10) Enable or disable Hikvision\n"
+    "11) Replace Hikvision password\n12) Forget Hikvision password\n"
+    "13) Edit Hikvision connection\n\n"
     "YASNO notification history\n7) Edit history path\n\n"
     "Maintenance\n8) Forget Telegram token\n9) Reset settings\n\n"
     "0) Back\n\nChoose an action: "
@@ -90,6 +104,7 @@ _ENVIRONMENT_KEYS_TO_CLEAR = (
     "UV_ENV_FILE",
     "UV_PROJECT",
     "UV_WORKING_DIR",
+    *_HIKVISION_ENVIRONMENT_KEYS,
 )
 
 
@@ -138,6 +153,66 @@ def _read_deye(default_host: str = "") -> DeyeConfig | None:
     )
     host = input(prompt).strip() or default_host
     return DeyeConfig(host) if host and host != "-" else None
+
+
+def _read_hikvision_password(recorder: HikvisionRecorder) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            password = getpass.getpass("Hikvision recorder password (hidden): ")
+        except getpass.GetPassWarning:
+            raise _DeploymentError(
+                "Hidden password entry needs an interactive terminal."
+            ) from None
+    return HikvisionConfig(recorder, password).password
+
+
+def _read_hikvision_recorder(
+    previous: HikvisionRecorder | None = None,
+) -> HikvisionRecorder:
+    suffix = " (Enter to keep): " if previous is not None else ": "
+    address = input(f"Hikvision recorder IP, hostname, or HTTP(S) URL{suffix}").strip()
+    username = input(f"Hikvision recorder username{suffix}").strip()
+    if previous is not None:
+        address = address or previous.address
+        username = username or previous.username
+    return HikvisionRecorder(address, username)
+
+
+def _read_hikvision() -> HikvisionConfig:
+    recorder = _read_hikvision_recorder()
+    return HikvisionConfig(recorder, _read_hikvision_password(recorder))
+
+
+def _save_new_hikvision(
+    directory: Path,
+    settings: DeploymentSettings,
+    credentials: HikvisionConfig,
+    *,
+    previous: HikvisionRecorder | None = None,
+) -> None:
+    previous_password = (
+        load_hikvision_password(directory, previous) if previous is not None else None
+    )
+    save_hikvision_password(directory, credentials.recorder, credentials.password)
+    try:
+        save_settings(directory, settings)
+    except OSError:
+        try:
+            if previous is not None and previous_password is not None:
+                save_hikvision_password(directory, previous, previous_password)
+            else:
+                delete_hikvision_password(directory)
+        except CredentialStoreUnavailable:
+            if previous_password is not None:
+                _LOGGER.error(
+                    "The previous Hikvision password could not be restored. Replace it in Settings."
+                )
+            else:
+                _LOGGER.error(
+                    "Hikvision password could not be removed. Retry Forget Hikvision password in Settings."
+                )
+        raise
 
 
 def _read_yasno_address(
@@ -328,7 +403,9 @@ def _choose_enabled(prompt: str, *, default: bool) -> bool:
         _LOGGER.warning("Enter y, n, or press Enter.")
 
 
-def _setup(deployment: _Deployment) -> tuple[DeploymentSettings, str]:
+def _setup(
+    deployment: _Deployment,
+) -> tuple[DeploymentSettings, str, HikvisionConfig | None]:
     token = _read_token()
     recipients = _read_recipients()
     address = None
@@ -337,15 +414,27 @@ def _setup(deployment: _Deployment) -> tuple[DeploymentSettings, str]:
     else:
         _LOGGER.info("YASNO schedules disabled.")
     deye = _read_deye(deployment.environment.get("DEYE_HOST", "").strip())
+    hikvision = (
+        _read_hikvision()
+        if _choose_enabled("Enable Hikvision? [Y/n]: ", default=True)
+        else None
+    )
     yasno = None
     if address is not None:
         street, house = address
         data_directory = deployment.data_directory
         history = _read_history_path(data_directory / _HISTORY_FILENAME, data_directory)
         yasno = YasnoConfig(street, house, history)
-    return DeploymentSettings(
-        recipients, yasno, deye, yasno is not None, deye is not None
-    ), token
+    settings = DeploymentSettings(
+        recipients,
+        yasno,
+        deye,
+        yasno is not None,
+        deye is not None,
+        hikvision=hikvision.recorder if hikvision is not None else None,
+        hikvision_enabled=hikvision is not None,
+    )
+    return settings, token, hikvision
 
 
 def _save_configured_token(
@@ -409,8 +498,9 @@ def _start(deployment: _Deployment) -> int:
     _LOGGER.info("Runtime dependencies are ready.")
     allow_token_save = True
     saved_token = None
+    new_hikvision = None
     if saved_settings is None:
-        settings, token = _setup(deployment)
+        settings, token, new_hikvision = _setup(deployment)
     else:
         settings = saved_settings
         if settings.telegram_token_saved:
@@ -438,7 +528,18 @@ def _start(deployment: _Deployment) -> int:
         first_setup = saved_settings is None
         if first_setup:
             # Persist the new settings before authorizing any saved credential.
-            save_settings(data_directory, settings)
+            initial = replace(settings, hikvision=None, hikvision_enabled=False)
+            save_settings(data_directory, initial)
+        if new_hikvision is not None:
+            try:
+                _save_new_hikvision(data_directory, settings, new_hikvision)
+            except (CredentialStoreUnavailable, OSError) as error:
+                item = "settings" if isinstance(error, OSError) else "password"
+                _LOGGER.warning(
+                    "Unable to save the Hikvision %s. Hikvision will be skipped. Set it up again in Settings.",
+                    item,
+                )
+                settings = replace(settings, hikvision=None, hikvision_enabled=False)
         token_saved = _save_launch_token(
             deployment,
             settings,
@@ -482,6 +583,9 @@ def _launch(
     else:
         for key in _DEYE_ENVIRONMENT_KEYS:
             runtime_environment.pop(key, None)
+    _configure_hikvision_environment(
+        deployment.data_directory, settings, runtime_environment
+    )
     _LOGGER.info(
         "Telegram token: %s.", "configured" if token_saved else "this launch only"
     )
@@ -505,6 +609,39 @@ def _launch(
         cwd=deployment.directory,
         env=runtime_environment,
     )
+
+
+def _configure_hikvision_environment(
+    directory: Path,
+    settings: DeploymentSettings,
+    environment: dict[str, str],
+) -> None:
+    recorder = settings.hikvision
+    if not settings.hikvision_enabled or recorder is None:
+        return
+    try:
+        password = load_hikvision_password(directory, recorder)
+    except CredentialStoreUnavailable:
+        _LOGGER.warning(
+            "The credential store is unavailable. Hikvision will be skipped."
+        )
+        return
+    if not password:
+        _LOGGER.warning(
+            "Hikvision password is missing. Replace it in Settings to enable Hikvision."
+        )
+        return
+    if "\0" in password:
+        _LOGGER.warning(
+            "The saved Hikvision password is invalid. Replace it in Settings."
+        )
+        return
+    environment.update(
+        HIKVISION_ADDRESS=recorder.address,
+        HIKVISION_USERNAME=recorder.username,
+        HIKVISION_PASSWORD=password,
+    )
+    _LOGGER.info("Hikvision: enabled.")
 
 
 def _wait_for_exit(process: subprocess.Popen[bytes]) -> int:
@@ -599,7 +736,7 @@ def _reset_settings(data_directory: Path) -> None:
         else "Reset keeps any YASNO history databases on disk."
     )
     if not _choose_enabled(
-        f"{history}\nRemove the saved settings and local Telegram token? [y/N]: ",
+        f"{history}\nRemove the saved settings and local credentials? [y/N]: ",
         default=False,
     ):
         _LOGGER.info("Reset cancelled.")
@@ -613,6 +750,12 @@ def _reset_settings(data_directory: Path) -> None:
         else:
             if unreadable or current != settings:
                 raise _DeploymentError(_SETTINGS_CHANGED)
+        try:
+            delete_hikvision_password(data_directory)
+        except CredentialStoreUnavailable:
+            _LOGGER.error(
+                "Hikvision password could not be removed. Unlock the credential store and retry Forget Hikvision password."
+            )
         try:
             removed = delete_settings(data_directory)
         except OSError:
@@ -628,6 +771,68 @@ def _reset_settings(data_directory: Path) -> None:
         _forget_token(data_directory)
 
 
+def _edit_hikvision(
+    deployment: _Deployment, settings: DeploymentSettings, action: str
+) -> None:
+    directory = deployment.data_directory
+    recorder = settings.hikvision
+    if action == "10":
+        default = settings.hikvision_enabled
+        prompt = "Enable Hikvision? [Y/n]: " if default else "Enable Hikvision? [y/N]: "
+        enabled = _choose_enabled(prompt, default=default)
+        credentials = _read_hikvision() if enabled and recorder is None else None
+        updated = replace(
+            settings,
+            hikvision_enabled=enabled,
+            hikvision=credentials.recorder if credentials is not None else recorder,
+        )
+        if updated != settings and _choose_enabled(_SAVE_CHANGE_PROMPT, default=True):
+            with _unchanged_settings(directory, settings):
+                if credentials is not None:
+                    _save_new_hikvision(directory, updated, credentials)
+                else:
+                    save_settings(directory, updated)
+            _LOGGER.info("Settings saved.")
+        return
+    if recorder is None:
+        raise _DeploymentError("Enable Hikvision first to add a recorder.")
+    if action == "13":
+        edited = _read_hikvision_recorder(recorder)
+        if edited == recorder:
+            _LOGGER.info("Settings unchanged.")
+            return
+        credentials = HikvisionConfig(edited, _read_hikvision_password(edited))
+        if _choose_enabled(_SAVE_CHANGE_PROMPT, default=True):
+            with _unchanged_settings(directory, settings):
+                _save_new_hikvision(
+                    directory,
+                    replace(settings, hikvision=edited),
+                    credentials,
+                    previous=recorder,
+                )
+            _LOGGER.info("Settings saved.")
+        return
+    if action == "11":
+        password = _read_hikvision_password(recorder)
+        if _choose_enabled(
+            "Replace the saved Hikvision password? [y/N]: ", default=False
+        ):
+            with _unchanged_settings(directory, settings):
+                save_hikvision_password(directory, recorder, password)
+            _LOGGER.info("Hikvision password saved.")
+
+
+def _forget_hikvision_password(directory: Path) -> None:
+    if _choose_enabled("Forget the saved Hikvision password? [y/N]: ", default=False):
+        with settings_lock(directory):
+            removed = delete_hikvision_password(directory)
+        _LOGGER.info(
+            "Hikvision password removed."
+            if removed
+            else "Hikvision password is already absent."
+        )
+
+
 def _settings(deployment: _Deployment) -> None:
     while True:
         action = input(_SETTINGS_MENU).strip()
@@ -641,11 +846,17 @@ def _settings(deployment: _Deployment) -> None:
             if action == "9":
                 _reset_settings(deployment.data_directory)
                 continue
+            if action == "12":
+                _forget_hikvision_password(deployment.data_directory)
+                continue
             settings = load_settings(deployment.data_directory)
             if settings is None:
                 raise _DeploymentError(
                     "Select Start to complete the initial setup first."
                 )
+            if action in ("10", "11", "13"):
+                _edit_hikvision(deployment, settings, action)
+                continue
             if action == "1":
                 token = _read_token()
                 if _choose_enabled(
@@ -658,8 +869,14 @@ def _settings(deployment: _Deployment) -> None:
                     _LOGGER.info("Token replacement cancelled.")
                 continue
             updated = _edit_settings(deployment, settings, action)
+            recipients_changed = updated.recipients != settings.recipients
+            prompt = (
+                "Save these Telegram recipients? [y/N]: "
+                if recipients_changed
+                else _SAVE_CHANGE_PROMPT
+            )
             if updated != settings and _choose_enabled(
-                "Save this change? [y/N]: ", default=False
+                prompt, default=not recipients_changed
             ):
                 with _unchanged_settings(deployment.data_directory, settings):
                     save_settings(deployment.data_directory, updated)

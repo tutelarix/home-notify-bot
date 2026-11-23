@@ -96,6 +96,33 @@ def test_load_config_without_schedule() -> None:
         {"TELEGRAM_BOT_TOKEN": _TOKEN, "ALLOWED_TELEGRAM_USER_IDS": "123"}
     )
     assert config.yasno is None
+    assert config.hikvision is None
+
+
+def test_hikvision_configuration_is_optional_and_keeps_credentials_private() -> None:
+    env = {
+        "TELEGRAM_BOT_TOKEN": _TOKEN,
+        "ALLOWED_TELEGRAM_USER_IDS": "123",
+        "HIKVISION_ADDRESS": "https://recorder.example.invalid:8443",
+        "HIKVISION_USERNAME": "fictional-operator",
+        "HIKVISION_PASSWORD": " fictional-password ",
+    }
+    config = load_config(env)
+    assert config.hikvision is not None
+    assert config.hikvision.recorder.address == env["HIKVISION_ADDRESS"]
+    assert config.hikvision.recorder.username == env["HIKVISION_USERNAME"]
+    assert config.hikvision.password == env["HIKVISION_PASSWORD"]
+    assert all(value not in repr(config.hikvision) for value in tuple(env.values())[2:])
+
+    for key in ("HIKVISION_ADDRESS", "HIKVISION_USERNAME", "HIKVISION_PASSWORD"):
+        with pytest.raises(ConfigError, match=key):
+            load_config({name: value for name, value in env.items() if name != key})
+
+    with pytest.raises(ConfigError, match="HIKVISION_ADDRESS") as error:
+        load_config(
+            {**env, "HIKVISION_ADDRESS": "http://operator:secret@recorder.invalid"}
+        )
+    assert "secret" not in str(error.value)
 
 
 def test_optional_deye_configuration() -> None:

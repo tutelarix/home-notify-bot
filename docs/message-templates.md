@@ -623,3 +623,28 @@ Example #44 illustrates a timeline of confirmed external grid availability. «С
 > ▪️ 14:42–19:22 (4 год 40 хв) · Світла не було\
 > ❔ 19:22–19:35 (13 хв) · Стан невідомий\
 > 💡 19:35–20:48 (1 год 13 хв) · Світло було
+
+## Hikvision recorder alerts
+
+### 45. The opening camera event
+
+> 📹 **Камера Вхід — зафіксована подія**\
+> 🟨 17:50:22 · Входження в зону
+
+### 46. An archive photo with both events
+
+> 📹 **Камера Вхід — зафіксована подія**\
+> 🟨 17:50:22 · Входження в зону\
+> ↔️ 17:50:24 · Перетин лінії\
+> 🖼 Кадри: 17:50:21 · 17:50:23 · 17:50:28
+
+### 47. Repeated events of the same type in one second
+
+> 📹 **Камера Вхід — зафіксована подія**\
+> 🟨 17:50:22 · Входження в зону ×3\
+> ↔️ 17:50:24 · Перетин лінії\
+> 🖼 Кадри: 17:50:21 · 17:50:23 · 17:50:28
+
+Use the actual camera name and event times. Show the count for repeated events
+of the same type from the same camera in one second. Include the frame times
+in chronological order when the collage is attached.
