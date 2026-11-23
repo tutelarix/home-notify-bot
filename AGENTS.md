@@ -51,6 +51,43 @@ See [Configuration](docs/usage.md#configuration) for validation rules, shell
 examples, and exit behavior, and [Telegram bot setup](docs/telegram-setup.md)
 for BotFather and recipient setup. Normal shutdown returns exit code 0.
 
+## Implementation and review
+
+- If a technical or platform limitation requires a change to the requested
+  behavior or a user-visible trade-off, explain the limitation. Present the
+  feasible options, describe what the user would experience with each one,
+  and recommend an option. Get the user's approval before implementing the
+  affected behavior.
+
+- After each implementation step, have a separate agent review the uncommitted
+  task changes, including staged, unstaged, and relevant untracked changes.
+  Run at least two independent review passes per step.
+- Verify the findings. After fixing confirmed issues within the agreed scope,
+  check the fixes and run another independent review of the updated changes.
+- Assess each finding against the supported use cases, expected scale, and
+  project complexity. If a scenario is very unlikely, discuss its likelihood,
+  impact, and the cost and regression risk of a fix with the user. Recommend
+  whether to fix or accept it, and wait for the user's decision before changing
+  the affected behavior.
+- Check the agreed requirements and the relevant known limitations in the
+  project documentation before classifying a finding. Behavior covered by a
+  user-approved limitation is acceptable within that scope. If the finding
+  also affects a supported use case, assess that impact separately.
+- Before handing off, have a separate agent review the entire uncommitted
+  working tree, including staged, unstaged, and relevant untracked changes.
+  Match the scope of `/review` with **Review uncommitted changes**. Review how
+  the changes interact with existing code and exercise relevant failure paths.
+  Repeat this full review after any fixes.
+- Handoff is ready when the final full review finds no unresolved confirmed
+  issues other than exceptions the user explicitly agreed to leave open. If
+  resolving a finding would change the agreed scope, get the user's decision.
+  Record lasting exceptions under known limitations in the relevant integration
+  section of [the usage guide](docs/usage.md). Use a shared section for behavior
+  that affects multiple integrations. Include the conditions, code location,
+  user-visible impact, and reason for accepting each exception. Link to the
+  permanent entry from task notes and share it with later reviewers and in the
+  handoff.
+
 ## Tests and code checks
 
 Run all checks (lint, formatting, types, tests, and build):
