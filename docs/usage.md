@@ -545,6 +545,15 @@ Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-se
   is accepted because D3 normally stays assigned to Hall, and withholding
   collages in this interval could suppress valid Hall collages. See
   [event handling](../app/bot/hikvision_monitor.py#L313).
+- **Late unnamed event before the replacement name arrives.** After D3 is
+  reassigned and the stream reconnects, a delayed event without a camera name
+  may open an alert labeled `D3` even if its timestamp predates the last
+  known event from the old camera. If a newer event then names the replacement
+  `Hall`, the bot can rename the earlier alert to `Hall` and attach a collage
+  that may contain footage from the old camera. This was reproduced offline
+  and is accepted because D3 normally stays assigned to Hall and the sequence
+  requires both a replacement and out-of-order events. See
+  [camera name updates](../app/bot/hikvision_monitor.py#L299).
 - **Camera changed during a Hall collage window.** If another camera takes
   over D3 between the first and last target frames, an archive response can
   supply footage from both cameras for track 301. The original Hall alert can
