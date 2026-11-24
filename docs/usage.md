@@ -173,6 +173,17 @@ warnings identify the notification source. Hikvision delivery warnings identify
 the operation, camera channel, and opening event timestamp. A final collage
 acquisition warning identifies the event, failed stage, and reason.
 
+When Telegram confirms that a Hall collage was attached at least 30 seconds
+after the bot received its opening event, the bot logs one INFO record for the
+event. It records time before archive work, the wait for an archive slot,
+search and polling time, downloads, FFmpeg, and any delay before retrying the
+archive. For the recipient whose confirmation crossed the threshold, it records
+time spent attaching or confirming the photo and the other time after the
+collage was ready. That other time includes any wait for the initial text
+message before the first photo request, as well as pauses and fallback text
+edits between requests. Archive timings include all attempts. The record
+contains the camera channel and event time.
+
 Each run appends to `logs/home-notify-bot.jsonl`, relative to the working directory.
 Run from the repository root to keep logs in the intended location. The directory
 is created automatically. Tests use temporary directories instead.
@@ -547,7 +558,7 @@ Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-se
   event came from the old camera. This was reproduced offline. The limitation
   is accepted because D3 normally stays assigned to Hall, and withholding
   collages in this interval could suppress valid Hall collages. See
-  [event handling](../app/bot/hikvision_monitor.py#L313).
+  [event handling](../app/bot/hikvision_monitor.py#L335).
 - **Late unnamed event before the replacement name arrives.** After D3 is
   reassigned and the stream reconnects, a delayed event without a camera name
   may open an alert labeled `D3` even if its timestamp predates the last
@@ -556,7 +567,7 @@ Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-se
   that may contain footage from the old camera. This was reproduced offline
   and is accepted because D3 normally stays assigned to Hall and the sequence
   requires both a replacement and out-of-order events. See
-  [camera name updates](../app/bot/hikvision_monitor.py#L299).
+  [camera name updates](../app/bot/hikvision_monitor.py#L321).
 - **Camera changed during a Hall collage window.** If another camera takes
   over D3 between the first and last target frames, an archive response can
   supply footage from both cameras for track 301. The original Hall alert can
@@ -587,7 +598,7 @@ Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-se
   archive acquisition ends for the event and the alert stays text only. This
   diagnostic limitation is accepted because both messages identify FFmpeg
   processing as the point of failure. See
-  [archive deadline handling](../app/hikvision/hikvision_archive.py#L251).
+  [archive deadline handling](../app/hikvision/hikvision_archive.py#L311).
 
 ### Manual Hikvision acceptance
 

@@ -4,7 +4,9 @@ Look up and assemble frames from a Hikvision recorder's local archive.
 
 import asyncio
 import os
-from contextlib import suppress
+from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from http import HTTPStatus
@@ -46,6 +48,18 @@ _XML_CHUNK_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True, slots=True)
+class ArchiveTimings:
+    """
+    Monotonic durations accumulated during one archive attempt.
+    """
+
+    queue_seconds: float = 0.0
+    archive_wait_seconds: float = 0.0
+    download_seconds: float = 0.0
+    ffmpeg_seconds: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
 class ArchiveCollage:
     """
     JPEG displaying the three chronological frames and their camera times.
@@ -53,6 +67,9 @@ class ArchiveCollage:
 
     jpeg: bytes
     times: tuple[datetime, ...]
+    timings: ArchiveTimings = field(
+        default_factory=ArchiveTimings, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,12 +83,50 @@ class ArchiveFailure:
     http_status: int | None = None
     retryable: bool = True
     _evidence: _SearchEvidence | None = field(default=None, repr=False, compare=False)
+    timings: ArchiveTimings = field(
+        default_factory=ArchiveTimings, repr=False, compare=False
+    )
 
 
 @dataclass(slots=True)
 class _Progress:
-    stage: str = "prepare"
+    _stage: str = field(default="prepare", init=False)
+    _stage_started: float = field(init=False)
+    _seconds: defaultdict[str, float] = field(
+        default_factory=lambda: defaultdict(float), init=False
+    )
     ffmpeg_running: bool = False
+
+    def __post_init__(self) -> None:
+        self._stage_started = asyncio.get_running_loop().time()
+
+    @property
+    def stage(self) -> str:
+        return self._stage
+
+    def enter(self, stage: str) -> None:
+        now = asyncio.get_running_loop().time()
+        self._seconds[self._stage] += now - self._stage_started
+        self._stage = stage
+        self._stage_started = now
+
+    @contextmanager
+    def measure(self, operation: str) -> Iterator[None]:
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        try:
+            yield
+        finally:
+            self._seconds[operation] += clock() - started
+
+    def timings(self) -> ArchiveTimings:
+        self.enter("finished")
+        return ArchiveTimings(
+            queue_seconds=self._seconds["queue"],
+            archive_wait_seconds=self._seconds["search"] + self._seconds["wait"],
+            download_seconds=self._seconds["transfer"],
+            ffmpeg_seconds=self._seconds["ffmpeg"],
+        )
 
 
 class _FFmpegTimeout(Exception):
@@ -140,7 +195,7 @@ class HikvisionArchive:
         :param opened_at: Event timestamp carrying the recorder's wall-clock offset.
         :param track_id: Verified recorder archive track.
         :param previous_failure: Retryable result from this archive for the same event.
-        :return: JPEG and frame times, or the stage and reason for failure.
+        :return: JPEG and frame times or failure details, with attempt timings.
         """
         event_time = opened_at.isoformat()
         evidence = previous_failure._evidence if previous_failure else None
@@ -153,7 +208,9 @@ class HikvisionArchive:
             observed.update(
                 (segment.recording_key, segment) for segment in evidence.segments
             )
-        result = await self._collect(opened_at, track_id, observed)
+        progress = _Progress()
+        result = await self._collect(opened_at, track_id, observed, progress)
+        result = replace(result, timings=progress.timings())
         if isinstance(result, ArchiveFailure) and result.retryable and observed:
             return replace(
                 result,
@@ -168,10 +225,10 @@ class HikvisionArchive:
         opened_at: datetime,
         track_id: int,
         observed: dict[_RecordingKey, _Segment],
+        progress: _Progress,
     ) -> ArchiveCollage | ArchiveFailure:
         if opened_at.tzinfo is None:
             return ArchiveFailure("prepare", "missing time zone")
-        progress = _Progress()
         last_failure = None
         has_overlap = False
         try:
@@ -195,14 +252,14 @@ class HikvisionArchive:
                 tuple(time.replace(tzinfo=None) for time in group)
                 for _, group in groupby(times, datetime.utcoffset)
             )
-            progress.stage = "queue"
+            progress.enter("queue")
             loop = asyncio.get_running_loop()
             async with asyncio.timeout(_ARCHIVE_BUDGET_SECONDS) as budget:
                 async with self._slots:
                     # Time spent waiting for a slot has its own deadline.
                     budget.reschedule(loop.time() + _ARCHIVE_BUDGET_SECONDS)
                     while True:
-                        progress.stage = "search"
+                        progress.enter("search")
                         for query in queries:
                             matches = await self._search(track_id, query)
                             if isinstance(matches, ArchiveFailure):
@@ -218,7 +275,7 @@ class HikvisionArchive:
                                 > 1
                                 for target in targets
                             )
-                        progress.stage = "prepare frames"
+                        progress.enter("prepare frames")
                         with TemporaryDirectory(
                             prefix="hikvision-frames-"
                         ) as directory:
@@ -237,16 +294,19 @@ class HikvisionArchive:
                                     )
                                 last_failure = frames
                             else:
-                                progress.stage = "compose"
+                                progress.enter("compose")
                                 progress.ffmpeg_running = True
-                                jpeg = await _render_collage(self._ffmpeg, frames, path)
+                                with progress.measure("ffmpeg"):
+                                    jpeg = await _render_collage(
+                                        self._ffmpeg, frames, path
+                                    )
                                 progress.ffmpeg_running = False
                                 if jpeg is not None:
                                     return ArchiveCollage(jpeg, times)
                                 last_failure = ArchiveFailure(
                                     "compose", "no usable JPEG"
                                 )
-                        progress.stage = "wait"
+                        progress.enter("wait")
                         await asyncio.sleep(_RECHECK_SECONDS)
         except _FFmpegTimeout:
             return ArchiveFailure(progress.stage, "FFmpeg timeout", retryable=False)
@@ -373,9 +433,10 @@ class HikvisionArchive:
         for index, (segment, segment_targets) in enumerate(zip(segments, covered)):
             clip = path / f"recording-{index}.bin"
             competing = segment_targets & overlap
-            progress.stage = "verify overlap" if competing else "download"
+            progress.enter("verify overlap" if competing else "download")
             try:
-                downloaded = await self._download(segment, clip)
+                with progress.measure("transfer"):
+                    downloaded = await self._download(segment, clip)
             except _OversizedRecording:
                 # Its target frames cannot be verified, even via an overlapping clip.
                 return ArchiveFailure(
@@ -395,7 +456,7 @@ class HikvisionArchive:
                 if competing:
                     return replace(failure, retryable=False)
                 continue
-            progress.stage = "verify overlap" if competing else "decode"
+            progress.enter("verify overlap" if competing else "decode")
             windows = await _clip_windows(clip, targets)
             candidates = {
                 frame: _Frame(path / f"frame-{index}-{frame}.jpg", window)
@@ -408,9 +469,10 @@ class HikvisionArchive:
             )
             if candidates:
                 progress.ffmpeg_running = True
-                decoded = await _extract_frames(
-                    self._ffmpeg, clip, tuple(candidates.values())
-                )
+                with progress.measure("ffmpeg"):
+                    decoded = await _extract_frames(
+                        self._ffmpeg, clip, tuple(candidates.values())
+                    )
                 progress.ffmpeg_running = False
                 failure = ArchiveFailure(
                     "decode",

@@ -18,6 +18,7 @@ from app.core.config import Config, DeyeConfig, HikvisionConfig, HikvisionRecord
 from app.hikvision.hikvision_archive import (
     ArchiveCollage,
     ArchiveFailure,
+    ArchiveTimings,
     HikvisionArchive,
 )
 from app.hikvision.hikvision_client import HikvisionClient, HikvisionError
@@ -1149,6 +1150,17 @@ async def test_archive_retries_once_after_a_new_window_opens(
     cleanup_failed = asyncio.Event()
     later = _START + timedelta(seconds=14)
     retry_expected = outcome not in {"terminal", "oversized", "cleanup failed"}
+    observed = 0.0
+    first_failure = (
+        ArchiveFailure(
+            "search",
+            "recordings do not cover target times",
+            timings=ArchiveTimings(archive_wait_seconds=4.0),
+        )
+        if outcome == "recovers"
+        else _ARCHIVE_UNAVAILABLE
+    )
+    caplog.set_level("INFO", logger="home_notify_bot")
 
     async def watch(
         self: HikvisionClient, **kwargs: Any
@@ -1163,6 +1175,7 @@ async def test_archive_retries_once_after_a_new_window_opens(
         track_id: int,
         previous_failure: ArchiveFailure | None = None,
     ) -> ArchiveCollage | ArchiveFailure:
+        nonlocal observed
         attempts[opened_at] += 1
         if attempts[opened_at] == 1:
             assert previous_failure is None
@@ -1183,24 +1196,40 @@ async def test_archive_retries_once_after_a_new_window_opens(
                         # Simulate an archive cleanup error masking cancellation.
                         cleanup_failed.set()
                         return ArchiveFailure("decode", "local I/O error")
-                return _ARCHIVE_UNAVAILABLE
-            assert previous_failure is _ARCHIVE_UNAVAILABLE
+                if outcome == "recovers":
+                    observed += 4
+                return first_failure
+            assert previous_failure is first_failure
             second_attempt.set()
             if outcome == "exhausted":
                 return _ARCHIVE_UNAVAILABLE
+            observed += 9
         return ArchiveCollage(
             b"\xff\xd8fictional-jpeg\xff\xd9",
             tuple(opened_at + timedelta(seconds=offset) for offset in (-1, 1, 6)),
+            timings=(
+                ArchiveTimings(
+                    queue_seconds=1.0,
+                    archive_wait_seconds=2.0,
+                    download_seconds=1.0,
+                    ffmpeg_seconds=5.0,
+                )
+                if opened_at == _START
+                else ArchiveTimings()
+            ),
         )
 
     sleep = asyncio.sleep
 
     async def delay(seconds: float) -> None:
+        nonlocal observed
         if seconds == 30:
             assert not waiting.is_set()
             waiting.set()
             if outcome != "cleanup failed":
                 await resume.wait()
+                if outcome == "recovers":
+                    observed += 30
         else:
             await sleep(seconds)
 
@@ -1211,6 +1240,7 @@ async def test_archive_retries_once_after_a_new_window_opens(
         request_data: Any = None,
         **kwargs: Any,
     ) -> tuple[int, bytes]:
+        nonlocal observed
         operation = url.rsplit("/", 1)[-1]
         if operation == "getMe":
             result = {"id": 999, "is_bot": True, "first_name": "Test"}
@@ -1222,6 +1252,12 @@ async def test_archive_retries_once_after_a_new_window_opens(
                 message_id = sends[chat_id]
             else:
                 message_id = params["message_id"]
+                if (
+                    outcome == "recovers"
+                    and operation == "editMessageMedia"
+                    and message_id == 1
+                ):
+                    observed += 2
             calls.put_nowait((operation, chat_id, message_id))
             result = {
                 "message_id": message_id,
@@ -1231,6 +1267,7 @@ async def test_archive_retries_once_after_a_new_window_opens(
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
     monkeypatch.setattr(asyncio, "sleep", delay)
+    monkeypatch.setattr("app.bot.hikvision_monitor.monotonic", lambda: observed)
     monkeypatch.setattr(HikvisionClient, "watch", watch)
     monkeypatch.setattr(
         HikvisionClient, "camera_names", AsyncMock(return_value={3: _HALL})
@@ -1311,6 +1348,25 @@ async def test_archive_retries_once_after_a_new_window_opens(
         ],
     }
     assert warnings == expected_warnings.get(outcome, [])
+    slow_collages = [
+        message
+        for message in caplog.messages
+        if message.startswith("Hikvision collage attached after delay")
+    ]
+    assert slow_collages == (
+        [
+            (
+                "Hikvision collage attached after delay "
+                "(channel=D3, event=2026-11-22T17:50:22+00:00, total_seconds=45.000, "
+                "before_archive_seconds=0.000, archive_seconds=43.000, queue_seconds=1.000, "
+                "archive_wait_seconds=6.000, download_seconds=1.000, ffmpeg_seconds=5.000, "
+                "retry_wait_seconds=30.000, archive_attempts=2, delivery_wait_seconds=0.000, "
+                "telegram_seconds=2.000)."
+            )
+        ]
+        if outcome == "recovers"
+        else []
+    )
 
 
 @pytest.mark.asyncio
@@ -1562,6 +1618,7 @@ async def test_camera_name_returning_during_shutdown_cannot_start_an_edit(
         "uncertain_media",
         "uncertain_text",
         "rate_limited",
+        "media_retry_after_backoff",
         "late_name",
         "name_in_new_window",
         "name_changes",
@@ -1619,7 +1676,7 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
         request_data: Any = None,
         **kwargs: Any,
     ) -> tuple[int, bytes]:
-        nonlocal media_attempts, text_attempts
+        nonlocal media_attempts, observed, text_attempts
         operation = url.rsplit("/", 1)[-1]
         if operation == "getMe":
             result = {"id": 999, "is_bot": True, "first_name": "Test"}
@@ -1643,20 +1700,35 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
                 media_attempts += 1
                 if when == "frame_timeout_after_delayed_send":
                     raise TimedOut
-                if when == "uncertain_media" and media_attempts == 1:
-                    raise TimedOut
+                if when == "uncertain_media":
+                    if media_attempts == 1:
+                        observed += 6
+                        raise TimedOut
+                    if media_attempts == 3:
+                        observed += 6
                 if when == "rate_limited" and media_attempts == 1:
                     return (
                         429,
                         b'{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":31}}',
                     )
-                if when in {"recipient_rejection", "uncertain_media", "uncertain_text"}:
+                if when == "media_retry_after_backoff":
+                    observed += 1
+                    if media_attempts == 1:
+                        return (
+                            429,
+                            b'{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":8}}',
+                        )
+                if when in {"recipient_rejection", "uncertain_text"} or (
+                    when == "uncertain_media" and media_attempts == 2
+                ):
                     return (
                         400,
                         b'{"ok":false,"error_code":400,"description":"Bad Request: fictional photo rejection"}',
                     )
             if chat_id == _RECIPIENTS[0] and operation == "editMessageText":
                 text_attempts += 1
+                if when == "uncertain_media":
+                    observed += 9
                 if when == "uncertain_text" and text_attempts == 1:
                     raise TimedOut
             result = {
@@ -1679,6 +1751,21 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
         return params
 
     monkeypatch.setattr(HikvisionClient, "watch", watch)
+    if when in {"uncertain_media", "media_retry_after_backoff"}:
+        caplog.set_level("INFO", logger="home_notify_bot")
+        monkeypatch.setattr("app.bot.hikvision_monitor.monotonic", lambda: observed)
+    if when == "media_retry_after_backoff":
+        sleep = asyncio.sleep
+
+        async def retry_delay(seconds: float) -> None:
+            nonlocal observed
+            if seconds == 8:
+                observed += seconds
+                await sleep(0)
+            else:
+                await sleep(seconds)
+
+        monkeypatch.setattr(asyncio, "sleep", retry_delay)
     if when == "partial_names":
         sleep = asyncio.sleep
 
@@ -2004,6 +2091,29 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
                     )
                     return
 
+                if when == "media_retry_after_backoff":
+                    observed = 20
+                    allow_frame.set()
+                    requests = [await calls.get() for _ in range(3)]
+                    assert all(
+                        operation == "editMessageMedia" and data["message_id"] == 1
+                        for operation, data in requests
+                    )
+                    assert Counter(data["chat_id"] for _, data in requests) == {
+                        _RECIPIENTS[0]: 2,
+                        _RECIPIENTS[1]: 1,
+                    }
+                    slow = [
+                        message
+                        for message in caplog.messages
+                        if message.startswith("Hikvision collage attached after delay")
+                    ]
+                    assert len(slow) == 1
+                    assert (
+                        "delivery_wait_seconds=8.000, telegram_seconds=2.000" in slow[0]
+                    )
+                    return
+
                 if when in {
                     "before_follow_up",
                     "recipient_rejection",
@@ -2065,6 +2175,32 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
                         assert (
                             retry_edits[_RECIPIENTS[0], "editMessageText"]["text"]
                             == f"{heading}\n{intrusion}\n{crossing}"
+                        )
+                        observed += 9
+                        events.put_nowait(_event(3, 4, EventKind.LINE_CROSSING))
+                        assert {
+                            (operation, data["chat_id"], data["message_id"])
+                            for operation, data in (
+                                await calls.get(),
+                                await calls.get(),
+                            )
+                        } == {
+                            ("editMessageMedia", _RECIPIENTS[0], 1),
+                            ("editMessageCaption", _RECIPIENTS[1], 1),
+                        }
+                        slow_records = [
+                            record
+                            for record in caplog.records
+                            if record.message.startswith(
+                                "Hikvision collage attached after delay"
+                            )
+                        ]
+                        assert len(slow_records) == 1
+                        assert slow_records[0].levelname == "INFO"
+                        assert "total_seconds=30.000" in slow_records[0].message
+                        assert (
+                            "delivery_wait_seconds=18.000, telegram_seconds=12.000"
+                            in slow_records[0].message
                         )
                 else:
                     edits = await receive("editMessageText", 1)

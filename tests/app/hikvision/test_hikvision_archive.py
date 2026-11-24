@@ -277,7 +277,12 @@ async def test_archive_search_has_a_fresh_deadline_after_waiting_for_a_slot(
             await asyncio.sleep(0.001)
             finish_search.set()
 
-    assert queued.result() == ArchiveFailure("search", "HTTP 503", 503)
+    result = queued.result()
+    assert result == ArchiveFailure("search", "HTTP 503", 503)
+    assert result.timings.queue_seconds >= 55
+    assert result.timings.archive_wait_seconds >= 10
+    assert result.timings.download_seconds == 0
+    assert result.timings.ffmpeg_seconds == 0
 
 
 @pytest.mark.asyncio
@@ -757,6 +762,9 @@ async def test_collage_uses_camera_clock_and_waits_for_last_frame(
         opening + timedelta(seconds=offset) for offset in (-1, 1, 6)
     )
     assert seen == [_SEARCH, _SEARCH] + [_DOWNLOAD] * (2 if split else 1)
+    assert collage.timings.archive_wait_seconds >= 2
+    assert collage.timings.download_seconds > 0
+    assert collage.timings.ffmpeg_seconds > 0
     pixels = await _read_collage_pixels(_FFMPEG, collage.jpeg)
     assert len(pixels) == 9
     for channel, start in enumerate(range(0, 9, 3)):

@@ -5,7 +5,8 @@ Connect recorder events to independent and editable Telegram notifications.
 import asyncio
 import logging
 from collections import deque
-from contextlib import aclosing
+from collections.abc import Iterator
+from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -23,6 +24,7 @@ from app.core.config import HikvisionConfig
 from app.hikvision.hikvision_archive import (
     ArchiveCollage,
     ArchiveFailure,
+    ArchiveTimings,
     HikvisionArchive,
 )
 from app.hikvision.hikvision_client import (
@@ -42,6 +44,7 @@ _NAME_REFRESH_ATTEMPTS = 2
 _NAME_RETRY_SECONDS = 10
 _WINDOW_RETENTION_SECONDS = 5 * 60
 _ARCHIVE_RETRY_SECONDS = 30
+_SLOW_COLLAGE_SECONDS = 30
 _TELEGRAM_ATTEMPT_TIMEOUT_SECONDS = 12
 _TELEGRAM_RESPONSE_TIMEOUT_SECONDS = 10
 _LOGGER = logging.getLogger(LOGGER_NAME)
@@ -67,6 +70,23 @@ class _Recipient:
     finished: bool = False
     photo_status: DeliveryStatus | None = None
     last_text: str | None = None
+    photo_edit_seconds: float = 0.0
+
+    @contextmanager
+    def measure_photo_request(self) -> Iterator[None]:
+        started_at = monotonic()
+        try:
+            yield
+        finally:
+            self.photo_edit_seconds += monotonic() - started_at
+
+
+@dataclass(frozen=True)
+class _CollageTiming:
+    attempts: tuple[ArchiveTimings, ...]
+    started_at: float
+    ready_at: float
+    retry_wait_seconds: float
 
 
 @dataclass
@@ -78,6 +98,8 @@ class _Window:
     revision: int = 1
     archive_started: bool = False
     collage: ArchiveCollage | None = None
+    collage_timing: _CollageTiming | None = None
+    slow_collage_logged: bool = False
     named_at: datetime | None = None
     stream_generation: int = 0
 
@@ -485,35 +507,75 @@ class HikvisionMonitor:
 
     async def _fetch_collage(self, window: _Window, archive: HikvisionArchive) -> None:
         event = window.events[0]
+        started_at = monotonic()
         result = await archive.collage(
             event.occurred_at, track_id=_HALL_ARCHIVE_TRACK_ID
         )
-        attempts = 1
+        timings = [result.timings]
+        retry_wait_seconds = 0.0
         if (
             not self._stopping
             and isinstance(result, ArchiveFailure)
             and result.retryable
             and window.is_hall
         ):
+            wait_started = monotonic()
             await asyncio.sleep(_ARCHIVE_RETRY_SECONDS)
+            retry_wait_seconds = monotonic() - wait_started
             if not self._stopping and window.is_hall:
                 result = await archive.collage(
                     event.occurred_at,
                     track_id=_HALL_ARCHIVE_TRACK_ID,
                     previous_failure=result,
                 )
-                attempts += 1
+                timings.append(result.timings)
         if self._stopping:
             return
         if not window.is_hall:
             window.archive_started = False
             return
         if isinstance(result, ArchiveFailure):
-            self._archive_failed(event, result, attempts)
+            self._archive_failed(event, result, len(timings))
             return
         window.collage = result
+        window.collage_timing = _CollageTiming(
+            tuple(timings), started_at, monotonic(), retry_wait_seconds
+        )
         window.revision += 1
         self._schedule_deliveries(window)
+
+    @staticmethod
+    def _log_slow_collage(
+        window: _Window, confirmed_at: float, telegram_seconds: float
+    ) -> None:
+        timings = window.collage_timing
+        total_seconds = confirmed_at - window.observed_at
+        if (
+            window.slow_collage_logged
+            or timings is None
+            or total_seconds < _SLOW_COLLAGE_SECONDS
+        ):
+            return
+        window.slow_collage_logged = True
+        _LOGGER.info(
+            "Hikvision collage attached after delay "
+            "(%s, total_seconds=%.3f, before_archive_seconds=%.3f, "
+            "archive_seconds=%.3f, queue_seconds=%.3f, archive_wait_seconds=%.3f, "
+            "download_seconds=%.3f, ffmpeg_seconds=%.3f, retry_wait_seconds=%.3f, "
+            "archive_attempts=%d, delivery_wait_seconds=%.3f, telegram_seconds=%.3f).",
+            _log_context(window.events[0]),
+            total_seconds,
+            timings.started_at - window.observed_at,
+            timings.ready_at - timings.started_at,
+            sum(attempt.queue_seconds for attempt in timings.attempts),
+            sum(attempt.archive_wait_seconds for attempt in timings.attempts),
+            sum(attempt.download_seconds for attempt in timings.attempts),
+            sum(attempt.ffmpeg_seconds for attempt in timings.attempts),
+            timings.retry_wait_seconds,
+            len(timings.attempts),
+            max(0.0, confirmed_at - timings.ready_at - telegram_seconds),
+            telegram_seconds,
+        )
 
     def _schedule_deliveries(self, window: _Window) -> None:
         if self._stopping:
@@ -561,7 +623,15 @@ class HikvisionMonitor:
 
         while window.revision > recipient.revision:
             recipient.revision = window.revision
+            photo_was_confirmed = recipient.photo_status is DeliveryStatus.CONFIRMED
             await self._edit(window, chat_id, recipient, recipient.message_id)
+            if (
+                not photo_was_confirmed
+                and recipient.photo_status is DeliveryStatus.CONFIRMED
+            ):
+                self._log_slow_collage(
+                    window, monotonic(), recipient.photo_edit_seconds
+                )
 
     async def _edit(
         self, window: _Window, chat_id: int, recipient: _Recipient, message_id: int
@@ -620,10 +690,12 @@ class HikvisionMonitor:
             result.category == "rejected"
             and recipient.photo_status is DeliveryStatus.UNCONFIRMED
             and caption is not None
-            and (await self._edit_caption(chat_id, message_id, caption, context)).status
-            is DeliveryStatus.CONFIRMED
         ):
-            recipient.photo_status = DeliveryStatus.CONFIRMED
+            caption_result = await self._edit_caption(
+                chat_id, message_id, caption, context, pending_photo=recipient
+            )
+            if caption_result.status is DeliveryStatus.CONFIRMED:
+                recipient.photo_status = DeliveryStatus.CONFIRMED
 
     async def _edit_photo(
         self,
@@ -639,17 +711,18 @@ class HikvisionMonitor:
             return True
 
         async def attempt() -> None:
-            await self._bot.edit_message_media(
-                chat_id=chat_id,
-                message_id=message_id,
-                media=InputMediaPhoto(
-                    collage.jpeg,
-                    caption=caption,
-                    parse_mode="HTML",
-                    filename="hall.jpg",
-                ),
-                read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
-            )
+            with recipient.measure_photo_request():
+                await self._bot.edit_message_media(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    media=InputMediaPhoto(
+                        collage.jpeg,
+                        caption=caption,
+                        parse_mode="HTML",
+                        filename="hall.jpg",
+                    ),
+                    read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
+                )
 
         result = await deliver(attempt, policy=_delivery_policy("photo edit", context))
         if result.status is DeliveryStatus.CONFIRMED:
@@ -665,19 +738,29 @@ class HikvisionMonitor:
         return result.category == "rate_limit"
 
     async def _edit_caption(
-        self, chat_id: int, message_id: int, caption: str, context: str
+        self,
+        chat_id: int,
+        message_id: int,
+        caption: str,
+        context: str,
+        *,
+        pending_photo: _Recipient | None = None,
     ) -> DeliveryResult:
-        return await deliver(
-            partial(
-                self._bot.edit_message_caption,
-                chat_id=chat_id,
-                message_id=message_id,
-                caption=caption,
-                parse_mode="HTML",
-                read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
-            ),
-            policy=_delivery_policy("caption edit", context),
-        )
+        async def attempt() -> None:
+            with (
+                pending_photo.measure_photo_request()
+                if pending_photo is not None
+                else nullcontext()
+            ):
+                await self._bot.edit_message_caption(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    caption=caption,
+                    parse_mode="HTML",
+                    read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
+                )
+
+        return await deliver(attempt, policy=_delivery_policy("caption edit", context))
 
     async def _send_initial(
         self, text: str, chat_id: int, context: str
