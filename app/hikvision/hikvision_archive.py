@@ -33,7 +33,7 @@ _DOWNLOAD_PATH = "/ISAPI/ContentMgmt/download"
 _XML_HEADERS = {"Content-Type": "application/xml"}
 _ARCHIVE_BUDGET_SECONDS = 60
 _ARCHIVE_ACCESS_DENIED = {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}
-_DECODER_BUDGET_SECONDS = 8
+_DECODER_BUDGET_SECONDS = 24
 _RECHECK_SECONDS = 2
 _FRAME_OFFSETS_SECONDS = (-1, 1, 6)
 _SEARCH_BEFORE_SECONDS = 3
@@ -71,6 +71,13 @@ class ArchiveFailure:
 @dataclass(slots=True)
 class _Progress:
     stage: str = "prepare"
+    ffmpeg_running: bool = False
+
+
+class _FFmpegTimeout(Exception):
+    """
+    Report a local FFmpeg deadline separately from the archive deadline.
+    """
 
 
 class _OversizedRecording(Exception):
@@ -231,7 +238,9 @@ class HikvisionArchive:
                                 last_failure = frames
                             else:
                                 progress.stage = "compose"
+                                progress.ffmpeg_running = True
                                 jpeg = await _render_collage(self._ffmpeg, frames, path)
+                                progress.ffmpeg_running = False
                                 if jpeg is not None:
                                     return ArchiveCollage(jpeg, times)
                                 last_failure = ArchiveFailure(
@@ -239,7 +248,13 @@ class HikvisionArchive:
                                 )
                         progress.stage = "wait"
                         await asyncio.sleep(_RECHECK_SECONDS)
+        except _FFmpegTimeout:
+            return ArchiveFailure(progress.stage, "FFmpeg timeout", retryable=False)
         except TimeoutError:
+            if progress.ffmpeg_running:
+                return ArchiveFailure(
+                    progress.stage, "archive deadline during FFmpeg", retryable=False
+                )
             if progress.stage == "wait" and last_failure is not None:
                 return ArchiveFailure(
                     last_failure.stage,
@@ -392,9 +407,11 @@ class HikvisionArchive:
                 "decode", "camera clock does not cover target times"
             )
             if candidates:
+                progress.ffmpeg_running = True
                 decoded = await _extract_frames(
                     self._ffmpeg, clip, tuple(candidates.values())
                 )
+                progress.ffmpeg_running = False
                 failure = ArchiveFailure(
                     "decode",
                     "frames unavailable at target times"
@@ -669,7 +686,7 @@ async def _run_ffmpeg(ffmpeg: str, *args: str) -> bool:
         async with asyncio.timeout(_DECODER_BUDGET_SECONDS):
             return await process.wait() == 0
     except TimeoutError:
-        return False
+        raise _FFmpegTimeout from None
     finally:
         if process.returncode is None:
             with suppress(ProcessLookupError):

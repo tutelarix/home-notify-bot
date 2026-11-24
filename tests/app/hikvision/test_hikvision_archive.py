@@ -399,6 +399,107 @@ def _stamp_camera_clock(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("download_seconds", "decoder_seconds", "failure"),
+    [
+        (0, 16, None),
+        (0, 25, "FFmpeg timeout"),
+        (50, 11, "archive deadline during FFmpeg"),
+    ],
+)
+async def test_archive_bounds_ffmpeg_without_repeating_completed_download(
+    monkeypatch: pytest.MonkeyPatch,
+    download_seconds: int,
+    decoder_seconds: int,
+    failure: str | None,
+) -> None:
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    decoding = asyncio.Event()
+    finished = asyncio.Event()
+    requests = []
+    # These packets mark the three requested camera seconds at +0, +2 and +7.
+    packets = bytes.fromhex(
+        "000001e000108080052100010001"
+        "000001e0001080800521000b7e41"
+        "000001e0001080800521002739e1"
+    )
+    recording = _stamp_camera_clock(
+        packets, _OPENING.replace(tzinfo=None) - timedelta(seconds=1)
+    )
+
+    class Decoder:
+        def __init__(self, outputs: tuple[Path, ...]) -> None:
+            self._outputs = outputs
+            self._returncode: int | None = None
+
+        @property
+        def returncode(self) -> int | None:
+            return self._returncode
+
+        async def wait(self) -> int:
+            if len(self._outputs) == 3:
+                decoding.set()
+                await finished.wait()
+            if self._returncode is None:
+                for path in self._outputs:
+                    path.write_bytes(b"\xff\xd8synthetic-jpeg\xff\xd9")
+                self._returncode = 0
+            return self._returncode
+
+        def kill(self) -> None:
+            self._returncode = 1
+            finished.set()
+
+    async def create_decoder(*args: str, **kwargs: object) -> Decoder:
+        outputs = tuple(
+            Path(args[index + 2])
+            for index, arg in enumerate(args)
+            if arg == "-frames:v"
+        )
+        return Decoder(outputs)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal elapsed
+        requests.append(request.url.path)
+        assert len(requests) <= 2
+        if request.url.path == _SEARCH:
+            return _search_response(_match(_URI))
+        assert request.url.path == _DOWNLOAD
+        elapsed = download_seconds
+        return httpx.Response(200, content=recording)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_decoder)
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        archive = HikvisionArchive(http, "stub-ffmpeg")
+        work = asyncio.create_task(archive.collage(_OPENING, track_id=301))
+        try:
+            await asyncio.wait_for(decoding.wait(), download_seconds + 2)
+            elapsed += decoder_seconds
+            await asyncio.sleep(0.001)
+            if failure is None:
+                finished.set()
+            result = await asyncio.wait_for(work, 3)
+        finally:
+            if not work.done():
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+
+    if failure is None:
+        assert isinstance(result, ArchiveCollage)
+        assert result.times == tuple(
+            _OPENING + timedelta(seconds=offset) for offset in (-1, 1, 6)
+        )
+    else:
+        assert result == ArchiveFailure("decode", failure, retryable=False)
+    assert requests == [_SEARCH, _DOWNLOAD]
+
+
+@pytest.mark.asyncio
 async def test_archive_waits_for_decoder_exit_when_cancelled_during_timeout_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -446,7 +547,7 @@ async def test_archive_waits_for_decoder_exit_when_cancelled_during_timeout_clea
         work = asyncio.create_task(archive.collage(_OPENING, track_id=301))
         try:
             await asyncio.wait_for(waiting.wait(), 2)
-            elapsed = 9
+            elapsed = 25
             await asyncio.wait_for(killed.wait(), 2)
             with clips[0].open("rb"):
                 for _ in range(2):

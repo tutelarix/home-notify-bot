@@ -508,7 +508,10 @@ is incomplete or an overlapping recording cannot be verified. It attaches
 confirmed frames in chronological order as one image
 and lists their times in the updated caption. For a retryable acquisition
 failure, the bot waits 30 seconds and tries the archive once more for the same
-event. Each download is capped at 96 MiB. If a recording needed to verify a
+event. Each FFmpeg process can run for up to 24 seconds within the archive
+budget. If a deadline expires during FFmpeg processing, the bot logs the cause
+and keeps the text alert without downloading the recording again for that event.
+Each download is capped at 96 MiB. If a recording needed to verify a
 target frame exceeds that limit, the bot keeps the text and logs the size
 failure without retrying. The original message stays as text until the collage
 is attached.
@@ -577,6 +580,14 @@ Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-se
   only. The diagnostic fix is deferred because alert delivery and frame
   verification still behave as expected. See
   [archive frame lookup](../app/hikvision/hikvision_archive.py).
+- **Overlapping deadlines during FFmpeg shutdown.** After a 24-second FFmpeg
+  timeout, the bot stops the process and waits for it to exit. If the 60-second
+  archive deadline expires during that wait, the log can report
+  `archive deadline during FFmpeg` instead of `FFmpeg timeout`. In both cases,
+  archive acquisition ends for the event and the alert stays text only. This
+  diagnostic limitation is accepted because both messages identify FFmpeg
+  processing as the point of failure. See
+  [archive deadline handling](../app/hikvision/hikvision_archive.py#L251).
 
 ### Manual Hikvision acceptance
 
