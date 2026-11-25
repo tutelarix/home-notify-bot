@@ -4,7 +4,7 @@ Read camera wall time from the tested Hikvision program-stream format.
 
 import re
 from bisect import bisect_left, bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from itertools import pairwise
 
@@ -31,6 +31,7 @@ class VideoFrameWindow:
     start: int
     preferred: int
     end: int
+    seekable: bool = field(default=False, compare=False, repr=False)
 
 
 class AmbiguousFrameTime(ValueError):
@@ -54,12 +55,18 @@ def frame_windows(
     :raises AmbiguousFrameTime: If a requested second may have repeated.
     """
     timelines = _clock_timelines(recording)
+    # Absolute input seeks require a single timeline without a PTS wrap.
+    seekable = (
+        len(timelines) == 1
+        and next(reversed(timelines[0][1].values())) < VIDEO_PTS_MODULUS
+    )
     windows = []
     for target in targets:
         timeline = _find_timeline(target, timelines)
-        windows.append(
-            _frame_window(target, *timeline) if timeline is not None else None
-        )
+        window = _frame_window(target, *timeline) if timeline is not None else None
+        if seekable and window is not None and window.start < window.end:
+            window = replace(window, seekable=True)
+        windows.append(window)
     return tuple(windows)
 
 

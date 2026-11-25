@@ -519,9 +519,13 @@ is incomplete or an overlapping recording cannot be verified. It attaches
 confirmed frames in chronological order as one image
 and lists their times in the updated caption. For a retryable acquisition
 failure, the bot waits 30 seconds and tries the archive once more for the same
-event. Each FFmpeg process can run for up to 24 seconds within the archive
-budget. If a deadline expires during FFmpeg processing, the bot logs the cause
-and keeps the text alert without downloading the recording again for that event.
+event. For suitable recordings, FFmpeg seeks shortly before each confirmed
+frame window and extracts the frames in parallel. If a seek cannot supply a
+confirmed frame, the bot decodes the downloaded clip from the beginning.
+Two collage jobs share a limit of four FFmpeg processes. Each process can run
+for up to 24 seconds within the archive budget. If a deadline expires during
+FFmpeg processing, the bot logs the cause and keeps the text alert without
+downloading the recording again for that event.
 Each download is capped at 96 MiB. If a recording needed to verify a
 target frame exceeds that limit, the bot keeps the text and logs the size
 failure without retrying. The original message stays as text until the collage
@@ -530,6 +534,16 @@ Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-se
 
 ### Known Hikvision limitations
 
+- **Archive clock shifts.** The clock visible in the recording can shift
+  by about half a second while video timestamps advance normally. In the
+  [55-episode replay](hikvision-performance.md#implementation-replay), one
+  alert stayed text-only because the time of one frame could not be confirmed.
+  The bot requires
+  [verified times for all three frames](../app/hikvision/hikvision_timing.py).
+  On 2026-11-25, unauthenticated HTTP `Date` values from the recorder and two
+  cameras agreed in two series about five minutes apart and were about 1–2
+  seconds behind the Mac's local clock. Direct `Device Time` readings and the
+  source of the archive shifts remain unverified.
 - **Case-sensitive IPv6 interface names.** The recorder address validator
   lowercases the interface name after `%` in a scoped IPv6 address. A connection
   can fail if the local interface name contains uppercase letters. The fix is
@@ -598,7 +612,7 @@ Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-se
   archive acquisition ends for the event and the alert stays text only. This
   diagnostic limitation is accepted because both messages identify FFmpeg
   processing as the point of failure. See
-  [archive deadline handling](../app/hikvision/hikvision_archive.py#L311).
+  [archive deadline handling](../app/hikvision/hikvision_archive.py#L334).
 
 ### Manual Hikvision acceptance
 

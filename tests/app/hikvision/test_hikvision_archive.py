@@ -568,6 +568,240 @@ async def test_archive_waits_for_decoder_exit_when_cancelled_during_timeout_clea
     assert not clips[0].parent.exists()
 
 
+@pytest.fixture
+def seekable_recording() -> bytes:
+    # Stamp the three target seconds at +3, +5 and +10 after the clip starts.
+    packets = bytes.fromhex(
+        "000001e000108080052100010001"
+        "000001e000108080052100113d61"
+        "000001e0001080800521001bbba1"
+        "000001e000108080052100377741"
+    )
+    return _stamp_camera_clock(
+        packets, _OPENING.replace(tzinfo=None) - timedelta(seconds=4)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seek_failure", [None, "exit", "start"])
+async def test_archive_seeks_in_parallel_and_reuses_clip_for_fallback(
+    monkeypatch: pytest.MonkeyPatch, seekable_recording: bytes, seek_failure: str | None
+) -> None:
+    requests: list[str] = []
+    sought: list[Path] = []
+    all_seeks_started = asyncio.Event()
+    reference_passes = 0
+    jpeg = b"\xff\xd8verified-jpeg\xff\xd9"
+
+    class Decoder:
+        def __init__(self, args: tuple[str, ...]) -> None:
+            self._args = args
+            self.returncode: int | None = None
+
+        async def wait(self) -> int:
+            nonlocal reference_passes
+            outputs = tuple(
+                Path(self._args[index + 2])
+                for index, arg in enumerate(self._args)
+                if arg == "-frames:v"
+            )
+            if "-ss" in self._args:
+                assert len(outputs) == 1
+                await asyncio.wait_for(all_seeks_started.wait(), 2)
+                if seek_failure == "exit" and outputs[0].name.endswith("-1.jpg"):
+                    # A decoder can leave a usable-looking file before failing.
+                    outputs[0].write_bytes(b"\xff\xd8unverified-jpeg\xff\xd9")
+                    self.returncode = 1
+                    return self.returncode
+            elif len(outputs) == 3:
+                reference_passes += 1
+                assert all(not path.exists() for path in outputs)
+            else:
+                assert outputs[0].name == "collage.jpg"
+                inputs = [
+                    Path(self._args[index + 1]).read_bytes()
+                    for index, arg in enumerate(self._args)
+                    if arg == "-i"
+                ]
+                assert inputs == [jpeg] * 3
+            for path in outputs:
+                path.write_bytes(jpeg)
+            self.returncode = 0
+            return self.returncode
+
+        def kill(self) -> None:
+            self.returncode = -1
+
+    async def create_decoder(*args: str, **kwargs: object) -> Decoder:
+        if "-ss" in args:
+            output = Path(args[-1])
+            sought.append(output)
+            assert args[args.index("-threads") + 1] == "1"
+            if len(sought) == 3:
+                all_seeks_started.set()
+            if seek_failure == "start" and output.name.endswith("-1.jpg"):
+                raise OSError("Stub process start failed")
+        return Decoder(args)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path == _SEARCH:
+            return _search_response(_match(_URI))
+        assert request.url.path == _DOWNLOAD
+        return httpx.Response(200, content=seekable_recording)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_decoder)
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await HikvisionArchive(http, "stub-ffmpeg").collage(
+            _OPENING, track_id=301
+        )
+
+    assert len(set(sought)) == 3
+    assert reference_passes == int(seek_failure is not None)
+    assert isinstance(result, ArchiveCollage)
+    assert result.times == tuple(
+        _OPENING + timedelta(seconds=offset) for offset in (-1, 1, 6)
+    )
+    assert requests == [_SEARCH, _DOWNLOAD]
+
+
+@pytest.mark.asyncio
+async def test_archive_shares_four_process_slots_and_drains_cancelled_starts(
+    monkeypatch: pytest.MonkeyPatch, seekable_recording: bytes
+) -> None:
+    clip_paths: list[Path] = []
+    starting = asyncio.Event()
+    allow_start = asyncio.Event()
+    killed: list[Path] = []
+    finished = asyncio.Event()
+
+    class Decoder:
+        def __init__(self, path: Path) -> None:
+            self._path = path
+
+        @property
+        def returncode(self) -> int | None:
+            return -1 if finished.is_set() else None
+
+        async def wait(self) -> int:
+            await finished.wait()
+            return -1
+
+        def kill(self) -> None:
+            killed.append(self._path)
+
+    async def create_decoder(*args: str, **kwargs: object) -> Decoder:
+        clip = Path(args[args.index("-i") + 1])
+        clip_paths.append(clip)
+        if len(clip_paths) == 4:
+            starting.set()
+        await allow_start.wait()
+        return Decoder(clip)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _SEARCH:
+            return _search_response(_match(_URI))
+        return httpx.Response(200, content=seekable_recording)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_decoder)
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        archive = HikvisionArchive(http, "stub-ffmpeg")
+        jobs = [
+            asyncio.create_task(archive.collage(_OPENING, track_id=301))
+            for _ in range(2)
+        ]
+        try:
+            await asyncio.wait_for(starting.wait(), 2)
+            await asyncio.sleep(0)
+            assert len(clip_paths) == 4
+            assert len(set(clip_paths)) == 2
+            for job in jobs:
+                job.cancel()
+            await asyncio.sleep(0)
+            assert all(not job.done() for job in jobs)
+            assert all(clip.exists() for clip in clip_paths)
+            allow_start.set()
+            async with asyncio.timeout(2):
+                while len(killed) < 4:
+                    await asyncio.sleep(0)
+            assert all(clip.exists() for clip in clip_paths)
+        finally:
+            for job in jobs:
+                job.cancel()
+            allow_start.set()
+            finished.set()
+            await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), 2)
+
+    assert all(job.cancelled() for job in jobs)
+    assert all(not clip.parent.exists() for clip in clip_paths)
+
+
+@pytest.mark.asyncio
+async def test_archive_discards_queued_seeks_after_decoder_timeout(
+    monkeypatch: pytest.MonkeyPatch, seekable_recording: bytes
+) -> None:
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    started = 0
+    waiting = 0
+    ready = asyncio.Event()
+
+    class Decoder:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self._stopped = asyncio.Event()
+
+        async def wait(self) -> int:
+            nonlocal waiting
+            waiting += 1
+            if waiting == 4:
+                ready.set()
+            await self._stopped.wait()
+            return -1
+
+        def kill(self) -> None:
+            self.returncode = -1
+            self._stopped.set()
+
+    async def create_decoder(*args: str, **kwargs: object) -> Decoder:
+        nonlocal started
+        started += 1
+        return Decoder()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _SEARCH:
+            return _search_response(_match(_URI))
+        assert request.url.path == _DOWNLOAD
+        return httpx.Response(200, content=seekable_recording)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_decoder)
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        archive = HikvisionArchive(http, "stub-ffmpeg")
+        jobs = [
+            asyncio.create_task(archive.collage(_OPENING, track_id=301))
+            for _ in range(2)
+        ]
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            elapsed = 25
+            result = await asyncio.wait_for(asyncio.gather(*jobs), 2)
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+
+    assert started == 4
+    assert result == [ArchiveFailure("decode", "FFmpeg timeout", retryable=False)] * 2
+
+
 async def _make_color_clip(ffmpeg: str, clip: Path) -> None:
     await asyncio.to_thread(
         subprocess.run,

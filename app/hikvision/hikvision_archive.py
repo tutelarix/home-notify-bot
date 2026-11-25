@@ -36,6 +36,8 @@ _XML_HEADERS = {"Content-Type": "application/xml"}
 _ARCHIVE_BUDGET_SECONDS = 60
 _ARCHIVE_ACCESS_DENIED = {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}
 _DECODER_BUDGET_SECONDS = 24
+_MAX_FFMPEG_PROCESSES = 4
+_SEEK_LEAD_SECONDS = 2
 _RECHECK_SECONDS = 2
 _FRAME_OFFSETS_SECONDS = (-1, 1, 6)
 _SEARCH_BEFORE_SECONDS = 3
@@ -165,6 +167,27 @@ class _Frame:
     window: VideoFrameWindow
 
 
+class _FFmpeg:
+    def __init__(self, executable: str) -> None:
+        self._executable = executable
+        self._slots = asyncio.Semaphore(_MAX_FFMPEG_PROCESSES)
+
+    async def run(
+        self, *args: str, seek_timed_out: asyncio.Event | None = None
+    ) -> bool:
+        """
+        Run FFmpeg within the archive's shared process limit.
+
+        :param args: FFmpeg arguments.
+        :param seek_timed_out: Shared timeout signal for a group of short seeks.
+        :return: Whether FFmpeg exited successfully.
+        """
+        async with self._slots:
+            return await _run_ffmpeg(
+                self._executable, *args, seek_timed_out=seek_timed_out
+            )
+
+
 class HikvisionArchive:
     """
     Fetch clips via the authenticated ISAPI session and decode them locally.
@@ -178,7 +201,7 @@ class HikvisionArchive:
         recorder_zone: tzinfo | None = None,
     ) -> None:
         self._http = http
-        self._ffmpeg = ffmpeg
+        self._ffmpeg = _FFmpeg(ffmpeg)
         self._recorder_zone = recorder_zone
         self._slots = asyncio.Semaphore(2)
 
@@ -471,7 +494,10 @@ class HikvisionArchive:
                 progress.ffmpeg_running = True
                 with progress.measure("ffmpeg"):
                     decoded = await _extract_frames(
-                        self._ffmpeg, clip, tuple(candidates.values())
+                        self._ffmpeg,
+                        clip,
+                        tuple(candidates.values()),
+                        allow_seek=not overlap,
                     )
                 progress.ffmpeg_running = False
                 failure = ArchiveFailure(
@@ -642,7 +668,25 @@ async def _wait_for_file_user[T](work: asyncio.Future[T]) -> T:
         raise
 
 
-async def _extract_frames(ffmpeg: str, clip: Path, frames: tuple[_Frame, ...]) -> bool:
+async def _extract_frames(
+    ffmpeg: _FFmpeg, clip: Path, frames: tuple[_Frame, ...], *, allow_seek: bool
+) -> bool:
+    if (
+        allow_seek
+        and len(frames) == len(_FRAME_OFFSETS_SECONDS)
+        and all(
+            frame.window.seekable
+            and frame.window.start > _SEEK_LEAD_SECONDS * VIDEO_CLOCK_TICKS_PER_SECOND
+            for frame in frames
+        )
+    ):
+        if await _seek_frames(ffmpeg, clip, frames):
+            return True
+        # An unsuccessful seek may still have written an output. The full
+        # decode and its earlier-frame fallback must only see their own files.
+        for frame in frames:
+            frame.path.unlink(missing_ok=True)
+
     decoded = await _decode_frames(ffmpeg, clip, frames, earlier=False)
     fallback = tuple(
         frame
@@ -656,12 +700,55 @@ async def _extract_frames(ffmpeg: str, clip: Path, frames: tuple[_Frame, ...]) -
     return decoded
 
 
+async def _seek_frames(ffmpeg: _FFmpeg, clip: Path, frames: tuple[_Frame, ...]) -> bool:
+    timed_out = asyncio.Event()
+
+    async def seek(frame: _Frame) -> bool:
+        seek_at = frame.window.start / VIDEO_CLOCK_TICKS_PER_SECOND - _SEEK_LEAD_SECONDS
+        return await _decode_frames(
+            ffmpeg,
+            clip,
+            (frame,),
+            earlier=False,
+            seek_at=seek_at,
+            seek_timed_out=timed_out,
+        )
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            seeks = tuple(group.create_task(seek(frame)) for frame in frames)
+    except ExceptionGroup as errors:
+        if not all(
+            isinstance(error, (_FFmpegTimeout, OSError)) for error in errors.exceptions
+        ):
+            raise
+        if timed_out.is_set():
+            raise _FFmpegTimeout from None
+        raise errors.exceptions[0] from None
+    return all(task.result() for task in seeks) and all(
+        _read_jpeg(frame.path) is not None for frame in frames
+    )
+
+
 async def _decode_frames(
-    ffmpeg: str, clip: Path, frames: tuple[_Frame, ...], *, earlier: bool
+    ffmpeg: _FFmpeg,
+    clip: Path,
+    frames: tuple[_Frame, ...],
+    *,
+    earlier: bool,
+    seek_at: float | None = None,
+    seek_timed_out: asyncio.Event | None = None,
 ) -> bool:
     names = "".join(f"[source{index}]" for index in range(len(frames)))
     split = f",split={len(frames)}" if len(frames) > 1 else ""
-    filters = [f"[0:v:0]settb=1/{VIDEO_CLOCK_TICKS_PER_SECOND}{split}{names}"]
+    bound = ""
+    if seek_at is not None:
+        # A missed seek must stop at the end of this window, not the clip.
+        bound = (
+            f",setpts=mod(PTS+{VIDEO_PTS_MODULUS}\\,{VIDEO_PTS_MODULUS})"
+            f",trim=end_pts={frames[0].window.end}"
+        )
+    filters = [f"[0:v:0]settb=1/{VIDEO_CLOCK_TICKS_PER_SECOND}{bound}{split}{names}"]
     outputs: list[str] = []
     for index, frame in enumerate(frames):
         # Both ends use the recorder clock. Compare them modulo the MPEG
@@ -674,29 +761,49 @@ async def _decode_frames(
         )
         window = (end - start) % VIDEO_PTS_MODULUS
         delta = f"mod(pts-{start}+{VIDEO_PTS_MODULUS},{VIDEO_PTS_MODULUS})"
+        within_window = f"lt({delta},{window})"
+        if seek_at is not None:
+            # Require the first decoded frame to precede the entire window.
+            lead = f"mod({selection.start}-start_pts+{VIDEO_PTS_MODULUS},{VIDEO_PTS_MODULUS})"
+            within_window += f"*between({lead},1,{VIDEO_PTS_MODULUS // 2})"
         reverse = "reverse," if earlier else ""
         filters.append(
-            f"[source{index}]select='lt({delta},{window})',"
+            f"[source{index}]select='{within_window}',"
             f"{reverse}select=not(n),setpts=PTS-STARTPTS,scale=800:-2,format=yuvj420p[frame{index}]"
         )
         outputs.extend(("-map", f"[frame{index}]", "-frames:v", "1", str(frame.path)))
-    return await _run_ffmpeg(
-        ffmpeg,
+    seek = (
+        (
+            "-xerror",
+            "-seek_timestamp",
+            "1",
+            "-ss",
+            f"{seek_at:.6f}",
+            "-noaccurate_seek",
+            "-threads",
+            "1",
+        )
+        if seek_at is not None
+        else ()
+    )
+    return await ffmpeg.run(
         "-copyts",
         "-protocol_whitelist",
         "file,pipe",
         "-f",
         "mpeg",
+        *seek,
         "-i",
         str(clip),
         "-filter_complex",
         ";".join(filters),
         *outputs,
+        seek_timed_out=seek_timed_out,
     )
 
 
 async def _render_collage(
-    ffmpeg: str, frames: tuple[Path, ...], directory: Path
+    ffmpeg: _FFmpeg, frames: tuple[Path, ...], directory: Path
 ) -> bytes | None:
     output = directory / "collage.jpg"
     inputs = [
@@ -712,8 +819,7 @@ async def _render_collage(
         )
     ]
     joined = "".join(f"[{index}:v:0]" for index in range(len(frames)))
-    if await _run_ffmpeg(
-        ffmpeg,
+    if await ffmpeg.run(
         *inputs,
         "-filter_complex",
         f"{joined}vstack=inputs={len(frames)}[collage]",
@@ -727,33 +833,69 @@ async def _render_collage(
     return None
 
 
-async def _run_ffmpeg(ffmpeg: str, *args: str) -> bool:
-    process = await asyncio.create_subprocess_exec(
-        ffmpeg,
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        *args,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-        env={
-            key: os.environ[key]
-            for key in ("PATH", "SystemRoot", "WINDIR")
-            if key in os.environ
-        },
+async def _run_ffmpeg(
+    ffmpeg: str, *args: str, seek_timed_out: asyncio.Event | None = None
+) -> bool:
+    started = asyncio.create_task(
+        _start_ffmpeg(ffmpeg, *args, seek_timed_out=seek_timed_out)
     )
+    process = None
     try:
+        process = await asyncio.shield(started)
+        if process is None:
+            return False
         async with asyncio.timeout(_DECODER_BUDGET_SECONDS):
             return await process.wait() == 0
     except TimeoutError:
+        if seek_timed_out is not None:
+            # Stop queued siblings even while the timed-out process is exiting.
+            seek_timed_out.set()
         raise _FFmpegTimeout from None
     finally:
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-            await _wait_for_file_user(asyncio.create_task(process.wait()))
+        if process is None or process.returncode is None:
+            await _wait_for_file_user(asyncio.create_task(_stop_ffmpeg(started)))
+
+
+async def _start_ffmpeg(
+    ffmpeg: str, *args: str, seek_timed_out: asyncio.Event | None
+) -> asyncio.subprocess.Process | None:
+    if seek_timed_out is not None and seek_timed_out.is_set():
+        return None
+    try:
+        return await asyncio.create_subprocess_exec(
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            *args,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env={
+                key: os.environ[key]
+                for key in ("PATH", "SystemRoot", "WINDIR")
+                if key in os.environ
+            },
+        )
+    except OSError, NotImplementedError:
+        if seek_timed_out is None:
+            raise
+        return None
+
+
+async def _stop_ffmpeg(
+    started: asyncio.Task[asyncio.subprocess.Process | None],
+) -> None:
+    # The OS can start the process even if the archive was already cancelled.
+    try:
+        process = await started
+    except OSError, NotImplementedError:
+        return
+    if process is not None and process.returncode is None:
+        with suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
 
 
 def _read_jpeg(path: Path) -> bytes | None:
