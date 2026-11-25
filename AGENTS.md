@@ -222,6 +222,9 @@ when editing it, and the path to keep in the reset confirmation. On repeat
 starts, report only whether YASNO history is configured.
 
 Keep credentials and real user IDs out of source, documentation, and tests.
+Keep private information out of source code, release titles, and release
+descriptions. Use generic labels or fictional values in place of real camera
+names, personal details, local network addresses, and private file paths.
 Local `.env` variants, `.venv`, logs, caches, and build outputs are ignored;
 `.env.example` remains eligible for tracking.
 
