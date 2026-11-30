@@ -2,6 +2,7 @@
 Read and validate application configuration.
 """
 
+import logging
 import os
 import re
 from collections.abc import Mapping
@@ -13,6 +14,52 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _YASNO_SOURCE_TIME_ZONE = "Europe/Kyiv"
 _DEFAULT_TIME_ZONE = _YASNO_SOURCE_TIME_ZONE
+HIKVISION_RECORDING_LINKS_FILENAME = "hikvision-recording-links.sqlite"
+HIKVISION_RECORDING_SIDECAR_SUFFIXES = ("-journal", "-shm", "-wal")
+
+
+def sqlite_file_uri(path: Path) -> str:
+    """
+    Convert an absolute path to a file URI for SQLite.
+
+    :param path: Absolute path to the database.
+    :return: SQLite file URI with an empty authority, also for UNC paths.
+    """
+    uri = path.as_uri()
+    if not uri.startswith("file:///"):
+        return f"file:////{uri.removeprefix('file://')}"
+    return uri
+
+
+def recording_links_conflict(directory: Path, history_path: Path) -> bool:
+    """
+    Check whether the private recording store could overwrite YASNO history.
+
+    :param directory: Private directory for the recording link store.
+    :param history_path: Configured YASNO history path.
+    :return: Whether the path is reserved or cannot be checked safely.
+    """
+    try:
+        target = history_path.resolve()
+        directory = directory.resolve()
+        for suffix in ("", *HIKVISION_RECORDING_SIDECAR_SUFFIXES):
+            reserved = directory / f"{HIKVISION_RECORDING_LINKS_FILENAME}{suffix}"
+            if target == reserved.resolve() or _is_same_file(target, reserved):
+                return True
+            if target.name.casefold() == reserved.name.casefold() and (
+                target.parent == directory or _is_same_file(target.parent, directory)
+            ):
+                return True
+    except (OSError, RuntimeError, ValueError):
+        return True
+    return False
+
+
+def _is_same_file(left: Path, right: Path) -> bool:
+    try:
+        return left.samefile(right)
+    except FileNotFoundError:
+        return False
 
 
 def _default_time_zone() -> ZoneInfo:
@@ -56,6 +103,8 @@ _MAX_HOSTNAME_LENGTH = 253
 _IPV4_LIKE = re.compile(r"[0-9]+(?:\.[0-9]+){3}")
 _HOST_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 _IPV6_SCOPE = re.compile(r"[a-zA-Z0-9_.-]+")
+_EMAIL_LOCAL_PART = re.compile(r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*")
+_GMAIL_DOMAIN = "gmail.com"
 
 
 def _is_host(host: str) -> bool:
@@ -171,15 +220,19 @@ class HikvisionConfig:
 
     recorder: HikvisionRecorder = field(repr=False)
     password: str = field(repr=False)
+    viewer_emails: tuple[str, ...] = field(default=(), repr=False)
+    viewer_data_directory: Path | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """
-        Validate that the password can be passed to the client.
+        Validate the password and optional remote viewer list.
 
-        :raises ConfigError: If the password is missing or contains a NUL.
+        :raises ConfigError: If the password or viewer list is invalid.
         """
         if not self.password or "\0" in self.password:
             raise ConfigError("HIKVISION_PASSWORD: a non-empty password is required.")
+        if self.viewer_emails != parse_hikvision_viewers(",".join(self.viewer_emails)):
+            raise ConfigError("Use the exact Gmail addresses for remote viewing.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +288,30 @@ def parse_telegram_user_ids(raw_ids: str) -> tuple[int, ...]:
     if len(set(ids)) != len(ids):
         raise ConfigError("ALLOWED_TELEGRAM_USER_IDS: IDs must be different.")
     return tuple(ids)
+
+
+def parse_hikvision_viewers(raw_emails: str) -> tuple[str, ...]:
+    """
+    Parse exact Gmail addresses, or an empty list to disable remote viewing.
+
+    :param raw_emails: Comma-separated account email addresses.
+    :return: Distinct email addresses in the supplied order.
+    :raises ConfigError: If an address is invalid or repeated.
+    """
+    if not raw_emails.strip():
+        return ()
+    emails = tuple(email.strip() for email in raw_emails.split(","))
+    for email in emails:
+        local, _, domain = email.partition("@")
+        if (
+            not _EMAIL_LOCAL_PART.fullmatch(local)
+            or len(local) > 64
+            or domain != _GMAIL_DOMAIN
+        ):
+            raise ConfigError("Enter @gmail.com addresses separated by commas.")
+    if len(set(emails)) != len(emails):
+        raise ConfigError("Enter each Gmail address only once.")
+    return emails
 
 
 def load_config(environ: Mapping[str, str] | None = None) -> Config:
@@ -299,4 +376,22 @@ def _load_hikvision(env: Mapping[str, str]) -> HikvisionConfig | None:
     password = env.get("HIKVISION_PASSWORD", "")
     if not (address or username or password):
         return None
-    return HikvisionConfig(HikvisionRecorder(address, username), password)
+    try:
+        viewers = parse_hikvision_viewers(env.get("HIKVISION_VIEWER_EMAILS", ""))
+    except ConfigError:
+        logging.getLogger("home_notify_bot").warning(
+            "Hikvision remote viewing is disabled because the viewer list is invalid."
+        )
+        viewers = ()
+    raw_viewer_directory = env.get("HIKVISION_VIEWER_DATA_DIRECTORY", "")
+    directory = Path(raw_viewer_directory) if raw_viewer_directory else None
+    if directory is not None and (
+        not directory.is_absolute() or "\0" in raw_viewer_directory
+    ):
+        logging.getLogger("home_notify_bot").warning(
+            "Hikvision event recording data directory is invalid."
+        )
+        directory = None
+    return HikvisionConfig(
+        HikvisionRecorder(address, username), password, viewers, directory
+    )

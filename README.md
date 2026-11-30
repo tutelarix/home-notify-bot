@@ -16,6 +16,8 @@ The application runs a private long-polling Telegram bot:
   high grid import or battery discharge, and completion of a battery charging cycle.
 - Hikvision sends local intrusion and line-crossing alerts. For the tested Hall
   camera, it can add three archive frames as one collage to the original message.
+  The optional [remote viewing test page](docs/deployment.md#hikvision-remote-viewing-test-page)
+  and event recordings from alerts are protected by a Gmail account allowlist.
 - `/test` sends a notification per configured recipient and reports API-confirmed and unconfirmed counts.
 - Outbound messages retry transient failures, with at most three attempts and a 30-second budget per recipient. Duplicates remain possible.
 - Access requires an allowed sender in their own private chat.

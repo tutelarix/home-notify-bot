@@ -159,6 +159,9 @@ to discard the change.
   Choose **Edit Hikvision connection** to change the address or username for an
   existing recorder. Enter keeps the current value for that field. A changed
   connection requires a password entered through the hidden prompt before saving.
+  Choose **Edit or disable Hikvision remote viewing** to replace the private
+  Gmail viewer list. Leave the list empty and confirm with `y` to disable it.
+  Stop the bot and select **Start** to apply an edited list.
 - **YASNO notification history**: Edit its absolute file path. Enter keeps the
   current path. The launcher checks that the location is writable and that an
   existing SQLite database uses a compatible history schema and can reserve
@@ -225,6 +228,75 @@ used to launch the bot:
 With FFmpeg unavailable, the camera integration still sends text alerts.
 See [Hikvision recorder alerts](usage.md#hikvision-recorder-alerts) for the
 supported photo setup and acceptance checks.
+
+#### Hikvision remote viewing test page
+
+The optional viewer serves a protected access confirmation page and provides
+event recordings through the **Event recording** button in camera alerts.
+Install the native ngrok agent for [macOS](https://ngrok.com/download/macos),
+[Windows](https://ngrok.com/download/windows), or [Linux](https://ngrok.com/download/linux).
+Configure its authtoken using the ngrok instructions under the same OS account
+that runs the bot. Check `ngrok version` and `ngrok config check` in its terminal.
+On Windows, reopen PowerShell after changing `PATH`. On Ubuntu, a launcher that
+runs under a different account needs that account's own ngrok configuration and
+access to its Secret Service session for the saved recorder password.
+
+During first Hikvision setup, answer `y` at **Enable Hikvision remote viewing?**
+and enter the exact permitted `@gmail.com` addresses at the hidden prompt. On an
+existing installation use **Settings → Edit or disable Hikvision remote viewing**.
+The list lives in the private deployment settings. The bot reuses the existing
+ngrok configuration and stores no ngrok token of its own.
+Use the primary address shown by Google at sign-in. Viewer access is scoped to
+Gmail identities because Google is authoritative for those addresses.
+
+Select **Start** and wait for `Hikvision remote viewing test page is ready.`
+Open the account's assigned HTTPS domain from the ngrok dashboard. The viewer
+uses an outbound tunnel and binds only to loopback on the host. The viewer
+retries after a startup timeout or a lost connection. Access resumes when the
+protected HTTPS endpoint is ready again. If configuration or policy prevents
+the first connection, check the warning and restart after correcting the issue.
+If the warning includes an `ERR_NGROK_` code, look it up in the
+[ngrok error reference](https://ngrok.com/docs/errors/).
+The bot continues sending recorder alerts while remote viewing is unavailable.
+
+On the test page, sign in with each permitted account in a separate browser
+session. Open the same URL without a session and with an unlisted account first.
+The anonymous request should ask for sign-in, the unlisted account should be
+denied, and both permitted accounts should see the confirmation page. Remove
+one address, restart the bot, and reload in the removed account's existing
+session. It should be denied. Ctrl+C should stop the agent and close the page's
+endpoint. These are live acceptance checks in addition to the offline tests.
+
+Event recordings require a numbered FFmpeg release build (9.0.2 or newer) with
+`libx264`.
+Check `ffmpeg -version` in the terminal used to run the bot. On
+Ubuntu 22.04 and 24.04, install a supported build from the
+[FFmpeg download page](https://ffmpeg.org/download.html) and put its directory
+before the system FFmpeg on `PATH`.
+If FFmpeg does not meet the recording requirement, the bot logs the reason and
+continues sending camera alerts without recording buttons. Collages remain
+available with older builds that can decode the archive.
+
+The launcher stores link metadata in `hikvision-recording-links.sqlite` next to
+`settings.json`. Links remain available for 24 hours after the alert, including
+after a restart on the same ngrok domain. Clip files are not retained in that
+database. The bot continues to send camera alerts if the saved YASNO history
+path conflicts with the link database. Protection applies even while YASNO is
+disabled. Stop the bot before moving the history. Move the database and any
+matching `-journal`, `-wal`, or `-shm` files together to a private directory,
+keeping their filenames. Select the moved database as the new history path.
+SQLite can then recover any interrupted transaction. Changing the setting
+alone can leave a database at a reserved filename.
+
+To check playback, open a real alert on an iPhone over mobile data,
+seek within the clip, then reopen the
+button from the same message after it has received a collage or another
+event. Repeat on each intended host OS.
+
+The HTTPS gateway can read the traffic to apply Google sign-in and access
+rules. In the ngrok account settings, use **Data Retention → Traffic Inspector →
+Full capture → Disabled** to keep request and response bodies out of cloud
+inspection. See [what the gateway can see](https://ngrok.com/docs/gateway/security-dev-productivity/what-data-ngrok-can-see).
 
 ## Update to a newer version
 

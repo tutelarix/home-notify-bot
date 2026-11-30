@@ -12,8 +12,10 @@ from collections.abc import (
     Generator,
 )
 from contextlib import aclosing
+from dataclasses import dataclass
 from email.message import Message
 from functools import partial
+from xml.etree.ElementTree import Element
 
 import httpx
 
@@ -306,6 +308,17 @@ def _check_response(response: httpx.Response) -> None:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class CameraSource:
+    """
+    Describe the available source details for a recorder channel.
+    """
+
+    serial: str | None
+    port: int | None
+    name: str | None = None
+
+
 class HikvisionClient:
     """
     Use the caller's HTTP session to read a single recorder.
@@ -321,6 +334,47 @@ class HikvisionClient:
         :return: Available camera names by recorder channel ID.
         :raises HikvisionError: If the recorder request or XML document is invalid.
         """
+        root = await self._channels()
+        names: dict[int, str] = {}
+        for channel in root.findall("InputProxyChannel"):
+            number = decode_channel_id(channel.findtext("id", ""))
+            name = decode_camera_name(channel.findtext("name", ""))
+            if number is not None and name is not None:
+                names[number] = name
+        return names
+
+    async def camera_sources(self) -> dict[int, CameraSource]:
+        """
+        Read recorder channels and their available camera details.
+
+        :return: Camera inputs by recorder channel.
+        :raises HikvisionError: If the recorder request or XML document is invalid.
+        """
+        root = await self._channels()
+        sources: dict[int, CameraSource] = {}
+        seen: set[int] = set()
+        for channel in root.findall("InputProxyChannel"):
+            number = decode_channel_id(channel.findtext("id", ""))
+            if number is None:
+                continue
+            if number in seen:
+                sources.pop(number, None)
+                continue
+            seen.add(number)
+            serial = channel.findtext(
+                "sourceInputPortDescriptor/serialNumber", ""
+            ).strip()
+            port = decode_channel_id(
+                channel.findtext("sourceInputPortDescriptor/srcInputPort", "")
+            )
+            sources[number] = CameraSource(
+                serial if serial and serial.isprintable() else None,
+                port,
+                decode_camera_name(channel.findtext("name", "")),
+            )
+        return sources
+
+    async def _channels(self) -> Element:
         try:
             async with asyncio.timeout(_REQUEST_TIMEOUT_SECONDS):
                 async with self._http.stream("GET", _CHANNELS_PATH) as response:
@@ -337,13 +391,7 @@ class HikvisionClient:
             raise HikvisionError("Unable to read the recorder channel list.") from None
         if root.tag != "InputProxyChannelList":
             raise HikvisionError("Invalid recorder channel list.")
-        names: dict[int, str] = {}
-        for channel in root.findall("InputProxyChannel"):
-            number = decode_channel_id(channel.findtext("id", ""))
-            name = decode_camera_name(channel.findtext("name", ""))
-            if number is not None and name is not None:
-                names[number] = name
-        return names
+        return root
 
     async def read_events(self) -> AsyncGenerator[CameraEvent]:
         """

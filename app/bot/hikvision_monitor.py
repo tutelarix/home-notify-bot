@@ -5,7 +5,7 @@ Connect recorder events to independent and editable Telegram notifications.
 import asyncio
 import logging
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import aclosing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -15,7 +15,13 @@ from time import monotonic
 from zoneinfo import ZoneInfo
 
 import httpx
-from telegram import Bot, InputMediaPhoto, Message
+from telegram import (
+    Bot,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
 from telegram.constants import MessageLimit
 
 from app.bot.delivery import DeliveryPolicy, DeliveryResult, DeliveryStatus, deliver
@@ -34,6 +40,7 @@ from app.hikvision.hikvision_client import (
     RecorderTransport,
 )
 from app.hikvision.hikvision_models import CameraEvent
+from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
 _WINDOW_SECONDS = 10
@@ -102,6 +109,16 @@ class _Window:
     slow_collage_logged: bool = False
     named_at: datetime | None = None
     stream_generation: int = 0
+    recording_url: str | None = None
+
+    @property
+    def recording_keyboard(self) -> InlineKeyboardMarkup | None:
+        if self.recording_url is None:
+            return None
+        button = InlineKeyboardButton(
+            translate("hikvision.viewer.recording"), url=self.recording_url
+        )
+        return InlineKeyboardMarkup([[button]])
 
     @property
     def camera_label(self) -> str:
@@ -140,11 +157,15 @@ class HikvisionMonitor:
         *,
         recipient_ids: tuple[int, ...],
         time_zone: ZoneInfo,
+        register_recording: Callable[[CameraEvent], str | None] | None = None,
+        ffmpeg_slots: asyncio.Semaphore | None = None,
     ) -> None:
         self._config = config
         self._bot = bot
         self._recipient_ids = recipient_ids
         self._time_zone = time_zone
+        self._register_recording = register_recording
+        self._ffmpeg_slots = ffmpeg_slots
         self._windows: dict[int, deque[_Window]] = {}
         self._names: dict[int, str] = {}
         self._previous_stream_cameras: dict[int, tuple[str, datetime | None]] = {}
@@ -193,7 +214,10 @@ class HikvisionMonitor:
                 client = HikvisionClient(http)
                 archive = (
                     HikvisionArchive(
-                        archive_http, ffmpeg, recorder_zone=_HALL_RECORDER_ZONE
+                        archive_http,
+                        ffmpeg,
+                        recorder_zone=_HALL_RECORDER_ZONE,
+                        ffmpeg_slots=self._ffmpeg_slots,
                     )
                     if ffmpeg
                     else None
@@ -464,6 +488,10 @@ class HikvisionMonitor:
                 if previous_stream or historical_unnamed
                 else self._stream_generation,
             )
+            if self._register_recording is not None and not (
+                previous_stream or historical_unnamed
+            ):
+                window.recording_url = self._register_recording(event)
             recent.append(window)
         else:
             window.events.append(event)
@@ -612,7 +640,7 @@ class HikvisionMonitor:
                 window.camera_label, window.events[:1], time_zone=self._time_zone
             )
             sent = await self._send_initial(
-                text, chat_id, _log_context(window.events[0])
+                text, chat_id, _log_context(window.events[0]), window.recording_keyboard
             )
             if sent is None or sent.message_id <= 0:
                 recipient.finished = True
@@ -637,6 +665,7 @@ class HikvisionMonitor:
         self, window: _Window, chat_id: int, recipient: _Recipient, message_id: int
     ) -> None:
         context = _log_context(window.events[0])
+        keyboard = window.recording_keyboard
         collage = window.collage
         caption = None
         if (
@@ -661,7 +690,7 @@ class HikvisionMonitor:
                     return
                 caption = None
             elif await self._edit_photo(
-                chat_id, message_id, recipient, collage, caption, context
+                chat_id, message_id, recipient, collage, caption, context, keyboard
             ):
                 return
         text = format_camera_message(
@@ -679,6 +708,7 @@ class HikvisionMonitor:
                 chat_id=chat_id,
                 message_id=message_id,
                 parse_mode="HTML",
+                reply_markup=keyboard,
                 read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
             ),
             policy=_delivery_policy("text edit", context),
@@ -692,7 +722,7 @@ class HikvisionMonitor:
             and caption is not None
         ):
             caption_result = await self._edit_caption(
-                chat_id, message_id, caption, context, pending_photo=recipient
+                chat_id, message_id, caption, context, keyboard, pending_photo=recipient
             )
             if caption_result.status is DeliveryStatus.CONFIRMED:
                 recipient.photo_status = DeliveryStatus.CONFIRMED
@@ -705,9 +735,10 @@ class HikvisionMonitor:
         collage: ArchiveCollage,
         caption: str,
         context: str,
+        keyboard: InlineKeyboardMarkup | None,
     ) -> bool:
         if recipient.photo_status is DeliveryStatus.CONFIRMED:
-            await self._edit_caption(chat_id, message_id, caption, context)
+            await self._edit_caption(chat_id, message_id, caption, context, keyboard)
             return True
 
         async def attempt() -> None:
@@ -721,6 +752,7 @@ class HikvisionMonitor:
                         parse_mode="HTML",
                         filename="hall.jpg",
                     ),
+                    reply_markup=keyboard,
                     read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
                 )
 
@@ -743,6 +775,7 @@ class HikvisionMonitor:
         message_id: int,
         caption: str,
         context: str,
+        keyboard: InlineKeyboardMarkup | None,
         *,
         pending_photo: _Recipient | None = None,
     ) -> DeliveryResult:
@@ -757,13 +790,18 @@ class HikvisionMonitor:
                     message_id=message_id,
                     caption=caption,
                     parse_mode="HTML",
+                    reply_markup=keyboard,
                     read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
                 )
 
         return await deliver(attempt, policy=_delivery_policy("caption edit", context))
 
     async def _send_initial(
-        self, text: str, chat_id: int, context: str
+        self,
+        text: str,
+        chat_id: int,
+        context: str,
+        keyboard: InlineKeyboardMarkup | None,
     ) -> Message | None:
         sent: Message | None = None
 
@@ -773,6 +811,7 @@ class HikvisionMonitor:
                 chat_id=chat_id,
                 text=text,
                 parse_mode="HTML",
+                reply_markup=keyboard,
                 read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
             )
 

@@ -2,6 +2,7 @@
 Test setup and startup through the deployment script's public entry point.
 """
 
+import asyncio
 import getpass
 import importlib.util
 import json
@@ -14,6 +15,8 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from typing import IO, Any
@@ -21,14 +24,24 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.bot.application import build_application
+from app.bot.hikvision_recording import HikvisionRecordings
 from app.bot.yasno_history import History
-from app.core.config import HikvisionRecorder, load_config
+from app.core.config import (
+    HIKVISION_RECORDING_LINKS_FILENAME,
+    Config,
+    HikvisionRecorder,
+    load_config,
+)
 from app.core.deployment_settings import (
     load_hikvision_password,
     load_settings,
     load_token,
     save_hikvision_password,
+    save_settings,
 )
+from app.hikvision.hikvision_client import CameraSource, HikvisionClient
+from app.hikvision.hikvision_models import CameraEvent, EventKind
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts/deploy.py"
 _TOKEN = "123456:FICTIONAL_DEPLOY_TOKEN"
@@ -295,6 +308,7 @@ def test_first_setup_prompts_in_order(
             "",
             "http://recorder.example.invalid",
             "fictional-operator",
+            "",
             *([str(history_path)] if yasno_enabled else []),
         ]
     )
@@ -317,16 +331,17 @@ def test_first_setup_prompts_in_order(
         assert calls[5][1] == "House number: "
     deye_prompt = 6 if yasno_enabled else 4
     assert calls[deye_prompt][1].startswith("Deye logger IP or hostname")
-    assert calls[deye_prompt + 1 : deye_prompt + 5] == [
+    assert calls[deye_prompt + 1 : deye_prompt + 6] == [
         ("input", "Enable Hikvision? [Y/n]: "),
         ("input", "Hikvision recorder IP, hostname, or HTTP(S) URL: "),
         ("input", "Hikvision recorder username: "),
         ("hidden", "Hikvision recorder password (hidden): "),
+        ("input", "Enable Hikvision remote viewing? [y/N]: "),
     ]
     if yasno_enabled:
         assert calls[-1][1].startswith("Notification history database")
         assert str(directory / "notification-history.sqlite") in calls[-1][1]
-    assert len(calls) == deye_prompt + (6 if yasno_enabled else 5)
+    assert len(calls) == deye_prompt + (7 if yasno_enabled else 6)
     config = load_config(launcher.call_args.kwargs["env"])
     saved = json.loads((directory / "settings.json").read_text(encoding="utf-8"))
     if yasno_enabled:
@@ -753,6 +768,7 @@ def test_first_setup_accepts_an_empty_writable_history_file(
         ("settings.lock", False),
         ("SETTINGS.LOCK", False),
         ("SETTINGS.LOCK", True),
+        (HIKVISION_RECORDING_LINKS_FILENAME, False),
     ],
 )
 def test_first_setup_reserves_launcher_files(
@@ -776,7 +792,7 @@ def test_first_setup_reserves_launcher_files(
     assert module.main() == 1
 
     assert (
-        "Choose a history file separate from the launcher settings and lock files."
+        "Choose a history file separate from the launcher's internal files."
         in caplog.text
     )
     assert str(candidate) not in caplog.text
@@ -906,36 +922,184 @@ def test_edit_history_path_rejects_cyclic_symlink_and_stays_in_menu(
     )
 
 
-def test_start_rejects_a_previously_saved_lock_file_as_history(
+@pytest.mark.parametrize(
+    "filename", ["settings.lock", HIKVISION_RECORDING_LINKS_FILENAME]
+)
+def test_start_preserves_history_except_launcher_lock_file(
     deployment: _Deployment,
     settings_backend: tuple[Path, Mock, Mock],
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    filename: str,
 ) -> None:
     module, _, _, launcher, _ = deployment
     directory, _, _ = settings_backend
     _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
     assert module.main() == 0
-    lock_file = directory / "settings.lock"
-    with History(lock_file) as history:
+    db_path = directory / filename
+    with History(db_path) as history:
         assert history.claim("existing-event", 111111111)
-    contents = lock_file.read_bytes()
+    contents = db_path.read_bytes()
     settings_path = directory / "settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    settings["notification_history_path"] = str(lock_file)
+    settings["notification_history_path"] = str(db_path)
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
     launcher.reset_mock()
     _enter(monkeypatch, "1")
 
-    assert module.main() == 1
+    result = module.main()
+    assert str(db_path) not in caplog.text
+    assert db_path.read_bytes() == contents
+    if filename != "settings.lock":
+        assert result == 0
+        assert launcher.call_args.kwargs["env"]["NOTIFICATION_HISTORY_PATH"] == str(
+            db_path
+        )
+        return
 
+    assert result == 1
     assert (
-        "Choose a history file separate from the launcher settings and lock files."
+        "Choose a history file separate from the launcher's internal files."
         in caplog.text
     )
-    assert str(lock_file) not in caplog.text
-    assert lock_file.read_bytes() == contents
     launcher.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("filename", "interrupted_transaction"),
+    [
+        (HIKVISION_RECORDING_LINKS_FILENAME, False),
+        (HIKVISION_RECORDING_LINKS_FILENAME, True),
+        (f"{HIKVISION_RECORDING_LINKS_FILENAME}-journal", False),
+        (f"{HIKVISION_RECORDING_LINKS_FILENAME}-wal", False),
+        ("custom-history.sqlite", False),
+    ],
+)
+async def test_recording_during_yasno_pause_preserves_saved_history(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    interrupted_transaction: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    _enter(monkeypatch, "1", _IDS, "Fictional Street", "7", "", "")
+    assert module.main() == 0
+    settings = load_settings(directory)
+    assert settings is not None and settings.yasno is not None
+    saved_history = directory / filename
+    saved_history.touch()
+    recorder = HikvisionRecorder("recorder.example.invalid", "fictional-operator")
+    viewers = ("hnb.fixture.first.a9317c08@gmail.com",)
+    save_settings(
+        directory,
+        replace(
+            settings,
+            yasno=replace(settings.yasno, history_path=saved_history),
+            hikvision=recorder,
+            hikvision_enabled=True,
+            hikvision_viewer_emails=viewers,
+        ),
+    )
+    save_hikvision_password(directory, recorder, "fictional-recorder-password")
+
+    _enter(monkeypatch, "2", "3", "n", "y", "0", "1")
+    assert module.main() == 0
+    config = load_config(launcher.call_args.kwargs["env"])
+    assert config.yasno is None
+    assert config.hikvision is not None and config.hikvision.viewer_emails == viewers
+    ready = asyncio.Event()
+
+    async def camera_sources(self: HikvisionClient) -> dict[int, CameraSource]:
+        ready.set()
+        return {2: CameraSource("fixture-device", 1, "Entry")}
+
+    services: list[HikvisionRecordings] = []
+
+    def capture_service(*args: Any, **kwargs: Any) -> HikvisionRecordings:
+        service = HikvisionRecordings(*args, **kwargs)
+        services.append(service)
+        return service
+
+    monkeypatch.setattr(HikvisionClient, "camera_sources", camera_sources)
+    monkeypatch.setattr("app.bot.application.HikvisionRecordings", capture_service)
+
+    async def recording_ffmpeg() -> str:
+        return "fictional-ffmpeg"
+
+    monkeypatch.setattr(
+        "app.bot.hikvision_recording.recording_ffmpeg", recording_ffmpeg
+    )
+
+    async def record_event(runtime: Config) -> bool:
+        services.clear()
+        ready.clear()
+        build_application(runtime)
+        for service in services:
+            await service.start()
+            try:
+                await asyncio.wait_for(ready.wait(), timeout=2)
+                event = CameraEvent(
+                    2,
+                    datetime.now(UTC) + timedelta(seconds=1),
+                    EventKind.INTRUSION,
+                    "Entry",
+                )
+                assert service.register(event) is not None
+            finally:
+                await service.stop()
+        return bool(services)
+
+    recording_enabled = await record_event(config)
+
+    _enter(monkeypatch, "2", "3", "y", "y", "0", "1")
+    assert module.main() == 0
+    resumed = load_config(launcher.call_args.kwargs["env"])
+    assert resumed.yasno is not None and resumed.yasno.history_path == saved_history
+    with History(saved_history) as history:
+        assert history.claim("retained-event", 111111111)
+    assert recording_enabled == (filename == "custom-history.sqlite")
+    if recording_enabled:
+        assert (directory / HIKVISION_RECORDING_LINKS_FILENAME).stat().st_size > 0
+    else:
+        new_history = directory / "new-history.sqlite"
+        _enter(monkeypatch, "2", "7", str(new_history), "y", "0", "1")
+        assert module.main() == 0
+        relocated = load_config(launcher.call_args.kwargs["env"])
+        assert (
+            relocated.yasno is not None and relocated.yasno.history_path == new_history
+        )
+        original_paths = [saved_history]
+        if interrupted_transaction:
+            process = multiprocessing.get_context("spawn").Process(
+                target=_interrupt_history_write, args=(saved_history,)
+            )
+            process.start()
+            try:
+                process.join(timeout=10)
+                assert process.exitcode == 0
+            finally:
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=5)
+                process.close()
+            original_paths.append(
+                saved_history.with_name(saved_history.name + "-journal")
+            )
+        original_contents = [path.read_bytes() for path in original_paths]
+        assert await record_event(relocated)
+        assert [path.read_bytes() for path in original_paths] == original_contents
+
+        with History(saved_history) as history:
+            assert not history.claim("retained-event", 111111111)
+
+        saved_history.replace(new_history)
+        assert await record_event(relocated)
+        assert (directory / HIKVISION_RECORDING_LINKS_FILENAME).stat().st_size > 0
+        with History(new_history) as history:
+            assert not history.claim("retained-event", 111111111)
 
 
 def test_cancelling_settings_edits_keeps_previous_settings_and_token(
@@ -1655,6 +1819,7 @@ def test_setup_saves_settings_and_token_outside_release(
         "hikvision_enabled": False,
         "hikvision_address": None,
         "hikvision_username": None,
+        "hikvision_viewer_emails": [],
     }
     assert _TOKEN not in content + caplog.text
     if os.name != "nt":
@@ -1709,7 +1874,8 @@ def test_hikvision_setup_restart_replace_forget(
     replacement = "fictional-new-password"
     monkeypatch.setattr("getpass.getpass", Mock(side_effect=[_TOKEN, password]))
     monkeypatch.setattr(
-        "builtins.input", Mock(side_effect=["1", _IDS, "n", "", "y", address, username])
+        "builtins.input",
+        Mock(side_effect=["1", _IDS, "n", "", "y", address, username, ""]),
     )
     assert module.main() == 0
     settings = (directory / "settings.json").read_text(encoding="utf-8")
@@ -1790,6 +1956,7 @@ def test_edit_hikvision_connection_preserves_other_settings(
                 "y",
                 old.address,
                 old.username,
+                "",
                 "",
             ]
         ),
@@ -1887,6 +2054,7 @@ def test_hikvision_settings_save_failure_keeps_previous_settings_and_credentials
                     "y",
                     "2001:db8::1",
                     "fictional-operator",
+                    "",
                     "y",
                     "0",
                     "0",
@@ -1909,6 +2077,7 @@ def test_hikvision_settings_save_failure_keeps_previous_settings_and_credentials
                 "y",
                 "2001:db8::1",
                 "fictional-operator",
+                "",
                 "y",
                 "0",
                 "1",
@@ -1975,6 +2144,7 @@ def test_hikvision_settings_write_failure_during_setup_starts_without_hikvision(
                 address,
                 username,
                 "",
+                "",
             ]
         ),
     )
@@ -2015,7 +2185,8 @@ def test_hikvision_failed_initial_password_write_requires_fresh_setup(
         "getpass.getpass", Mock(side_effect=[_TOKEN, "failed-password"])
     )
     monkeypatch.setattr(
-        "builtins.input", Mock(side_effect=["1", _IDS, "n", "", "y", address, username])
+        "builtins.input",
+        Mock(side_effect=["1", _IDS, "n", "", "y", address, username, ""]),
     )
     assert module.main() == 0
     assert "HIKVISION_PASSWORD" not in launcher.call_args.kwargs["env"]
@@ -2024,10 +2195,125 @@ def test_hikvision_failed_initial_password_write_requires_fresh_setup(
     monkeypatch.setattr("getpass.getpass", Mock(side_effect=["new-password", _TOKEN]))
     monkeypatch.setattr(
         "builtins.input",
-        Mock(side_effect=["2", "10", "y", address, username, "y", "0", "1"]),
+        Mock(side_effect=["2", "10", "y", address, username, "", "y", "0", "1"]),
     )
     assert module.main() == 0
     assert launcher.call_args.kwargs["env"]["HIKVISION_PASSWORD"] == "new-password"
+
+
+def test_hikvision_viewers_are_optional_and_can_be_replaced_on_restart(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    first = "hnb.fixture.first.a9317c08@gmail.com"
+    second = "hnb.fixture.second.a9317c08@gmail.com"
+    env_key = "HIKVISION_VIEWER_EMAILS"
+    monkeypatch.setenv(env_key, "unknown@example.invalid")
+    entered = Mock(
+        side_effect=[_TOKEN, "fictional-recorder-password", f"{first}, {second}"]
+    )
+    monkeypatch.setattr("getpass.getpass", entered)
+    monkeypatch.setattr(
+        "builtins.input",
+        Mock(
+            side_effect=[
+                "1",
+                _IDS,
+                "n",
+                "",
+                "y",
+                "recorder.example.invalid",
+                "fictional-operator",
+                "y",
+            ]
+        ),
+    )
+    assert module.main() == 0
+    saved = load_settings(directory)
+    assert saved is not None and saved.hikvision_viewer_emails == (first, second)
+    assert entered.call_args.args[0].startswith("Allowed Gmail addresses")
+    env = launcher.call_args.kwargs["env"]
+    assert env[env_key] == f"{first},{second}"
+    config = load_config(env)
+    assert config.hikvision is not None and config.hikvision.viewer_emails == (
+        first,
+        second,
+    )
+    assert first not in repr(saved) and first not in repr(config.hikvision)
+
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    assert launcher.call_args.kwargs["env"][env_key] == f"{first},{second}"
+    assert entered.call_count == 3
+
+    writes = backend.set_password.call_count
+    monkeypatch.setattr("getpass.getpass", Mock(return_value=first))
+    _enter(monkeypatch, "2", "14", "", "0", "1")
+    assert module.main() == 0
+    assert launcher.call_args.kwargs["env"][env_key] == f"{first},{second}"
+    edited = Mock(side_effect=["fixture@example.invalid", first])
+    monkeypatch.setattr("getpass.getpass", edited)
+    _enter(monkeypatch, "2", "14", "y", "0", "1")
+    assert module.main() == 0
+    assert edited.call_count == 2
+    assert launcher.call_args.kwargs["env"][env_key] == first
+    assert backend.set_password.call_count == writes
+
+    monkeypatch.setattr("getpass.getpass", Mock(return_value=""))
+    _enter(monkeypatch, "2", "14", "y", "0", "1")
+    assert module.main() == 0
+    assert env_key not in launcher.call_args.kwargs["env"]
+    disabled = load_settings(directory)
+    assert disabled is not None and disabled.hikvision_enabled
+    assert disabled.hikvision_viewer_emails == ()
+    assert first not in caplog.text and second not in caplog.text
+
+
+def test_invalid_or_legacy_viewer_settings_keep_hikvision_alerts_enabled(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    monkeypatch.setattr(
+        "getpass.getpass", Mock(side_effect=[_TOKEN, "fictional-password"])
+    )
+    monkeypatch.setattr(
+        "builtins.input",
+        Mock(
+            side_effect=[
+                "1",
+                _IDS,
+                "n",
+                "",
+                "y",
+                "recorder.example.invalid",
+                "fictional-operator",
+                "n",
+            ]
+        ),
+    )
+    assert module.main() == 0
+    settings_file = directory / "settings.json"
+    data = json.loads(settings_file.read_bytes())
+    del data["hikvision_viewer_emails"]
+    bad = "invalid-and-private-value"
+
+    for state in (data, {**data, "hikvision_viewer_emails": [bad]}):
+        settings_file.write_text(json.dumps(state), encoding="utf-8")
+        _enter(monkeypatch, "1")
+        assert module.main() == 0
+        env = launcher.call_args.kwargs["env"]
+        assert "HIKVISION_VIEWER_EMAILS" not in env
+        assert env["HIKVISION_PASSWORD"] == "fictional-password"
+    assert "saved viewer list is invalid" in caplog.text
+    assert bad not in caplog.text
 
 
 def test_invalid_deye_host_does_not_save_configuration(

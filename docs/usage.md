@@ -522,7 +522,8 @@ failure, the bot waits 30 seconds and tries the archive once more for the same
 event. For suitable recordings, FFmpeg seeks shortly before each confirmed
 frame window and extracts the frames in parallel. If a seek cannot supply a
 confirmed frame, the bot decodes the downloaded clip from the beginning.
-Two collage jobs share a limit of four FFmpeg processes. Each process can run
+Collage and event recording jobs share a bot-wide limit of four FFmpeg processes.
+Up to two collage jobs can run at a time. Each FFmpeg process can run
 for up to 24 seconds within the archive budget. If a deadline expires during
 FFmpeg processing, the bot logs the cause and keeps the text alert without
 downloading the recording again for that event.
@@ -532,8 +533,100 @@ failure without retrying. The original message stays as text until the collage
 is attached.
 Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-setup).
 
+When remote viewing is ready, the camera alert can include an event recording
+link. It refers to that alert's first trigger and remains the same when the bot
+adds event lines or a collage. An allowed viewer can open the link for 24 hours
+to request a 15-second clip, from three seconds before the first event to twelve
+seconds after it. The clip includes audio from the same interval when the archive
+has an audio track. For supported Hikvision archives, the bot corrects a stable
+audio clock offset when the packets and track coverage agree throughout the file.
+Other recordings use the original audio timestamps. Recordings require a known
+recorder channel, verified archive timing and FFmpeg. The bot retains and rechecks
+the available camera identifiers, including a serial number or port reported on
+its own. The recorder channel and first event time identify the archive lookup.
+A confirmed serial and port keep the same link valid if the camera is renamed.
+The page reports when a recording is still being prepared or cannot be confirmed.
+After a temporary recorder failure, opening the same link again after five
+seconds can restart preparation. If the camera catalog was unavailable when
+the link was issued, the link retains the original event and known camera
+details, including after a bot restart. When preparing a clip, the viewer
+rechecks the camera catalog before each segment download and after rendering.
+Repeated requests can use the already verified clip from the cache. If the catalog
+temporarily omits a channel or a detail needed to confirm an already stored
+link, the link remains available for another attempt. The known limitations
+below cover cases where a new link may fail before it is stored.
+New camera identifiers require confirmation against the details saved for
+the original event. A repeated request must still match any previously
+confirmed archive segment. The viewer checks the
+offset in the camera event against the recorder's Kyiv archive time and
+withholds an excerpt if its decoded frames contain a gap. While the recorder
+may still be writing the footage, the bot retries an incomplete download
+within the existing archive time budget. The bot sends alerts without a
+recording button while the viewer is unavailable or the recorder channel is
+still unknown. A new event can trigger another camera lookup.
+See
+[viewer setup and checks](deployment.md#hikvision-remote-viewing-test-page).
+
 ### Known Hikvision limitations
 
+- **Negative audio clock correction.** The automatic correction covers the
+  positive shift measured on the recorder. If the required shift is negative,
+  the clip uses the original timestamps and may have out-of-sync or missing
+  audio. This was reproduced with synthetic media. Support is deferred until an
+  affected recorder sample is available. See
+  [audio offset detection](../app/hikvision/hikvision_timing.py).
+- **FFmpeg audio codec detection.** The renderer relies on FFmpeg to identify
+  the input codec. FFmpeg interpreted a synthetic μ-law stream as A-law and
+  introduced noise. The recorder samples checked so far were identified as
+  μ-law. A codec override is deferred until the issue is reproduced on a recorder
+  sample. See [recording rendering](../app/hikvision/hikvision_archive.py).
+- **Event recording after a video timestamp rollover.** If the archive file
+  begins before the MPEG presentation timestamp counter rolls over and the
+  entire requested clip follows the rollover, the trim filter may stop before
+  reaching the requested frames. The viewer then reports that the recording
+  is unavailable. This was reproduced with synthetic video. The fix is deferred
+  until there is a recorder sample or a targeted approach that preserves
+  normal clip decoding time. See
+  [recording rendering](../app/hikvision/hikvision_archive.py).
+- **Event recording across an archive file boundary.** The viewer requires one
+  archive file to cover the requested clip. It reports the recording as
+  unavailable when the interval spans two adjacent files, even if they cover
+  the full interval together. This was reproduced offline. Joining files is
+  deferred because it requires verifying the continuity of video and audio at
+  the boundary. See [archive search](../app/hikvision/hikvision_archive.py#L376).
+- **Recording links after a manual camera rename.** The cached camera name can
+  cause a new recording link to be rejected. This mismatch does not refresh the
+  catalog, so later links from the same camera can also fail until another event
+  refreshes the catalog or the bot restarts. After renaming a camera, restart
+  the bot and use links from new alerts. The behavior was reproduced offline
+  and accepted because manual renames are rare. See
+  [camera link registration](../app/bot/hikvision_recording.py#L272).
+- **Missing camera details during link registration.** A catalog refresh that
+  briefly omits a previously reported camera detail, such as the port, can reset
+  the time since the camera was considered unchanged. An event that occurred
+  during that refresh and arrives afterward can receive a recording button whose
+  link was never stored. That button stays unavailable even when the detail
+  returns. The behavior was reproduced offline and accepted because it requires
+  both an incomplete catalog refresh and an event that arrives across the refresh
+  boundary. See [catalog refresh](../app/bot/hikvision_recording.py#L354).
+- **Event in the same second as the initial camera catalog.** The recorder can
+  report the event time to whole seconds while the bot records the catalog time
+  with fractional seconds. An event received just after the initial catalog
+  loads can appear older than that catalog and get a recording button whose link
+  was never stored. The button stays unavailable. This was reproduced offline
+  and accepted because it affects the remainder of a single second at startup.
+  See [camera link registration](../app/bot/hikvision_recording.py#L272).
+- **Camera replacement or channel reassignment.** Restart the bot once the
+  recorder shows the new camera mapping. This reloads the catalog for new
+  alerts. Changes to the mapping while the bot is running are outside the
+  supported recording workflow. Previously issued links can stay active for
+  their original 24-hour lifetime. If a link captured only the channel number,
+  the recorder can return footage from the replacement camera for that link
+  even after the restart. Use links from new alerts for the reassigned channel.
+  For a same-name replacement, a delayed event from the old camera can also
+  pass the link's time check if the recorder clock is ahead of the bot host.
+  Both cases were reproduced with simulated events and archive data. See
+  [camera link registration](../app/bot/hikvision_recording.py).
 - **Archive clock shifts.** The clock visible in the recording can shift
   by about half a second while video timestamps advance normally. In the
   [55-episode replay](hikvision-performance.md#implementation-replay), one

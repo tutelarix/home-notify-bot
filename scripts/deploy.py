@@ -24,6 +24,7 @@ import warnings
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 
@@ -36,7 +37,10 @@ from app.core.config import (
     HikvisionConfig,
     HikvisionRecorder,
     YasnoConfig,
+    parse_hikvision_viewers,
     parse_telegram_user_ids,
+    recording_links_conflict,
+    sqlite_file_uri,
 )
 from app.core.deployment_settings import (
     CredentialStoreUnavailable,
@@ -78,18 +82,52 @@ _HIKVISION_ENVIRONMENT_KEYS = (
     "HIKVISION_ADDRESS",
     "HIKVISION_USERNAME",
     "HIKVISION_PASSWORD",
+    "HIKVISION_VIEWER_EMAILS",
+    "HIKVISION_VIEWER_DATA_DIRECTORY",
 )
+
+
+class _SettingsAction(Enum):
+    BACK = "0"
+    REPLACE_TELEGRAM_TOKEN = "1"
+    EDIT_RECIPIENTS = "2"
+    TOGGLE_YASNO = "3"
+    EDIT_YASNO_ADDRESS = "4"
+    TOGGLE_DEYE = "5"
+    EDIT_DEYE_ADDRESS = "6"
+    EDIT_HISTORY_PATH = "7"
+    FORGET_TELEGRAM_TOKEN = "8"
+    RESET = "9"
+    TOGGLE_HIKVISION = "10"
+    REPLACE_HIKVISION_PASSWORD = "11"
+    FORGET_HIKVISION_PASSWORD = "12"
+    EDIT_HIKVISION_CONNECTION = "13"
+    EDIT_HIKVISION_VIEWERS = "14"
+
+
 _SETTINGS_MENU = (
     "\nSettings\n\n"
-    "Telegram\n1) Replace Telegram token\n2) Edit allowed Telegram user IDs\n\n"
-    "YASNO\n3) Enable or disable YASNO\n4) Edit YASNO address\n\n"
-    "Deye\n5) Enable or disable Deye\n6) Edit Deye logger address\n\n"
-    "Hikvision\n10) Enable or disable Hikvision\n"
-    "11) Replace Hikvision password\n12) Forget Hikvision password\n"
-    "13) Edit Hikvision connection\n\n"
-    "YASNO notification history\n7) Edit history path\n\n"
-    "Maintenance\n8) Forget Telegram token\n9) Reset settings\n\n"
-    "0) Back\n\nChoose an action: "
+    "Telegram\n"
+    f"{_SettingsAction.REPLACE_TELEGRAM_TOKEN.value}) Replace Telegram token\n"
+    f"{_SettingsAction.EDIT_RECIPIENTS.value}) Edit allowed Telegram user IDs\n\n"
+    "YASNO\n"
+    f"{_SettingsAction.TOGGLE_YASNO.value}) Enable or disable YASNO\n"
+    f"{_SettingsAction.EDIT_YASNO_ADDRESS.value}) Edit YASNO address\n\n"
+    "Deye\n"
+    f"{_SettingsAction.TOGGLE_DEYE.value}) Enable or disable Deye\n"
+    f"{_SettingsAction.EDIT_DEYE_ADDRESS.value}) Edit Deye logger address\n\n"
+    "Hikvision\n"
+    f"{_SettingsAction.TOGGLE_HIKVISION.value}) Enable or disable Hikvision\n"
+    f"{_SettingsAction.REPLACE_HIKVISION_PASSWORD.value}) Replace Hikvision password\n"
+    f"{_SettingsAction.FORGET_HIKVISION_PASSWORD.value}) Forget Hikvision password\n"
+    f"{_SettingsAction.EDIT_HIKVISION_CONNECTION.value}) Edit Hikvision connection\n"
+    f"{_SettingsAction.EDIT_HIKVISION_VIEWERS.value}) Edit or disable Hikvision remote viewing\n\n"
+    "YASNO notification history\n"
+    f"{_SettingsAction.EDIT_HISTORY_PATH.value}) Edit history path\n\n"
+    "Maintenance\n"
+    f"{_SettingsAction.FORGET_TELEGRAM_TOKEN.value}) Forget Telegram token\n"
+    f"{_SettingsAction.RESET.value}) Reset settings\n\n"
+    f"{_SettingsAction.BACK.value}) Back\n\nChoose an action: "
 )
 
 _LOGGER = logging.getLogger("home_notify_bot.deployment")
@@ -181,7 +219,31 @@ def _read_hikvision_recorder(
 
 def _read_hikvision() -> HikvisionConfig:
     recorder = _read_hikvision_recorder()
-    return HikvisionConfig(recorder, _read_hikvision_password(recorder))
+    password = _read_hikvision_password(recorder)
+    viewers = (
+        _read_hikvision_viewers()
+        if _choose_enabled("Enable Hikvision remote viewing? [y/N]: ", default=False)
+        else ()
+    )
+    return HikvisionConfig(recorder, password, viewers)
+
+
+def _read_hikvision_viewers() -> tuple[str, ...]:
+    while True:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                raw = getpass.getpass(
+                    "Allowed Gmail addresses (comma-separated, hidden, Enter to disable): "
+                )
+            except getpass.GetPassWarning:
+                raise _DeploymentError(
+                    "Hidden email entry needs an interactive terminal."
+                ) from None
+        try:
+            return parse_hikvision_viewers(raw)
+        except ConfigError as error:
+            _LOGGER.warning("%s", error)
 
 
 def _save_new_hikvision(
@@ -284,7 +346,10 @@ def _history_file_status(
         in_data_directory = resolved.parent == directory or _same_existing_file(
             resolved.parent, directory
         )
-        for reserved in (settings_path(directory), settings_lock_path(directory)):
+        for reserved in (
+            settings_path(directory),
+            settings_lock_path(directory),
+        ):
             if (
                 (
                     in_data_directory
@@ -294,7 +359,7 @@ def _history_file_status(
                 or _same_existing_file(resolved, reserved)
             ):
                 raise _DeploymentError(
-                    "Choose a history file separate from the launcher settings and lock files."
+                    "Choose a history file separate from the launcher's internal files."
                 )
         try:
             return resolved, resolved.stat()
@@ -332,6 +397,10 @@ def _read_history_path(default: Path, data_directory: Path) -> Path:
     if not path.is_absolute() or not path.name:
         raise _DeploymentError("An absolute history file path is required.")
     target, existing = _history_file_status(path, data_directory)
+    if recording_links_conflict(data_directory, target):
+        raise _DeploymentError(
+            "Choose a history file separate from the launcher's internal files."
+        )
     if existing is not None and S_ISDIR(existing.st_mode):
         raise _DeploymentError("An absolute history file path is required.")
     target_parent = target.parent
@@ -359,10 +428,7 @@ def _read_history_path(default: Path, data_directory: Path) -> Path:
 
     new_file = existing is None
     try:
-        database_uri = target.as_uri()
-        if not database_uri.startswith("file:///"):
-            # Keep the UNC server in the path and leave the URI authority empty.
-            database_uri = f"file:////{database_uri.removeprefix('file://')}"
+        database_uri = sqlite_file_uri(target)
         probe_file = _temporary_history_file(target) if new_file else nullcontext()
         # A writable connection lets SQLite recover an interrupted transaction.
         with (
@@ -433,6 +499,9 @@ def _setup(
         deye is not None,
         hikvision=hikvision.recorder if hikvision is not None else None,
         hikvision_enabled=hikvision is not None,
+        hikvision_viewer_emails=hikvision.viewer_emails
+        if hikvision is not None
+        else (),
     )
     return settings, token, hikvision
 
@@ -528,18 +597,23 @@ def _start(deployment: _Deployment) -> int:
         first_setup = saved_settings is None
         if first_setup:
             # Persist the new settings before authorizing any saved credential.
-            initial = replace(settings, hikvision=None, hikvision_enabled=False)
+            initial = replace(
+                settings,
+                hikvision=None,
+                hikvision_enabled=False,
+                hikvision_viewer_emails=(),
+            )
             save_settings(data_directory, initial)
-        if new_hikvision is not None:
-            try:
-                _save_new_hikvision(data_directory, settings, new_hikvision)
-            except (CredentialStoreUnavailable, OSError) as error:
-                item = "settings" if isinstance(error, OSError) else "password"
-                _LOGGER.warning(
-                    "Unable to save the Hikvision %s. Hikvision will be skipped. Set it up again in Settings.",
-                    item,
-                )
-                settings = replace(settings, hikvision=None, hikvision_enabled=False)
+            if new_hikvision is not None:
+                try:
+                    _save_new_hikvision(data_directory, settings, new_hikvision)
+                except (CredentialStoreUnavailable, OSError) as error:
+                    item = "settings" if isinstance(error, OSError) else "password"
+                    _LOGGER.warning(
+                        "Unable to save the Hikvision %s. Hikvision will be skipped. Set it up again in Settings.",
+                        item,
+                    )
+                    settings = initial
         token_saved = _save_launch_token(
             deployment,
             settings,
@@ -641,6 +715,18 @@ def _configure_hikvision_environment(
         HIKVISION_USERNAME=recorder.username,
         HIKVISION_PASSWORD=password,
     )
+    if settings.hikvision_viewer_emails:
+        environment["HIKVISION_VIEWER_EMAILS"] = ",".join(
+            settings.hikvision_viewer_emails
+        )
+        if settings.yasno is not None and recording_links_conflict(
+            directory, settings.yasno.history_path
+        ):
+            _LOGGER.warning(
+                "Hikvision event recordings are unavailable with the configured YASNO history path."
+            )
+        else:
+            environment["HIKVISION_VIEWER_DATA_DIRECTORY"] = str(directory)
     _LOGGER.info("Hikvision: enabled.")
 
 
@@ -660,13 +746,13 @@ def _wait_for_exit(process: subprocess.Popen[bytes]) -> int:
 
 
 def _edit_settings(
-    deployment: _Deployment, settings: DeploymentSettings, action: str
+    deployment: _Deployment, settings: DeploymentSettings, action: _SettingsAction
 ) -> DeploymentSettings:
     yasno, deye = settings.yasno, settings.deye
     match action:
-        case "2":
+        case _SettingsAction.EDIT_RECIPIENTS:
             return replace(settings, recipients=_read_recipients())
-        case "3":
+        case _SettingsAction.TOGGLE_YASNO:
             prompt = (
                 "Enable YASNO schedules? [Y/n]: "
                 if settings.yasno_enabled
@@ -679,12 +765,12 @@ def _edit_settings(
                 history = _read_history_path(directory / _HISTORY_FILENAME, directory)
                 yasno = YasnoConfig(street, house, history)
             return replace(settings, yasno=yasno, yasno_enabled=enabled)
-        case "4":
+        case _SettingsAction.EDIT_YASNO_ADDRESS:
             if yasno is None:
                 raise _DeploymentError("Enable YASNO first to add an address.")
             street, house = _read_yasno_address(deployment, previous=yasno)
             return replace(settings, yasno=replace(yasno, street=street, house=house))
-        case "5":
+        case _SettingsAction.TOGGLE_DEYE:
             prompt = (
                 "Enable Deye? [Y/n]: "
                 if settings.deye_enabled
@@ -696,10 +782,10 @@ def _edit_settings(
             return replace(
                 settings, deye=deye, deye_enabled=enabled and deye is not None
             )
-        case "6":
+        case _SettingsAction.EDIT_DEYE_ADDRESS:
             host = input("Deye logger IP or hostname (Enter to keep): ").strip()
             return replace(settings, deye=DeyeConfig(host)) if host else settings
-        case "7":
+        case _SettingsAction.EDIT_HISTORY_PATH:
             if yasno is None:
                 raise _DeploymentError("Enable YASNO first to choose a history path.")
             history = _read_history_path(yasno.history_path, deployment.data_directory)
@@ -772,11 +858,11 @@ def _reset_settings(data_directory: Path) -> None:
 
 
 def _edit_hikvision(
-    deployment: _Deployment, settings: DeploymentSettings, action: str
+    deployment: _Deployment, settings: DeploymentSettings, action: _SettingsAction
 ) -> None:
     directory = deployment.data_directory
     recorder = settings.hikvision
-    if action == "10":
+    if action is _SettingsAction.TOGGLE_HIKVISION:
         default = settings.hikvision_enabled
         prompt = "Enable Hikvision? [Y/n]: " if default else "Enable Hikvision? [y/N]: "
         enabled = _choose_enabled(prompt, default=default)
@@ -785,6 +871,9 @@ def _edit_hikvision(
             settings,
             hikvision_enabled=enabled,
             hikvision=credentials.recorder if credentials is not None else recorder,
+            hikvision_viewer_emails=credentials.viewer_emails
+            if credentials is not None
+            else settings.hikvision_viewer_emails,
         )
         if updated != settings and _choose_enabled(_SAVE_CHANGE_PROMPT, default=True):
             with _unchanged_settings(directory, settings):
@@ -796,7 +885,22 @@ def _edit_hikvision(
         return
     if recorder is None:
         raise _DeploymentError("Enable Hikvision first to add a recorder.")
-    if action == "13":
+    if action is _SettingsAction.EDIT_HIKVISION_VIEWERS:
+        _LOGGER.info(
+            "Hikvision remote viewing: %s.",
+            "configured" if settings.hikvision_viewer_emails else "disabled",
+        )
+        updated = replace(settings, hikvision_viewer_emails=_read_hikvision_viewers())
+        if updated != settings and _choose_enabled(
+            "Save these Hikvision viewers? [y/N]: ", default=False
+        ):
+            with _unchanged_settings(directory, settings):
+                save_settings(directory, updated)
+            _LOGGER.info("Settings saved. The viewer list applies on the next Start.")
+        else:
+            _LOGGER.info("Settings unchanged.")
+        return
+    if action is _SettingsAction.EDIT_HIKVISION_CONNECTION:
         edited = _read_hikvision_recorder(recorder)
         if edited == recorder:
             _LOGGER.info("Settings unchanged.")
@@ -812,7 +916,7 @@ def _edit_hikvision(
                 )
             _LOGGER.info("Settings saved.")
         return
-    if action == "11":
+    if action is _SettingsAction.REPLACE_HIKVISION_PASSWORD:
         password = _read_hikvision_password(recorder)
         if _choose_enabled(
             "Replace the saved Hikvision password? [y/N]: ", default=False
@@ -835,18 +939,22 @@ def _forget_hikvision_password(directory: Path) -> None:
 
 def _settings(deployment: _Deployment) -> None:
     while True:
-        action = input(_SETTINGS_MENU).strip()
-        if action == "0":
+        choice = input(_SETTINGS_MENU).strip()
+        try:
+            action = _SettingsAction(choice)
+        except ValueError:
+            action = None
+        if action is _SettingsAction.BACK:
             return
         try:
-            if action == "8":
+            if action is _SettingsAction.FORGET_TELEGRAM_TOKEN:
                 with settings_lock(deployment.data_directory):
                     _forget_token(deployment.data_directory)
                 continue
-            if action == "9":
+            if action is _SettingsAction.RESET:
                 _reset_settings(deployment.data_directory)
                 continue
-            if action == "12":
+            if action is _SettingsAction.FORGET_HIKVISION_PASSWORD:
                 _forget_hikvision_password(deployment.data_directory)
                 continue
             settings = load_settings(deployment.data_directory)
@@ -854,10 +962,17 @@ def _settings(deployment: _Deployment) -> None:
                 raise _DeploymentError(
                     "Select Start to complete the initial setup first."
                 )
-            if action in ("10", "11", "13"):
+            if action is None:
+                raise _DeploymentError("Unknown action.")
+            if action in (
+                _SettingsAction.TOGGLE_HIKVISION,
+                _SettingsAction.REPLACE_HIKVISION_PASSWORD,
+                _SettingsAction.EDIT_HIKVISION_CONNECTION,
+                _SettingsAction.EDIT_HIKVISION_VIEWERS,
+            ):
                 _edit_hikvision(deployment, settings, action)
                 continue
-            if action == "1":
+            if action is _SettingsAction.REPLACE_TELEGRAM_TOKEN:
                 token = _read_token()
                 if _choose_enabled(
                     "Replace the saved Telegram token? [y/N]: ", default=False

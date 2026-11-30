@@ -3,6 +3,7 @@ Persist launcher settings and store secrets in the protected system keyring.
 """
 
 import json
+import logging
 import os
 import sys
 from collections.abc import Iterator
@@ -19,6 +20,7 @@ from app.core.config import (
     DeyeConfig,
     HikvisionRecorder,
     YasnoConfig,
+    parse_hikvision_viewers,
     parse_telegram_user_ids,
 )
 from app.core.windows_credentials import WindowsCredentials
@@ -51,6 +53,7 @@ class DeploymentSettings:
     telegram_token_saved: bool = False
     hikvision: HikvisionRecorder | None = field(default=None, repr=False)
     hikvision_enabled: bool = False
+    hikvision_viewer_emails: tuple[str, ...] = field(default=(), repr=False)
 
 
 class CredentialStoreUnavailable(RuntimeError):
@@ -226,7 +229,24 @@ def _decode_settings(data: object) -> DeploymentSettings:
         telegram_token_saved,
         hikvision=hikvision,
         hikvision_enabled=hikvision_enabled,
+        hikvision_viewer_emails=_decode_viewers(
+            data.get("hikvision_viewer_emails", [])
+        ),
     )
+
+
+def _decode_viewers(data: object) -> tuple[str, ...]:
+    try:
+        if not isinstance(data, list) or not all(
+            isinstance(email, str) and email and "," not in email for email in data
+        ):
+            raise ConfigError("Invalid viewer list.")
+        return parse_hikvision_viewers(",".join(data))
+    except ConfigError:
+        logging.getLogger("home_notify_bot.deployment").warning(
+            "Hikvision remote viewing is disabled because the saved viewer list is invalid."
+        )
+        return ()
 
 
 def load_settings(directory: Path) -> DeploymentSettings | None:
@@ -274,6 +294,7 @@ def save_settings(directory: Path, configuration: DeploymentSettings) -> None:
         "hikvision_enabled": configuration.hikvision_enabled,
         "hikvision_address": hikvision.address if hikvision is not None else None,
         "hikvision_username": hikvision.username if hikvision is not None else None,
+        "hikvision_viewer_emails": configuration.hikvision_viewer_emails,
     }
     directory.mkdir(mode=_PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
     temporary = None

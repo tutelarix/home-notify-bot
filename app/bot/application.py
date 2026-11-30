@@ -24,9 +24,12 @@ from app.bot.delivery import deliver_many
 from app.bot.deye_monitor import InverterMonitor
 from app.bot.handlers import POWER_STATS_CALLBACK_PATTERN, CommandHandlers
 from app.bot.hikvision_monitor import HikvisionMonitor
+from app.bot.hikvision_recording import HikvisionRecordings
+from app.bot.hikvision_viewer import HikvisionViewer
 from app.bot.yasno_handlers import ScheduleHandlers
 from app.bot.yasno_monitor import Monitor
-from app.core.config import Config, yasno_source_zone
+from app.core.config import Config, recording_links_conflict, yasno_source_zone
+from app.hikvision.hikvision_archive import ffmpeg_process_slots
 from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
@@ -51,6 +54,9 @@ class _Application(Application[Any, Any, Any, Any, Any, Any]):
         hikvision = self.bot_data.get("hikvision_monitor")
         if isinstance(hikvision, HikvisionMonitor):
             hikvision.start()
+        viewer = self.bot_data.get("hikvision_viewer")
+        if isinstance(viewer, HikvisionViewer):
+            viewer.start()
         logging.getLogger(LOGGER_NAME).info(
             "Bot is ready. Waiting for commands. Stop with Ctrl+C."
         )
@@ -61,6 +67,9 @@ class _Application(Application[Any, Any, Any, Any, Any, Any]):
 
         :raises RuntimeError: If the application is not running.
         """
+        viewer = self.bot_data.get("hikvision_viewer")
+        if isinstance(viewer, HikvisionViewer):
+            await viewer.stop()
         hikvision = self.bot_data.get("hikvision_monitor")
         if isinstance(hikvision, HikvisionMonitor):
             await hikvision.stop()
@@ -115,11 +124,36 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
             time_zone=time_zone,
         )
     if config.hikvision is not None:
+        ffmpeg_slots = ffmpeg_process_slots()
+        viewer = None
+        if config.hikvision.viewer_emails:
+            directory = config.hikvision.viewer_data_directory
+            recordings = None
+            if directory is not None:
+                history_path = config.notification_history_path
+                if history_path is not None and recording_links_conflict(
+                    directory, history_path
+                ):
+                    logging.getLogger(LOGGER_NAME).warning(
+                        "Hikvision event recordings are unavailable with the configured YASNO history path."
+                    )
+                else:
+                    recordings = HikvisionRecordings(
+                        config.hikvision, directory, ffmpeg_slots=ffmpeg_slots
+                    )
+            viewer = HikvisionViewer(
+                config.hikvision.viewer_emails, recordings=recordings
+            )
+            application.bot_data["hikvision_viewer"] = viewer
         application.bot_data["hikvision_monitor"] = HikvisionMonitor(
             config.hikvision,
             application.bot,
             recipient_ids=config.allowed_telegram_user_ids,
             time_zone=time_zone,
+            ffmpeg_slots=ffmpeg_slots,
+            register_recording=viewer.register_recording
+            if viewer is not None
+            else None,
         )
     handlers = CommandHandlers(config, source_zone=source_zone)
     next_alert = 0.0

@@ -4,15 +4,19 @@ Look up and assemble frames from a Hikvision recorder's local archive.
 
 import asyncio
 import os
+import re
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, tzinfo
+from hashlib import sha256
 from http import HTTPStatus
 from ipaddress import ip_address
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
+from shutil import which
+from statistics import median
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
@@ -27,7 +31,9 @@ from app.hikvision.hikvision_timing import (
     VIDEO_PTS_MODULUS,
     AmbiguousFrameTime,
     VideoFrameWindow,
+    archive_audio_offset,
     frame_windows,
+    recording_bounds,
 )
 
 _SEARCH_PATH = "/ISAPI/ContentMgmt/search"
@@ -36,17 +42,80 @@ _XML_HEADERS = {"Content-Type": "application/xml"}
 _ARCHIVE_BUDGET_SECONDS = 60
 _ARCHIVE_ACCESS_DENIED = {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}
 _DECODER_BUDGET_SECONDS = 24
+_FFMPEG_VERSION_TIMEOUT_SECONDS = 5
+MIN_RECORDING_FFMPEG_VERSION = (9, 0, 2)
+_FFMPEG_VERSION = re.compile(
+    rb"^ffmpeg version n?([0-9]+)\.([0-9]+)(?:\.([0-9]+))?([+-]\S+)?(?=\s|$)"
+)
+_FFMPEG_NON_RELEASE_SUFFIX = re.compile(
+    rb"[-+](?:(?:[0-9]+-)?g[0-9a-f]{4,}(?=[+-]|$)"
+    rb"|(?:git|dev|alpha|beta|pre|rc|snapshot|nightly|dirty)(?=[0-9.+-]|$))",
+    re.IGNORECASE,
+)
+_FFMPEG_X264_ENCODER = re.compile(rb"(?m)^[ \t]*V\S{5}[ \t]+libx264[ \t]")
 _MAX_FFMPEG_PROCESSES = 4
 _SEEK_LEAD_SECONDS = 2
 _RECHECK_SECONDS = 2
+_RECORDING_REDOWNLOAD_SECONDS = 4
+_MAX_RECORDING_REDOWNLOAD_SECONDS = 16
 _FRAME_OFFSETS_SECONDS = (-1, 1, 6)
+_RECORDING_BEFORE_SECONDS = 3
+_RECORDING_AFTER_SECONDS = 12
+_RECORDING_AUDIO_SAMPLE_RATE_HZ = 48_000
+_RECORDING_PROBE_DURATION_US = (
+    VIDEO_PTS_MODULUS * 1_000_000 // VIDEO_CLOCK_TICKS_PER_SECOND
+)
+_RECORDING_DURATION_TOLERANCE_SECONDS = 0.25
+_RECORDING_GAP_TOLERANCE_SECONDS = 0.5
+_MAX_RECORDING_FRAME_GAP_SECONDS = 1
+_RECORDING_GAP_FRAME_PERIODS = 4
 _SEARCH_BEFORE_SECONDS = 3
 _SEARCH_AFTER_SECONDS = 2
 _MAX_XML_BYTES = 256 * 1024
 _MAX_RECORDING_MIB = 96
 _MAX_RECORDING_BYTES = _MAX_RECORDING_MIB * 1024 * 1024
 _MAX_JPEG_BYTES = 1024 * 1024
+_MAX_MP4_BYTES = 16 * 1024 * 1024
 _XML_CHUNK_BYTES = 64 * 1024
+
+
+async def recording_ffmpeg() -> str | None:
+    """
+    Locate a release-numbered FFmpeg build that can encode event recordings.
+
+    :return: The executable path, or None if the minimum version cannot be verified.
+    """
+    executable = which("ffmpeg")
+    if executable is None:
+        return None
+    version = _FFMPEG_VERSION.match(await _ffmpeg_probe(executable, "-version"))
+    if (
+        version is not None
+        and not _FFMPEG_NON_RELEASE_SUFFIX.search(version[4] or b"")
+        and (int(version[1]), int(version[2]), int(version[3] or 0))
+        >= MIN_RECORDING_FFMPEG_VERSION
+        and _FFMPEG_X264_ENCODER.search(await _ffmpeg_probe(executable, "-encoders"))
+    ):
+        return executable
+    return None
+
+
+async def _ffmpeg_probe(executable: str, option: str) -> bytes:
+    started = asyncio.create_task(
+        _start_ffmpeg(
+            executable, option, seek_timed_out=None, stdout=asyncio.subprocess.PIPE
+        )
+    )
+    try:
+        process = await asyncio.shield(started)
+        assert process is not None
+        async with asyncio.timeout(_FFMPEG_VERSION_TIMEOUT_SECONDS):
+            output, _ = await process.communicate()
+        return output if process.returncode == 0 else b""
+    except OSError, NotImplementedError, TimeoutError:
+        return b""
+    finally:
+        await _wait_for_file_user(asyncio.create_task(_stop_ffmpeg(started)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,19 +144,34 @@ class ArchiveCollage:
 
 
 @dataclass(frozen=True, slots=True)
+class ArchiveVideo:
+    """
+    A verified event excerpt in a browser-playable MP4 container.
+    """
+
+    mp4: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class ArchiveFailure:
     """
-    Describe where collage acquisition stopped using safe diagnostic values.
+    Describe where archive acquisition stopped using safe diagnostic values.
     """
 
     stage: str
     reason: str
     http_status: int | None = None
     retryable: bool = True
+    invalidates_recording: bool = field(default=False, repr=False, compare=False)
     _evidence: _SearchEvidence | None = field(default=None, repr=False, compare=False)
     timings: ArchiveTimings = field(
         default_factory=ArchiveTimings, repr=False, compare=False
     )
+
+
+@dataclass(slots=True)
+class _RecordingProgress:
+    waiting_failure: ArchiveFailure | None = None
 
 
 @dataclass(slots=True)
@@ -167,10 +251,19 @@ class _Frame:
     window: VideoFrameWindow
 
 
+def ffmpeg_process_slots() -> asyncio.Semaphore:
+    """
+    Create the process budget shared by archives in the same application.
+
+    :return: Semaphore limiting the number of simultaneous FFmpeg processes.
+    """
+    return asyncio.Semaphore(_MAX_FFMPEG_PROCESSES)
+
+
 class _FFmpeg:
-    def __init__(self, executable: str) -> None:
+    def __init__(self, executable: str, slots: asyncio.Semaphore) -> None:
         self._executable = executable
-        self._slots = asyncio.Semaphore(_MAX_FFMPEG_PROCESSES)
+        self._slots = slots
 
     async def run(
         self, *args: str, seek_timed_out: asyncio.Event | None = None
@@ -199,11 +292,216 @@ class HikvisionArchive:
         ffmpeg: str,
         *,
         recorder_zone: tzinfo | None = None,
+        ffmpeg_slots: asyncio.Semaphore | None = None,
     ) -> None:
         self._http = http
-        self._ffmpeg = _FFmpeg(ffmpeg)
+        self._ffmpeg = _FFmpeg(ffmpeg, ffmpeg_slots or ffmpeg_process_slots())
         self._recorder_zone = recorder_zone
         self._slots = asyncio.Semaphore(2)
+
+    async def recording(
+        self,
+        opened_at: datetime,
+        *,
+        track_id: int,
+        confirm_segment: Callable[[str, datetime], Awaitable[bool | ArchiveFailure]]
+        | None = None,
+    ) -> ArchiveVideo | ArchiveFailure:
+        """
+        Load a continuous excerpt around the first event from its verified track.
+
+        :param opened_at: First event timestamp carrying its recorder offset.
+        :param track_id: Verified recorder archive track.
+        :param confirm_segment: Optional check before a segment download. False
+            rejects the recording ID or end time; a failure can report a
+            temporarily unavailable or changed camera.
+        :return: Verified MP4 bytes or safe failure details.
+        """
+        if opened_at.utcoffset() is None:
+            return ArchiveFailure("prepare", "missing time zone", retryable=False)
+        stage = "prepare"
+        progress = _RecordingProgress()
+        try:
+            zone = self._recorder_zone or opened_at.tzinfo
+            origin = opened_at.astimezone(UTC)
+            if origin.astimezone(zone).utcoffset() != opened_at.utcoffset():
+                return ArchiveFailure(
+                    "prepare",
+                    "event offset disagrees with archive clock",
+                    retryable=False,
+                )
+            start = (origin - timedelta(seconds=_RECORDING_BEFORE_SECONDS)).astimezone(
+                zone
+            )
+            end = (origin + timedelta(seconds=_RECORDING_AFTER_SECONDS)).astimezone(
+                zone
+            )
+            if start.utcoffset() != end.utcoffset() or any(
+                t.replace(fold=0).utcoffset() != t.replace(fold=1).utcoffset()
+                for t in (start, end)
+            ):
+                return ArchiveFailure(
+                    "prepare", "ambiguous recorder clock time", retryable=False
+                )
+            lower, upper = start.replace(tzinfo=None), end.replace(tzinfo=None)
+            stage = "queue"
+            async with asyncio.timeout(_ARCHIVE_BUDGET_SECONDS), self._slots:
+                return await self._recording_interval(
+                    track_id, lower, upper, end, confirm_segment, progress
+                )
+        except _OversizedRecording:
+            return ArchiveFailure(
+                "download",
+                f"recording exceeds {_MAX_RECORDING_MIB} MiB",
+                retryable=False,
+            )
+        except _FFmpegTimeout:
+            return ArchiveFailure("decode", "FFmpeg timeout", retryable=False)
+        except AmbiguousFrameTime:
+            return ArchiveFailure(
+                "decode",
+                "ambiguous video clock time",
+                retryable=False,
+                invalidates_recording=True,
+            )
+        except TimeoutError:
+            return progress.waiting_failure or ArchiveFailure("recording", "deadline")
+        except httpx.HTTPError as error:
+            return _http_failure("recording", error)
+        except OSError, ValueError, OverflowError, NotImplementedError:
+            return ArchiveFailure(
+                stage, "unable to prepare archive recording", retryable=False
+            )
+
+    async def _recording_interval(
+        self,
+        track_id: int,
+        lower: datetime,
+        upper: datetime,
+        end: datetime,
+        confirm_segment: Callable[[str, datetime], Awaitable[bool | ArchiveFailure]]
+        | None,
+        progress: _RecordingProgress,
+    ) -> ArchiveVideo | ArchiveFailure:
+        observed: dict[_RecordingKey, _Segment] = {}
+        downloaded: _Segment | None = None
+        retry_after: datetime | None = None
+        retry_delay = _RECORDING_REDOWNLOAD_SECONDS
+        failure: ArchiveFailure | None = None
+        end_utc = end.astimezone(UTC)
+        pending_until = end_utc + timedelta(seconds=_ARCHIVE_BUDGET_SECONDS)
+        remaining = (end_utc - datetime.now(UTC)).total_seconds()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        with TemporaryDirectory(prefix="hikvision-event-") as folder:
+            directory = Path(folder)
+            input_file = directory / "recording.ps"
+            while True:
+                matches = await self._search(track_id, (lower, upper), interval=True)
+                if isinstance(matches, ArchiveFailure):
+                    return matches
+                for match in matches:
+                    previous = observed.get(match.recording_key)
+                    if previous is not None and match.end < previous.end:
+                        return ArchiveFailure(
+                            "search",
+                            "recording interval changed",
+                            retryable=False,
+                            invalidates_recording=True,
+                        )
+                    observed[match.recording_key] = match
+                if len(observed) > 1:
+                    return ArchiveFailure(
+                        "search",
+                        "unable to verify one continuous recording",
+                        retryable=False,
+                        invalidates_recording=True,
+                    )
+                now = datetime.now(UTC)
+                awaiting_recording = now < pending_until
+                redownload = (
+                    awaiting_recording
+                    and retry_after is not None
+                    and retry_after <= now
+                )
+                if (
+                    matches
+                    and (failure is None or awaiting_recording)
+                    and (matches[0] != downloaded or redownload)
+                ):
+                    segment = matches[0]
+                    if confirm_segment is not None:
+                        confirmed = await confirm_segment(
+                            sha256(repr(segment.recording_key).encode()).hexdigest(),
+                            segment.end,
+                        )
+                        if isinstance(confirmed, ArchiveFailure):
+                            return confirmed
+                        if not confirmed:
+                            return ArchiveFailure(
+                                "search",
+                                "recording evidence changed",
+                                retryable=False,
+                                invalidates_recording=True,
+                            )
+                    if failure is not None and datetime.now(UTC) >= pending_until:
+                        return failure
+                    try:
+                        has_recording = await self._download(segment, input_file)
+                    except httpx.HTTPError as error:
+                        download_failure = _http_failure("recording", error)
+                        status = download_failure.http_status
+                        temporary = (
+                            status is None
+                            or status >= HTTPStatus.INTERNAL_SERVER_ERROR
+                            or status
+                            in {
+                                HTTPStatus.REQUEST_TIMEOUT,
+                                HTTPStatus.TOO_MANY_REQUESTS,
+                            }
+                        )
+                        if failure is None or not temporary:
+                            return download_failure
+                        failure = download_failure
+                        has_recording = False
+                    if has_recording:
+                        reading = asyncio.create_task(
+                            asyncio.to_thread(input_file.read_bytes)
+                        )
+                        recording = await _wait_for_file_user(reading)
+                        bounds = await asyncio.to_thread(
+                            recording_bounds, recording, lower, upper
+                        )
+                        if bounds is not None:
+                            audio_offset = await asyncio.to_thread(
+                                archive_audio_offset, recording, bounds
+                            )
+                            with TemporaryDirectory(dir=directory) as render_folder:
+                                result = await _render_recording(
+                                    self._ffmpeg,
+                                    input_file,
+                                    bounds,
+                                    Path(render_folder),
+                                    audio_offset=audio_offset,
+                                )
+                            if isinstance(result, ArchiveVideo) or not result.retryable:
+                                return result
+                            failure = replace(result, retryable=False)
+                    if segment != downloaded:
+                        retry_delay = _RECORDING_REDOWNLOAD_SECONDS
+                    downloaded = segment
+                    retry_after = datetime.now(UTC) + timedelta(seconds=retry_delay)
+                    retry_delay = min(
+                        retry_delay * 2, _MAX_RECORDING_REDOWNLOAD_SECONDS
+                    )
+                if datetime.now(UTC) >= pending_until:
+                    return failure or ArchiveFailure(
+                        "recording", "no verified recording", retryable=False
+                    )
+                # Preserve the completed result if the budget ends during backoff.
+                progress.waiting_failure = failure
+                await asyncio.sleep(_RECHECK_SECONDS)
+                progress.waiting_failure = None
 
     async def collage(
         self,
@@ -372,7 +670,7 @@ class HikvisionArchive:
             )
 
     async def _search(
-        self, track_id: int, targets: tuple[datetime, ...]
+        self, track_id: int, targets: tuple[datetime, ...], *, interval: bool = False
     ) -> tuple[_Segment, ...] | ArchiveFailure:
         payload = _search_request(track_id, min(targets), max(targets))
         async with self._http.stream(
@@ -418,14 +716,23 @@ class HikvisionArchive:
             previous = segments.get(segment.recording_key)
             if previous is not None and previous.end != segment.end:
                 return ArchiveFailure(
-                    "search", "conflicting recording intervals", retryable=False
+                    "search",
+                    "conflicting recording intervals",
+                    retryable=False,
+                    invalidates_recording=interval,
                 )
             segments[segment.recording_key] = segment
         if (status == "NO MATCHES") == (not items):
             return tuple(
                 segment
                 for segment in segments.values()
-                if any(segment.start <= target < segment.end for target in targets)
+                if (
+                    segment.start < max(targets) and min(targets) < segment.end
+                    if interval
+                    else any(
+                        segment.start <= target < segment.end for target in targets
+                    )
+                )
             )
         raise ValueError("Recorder archive search result contradicts its match status.")
 
@@ -655,6 +962,143 @@ async def _clip_windows(
     return await asyncio.to_thread(frame_windows, recording, targets)
 
 
+async def _render_recording(
+    ffmpeg: _FFmpeg,
+    clip: Path,
+    bounds: tuple[int, int],
+    directory: Path,
+    *,
+    audio_offset: int = 0,
+) -> ArchiveVideo | ArchiveFailure:
+    start, end = bounds
+    output = directory / "event.mp4"
+    progress = directory / "progress.txt"
+    frames = directory / "frames.txt"
+    expected = (end - start) / VIDEO_CLOCK_TICKS_PER_SECOND
+    clock = f"mod(PTS+{VIDEO_PTS_MODULUS}\\,{VIDEO_PTS_MODULUS})"
+    # Use the clip boundary as the common origin, including when audio starts late.
+    filters = (
+        f"settb=1/{VIDEO_CLOCK_TICKS_PER_SECOND},"
+        f"setpts={clock},trim=start_pts={start}:end_pts={end},setpts=PTS-{start}"
+    )
+    audio_filters = (
+        f"asettb=1/{VIDEO_CLOCK_TICKS_PER_SECOND},"
+        f"asetpts=mod(PTS+{VIDEO_PTS_MODULUS + audio_offset}\\,{VIDEO_PTS_MODULUS})"
+        f"-{start},atrim=start=0:end={expected:.6f}"
+    )
+    rendered = await ffmpeg.run(
+        "-xerror",
+        "-copyts",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-f",
+        "mpeg",
+        # A quiet archive can declare its first audio stream well after video starts.
+        "-probesize",
+        str(_MAX_RECORDING_BYTES),
+        "-analyzeduration",
+        str(_RECORDING_PROBE_DURATION_US),
+        "-i",
+        str(clip),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:i:0x1c0?" if audio_offset else "0:a:0?",
+        "-vf",
+        filters,
+        "-af",
+        audio_filters,
+        "-c:a",
+        "aac",
+        "-ar",
+        str(_RECORDING_AUDIO_SAMPLE_RATE_HZ),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-fps_mode",
+        "vfr",
+        "-enc_time_base:v",
+        f"1:{VIDEO_CLOCK_TICKS_PER_SECOND}",
+        "-movflags",
+        "+faststart",
+        "-fs",
+        str(_MAX_MP4_BYTES),
+        str(output),
+    )
+    size = output.stat().st_size if output.is_file() else 0
+    if not rendered:
+        return ArchiveFailure(
+            "decode",
+            "FFmpeg could not render the recording",
+            retryable=size < _MAX_MP4_BYTES,
+        )
+    if (
+        0 < size <= _MAX_MP4_BYTES
+        and await ffmpeg.run(
+            "-xerror",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            str(output),
+            "-map",
+            "0:v:0",
+            "-vf",
+            "setpts=PTS-STARTPTS",
+            "-progress",
+            str(progress),
+            "-c:v",
+            "wrapped_avframe",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            f"1:{VIDEO_CLOCK_TICKS_PER_SECOND}",
+            "-f",
+            "framecrc",
+            str(frames),
+        )
+        and progress.is_file()
+        and frames.is_file()
+    ):
+        fields = dict(
+            line.split("=", 1)
+            for line in progress.read_text(encoding="ascii").splitlines()
+            if "=" in line
+        )
+        elapsed = fields.get("out_time_us", "")
+        if (
+            elapsed.isdecimal()
+            and abs(int(elapsed) / 1_000_000 - expected)
+            <= _RECORDING_DURATION_TOLERANCE_SECONDS
+            and fields.get("progress") == "end"
+            and _continuous_frames(frames)
+        ):
+            reading = asyncio.create_task(asyncio.to_thread(output.read_bytes))
+            return ArchiveVideo(await _wait_for_file_user(reading))
+    return ArchiveFailure(
+        "decode", "incomplete or oversized MP4", retryable=size < _MAX_MP4_BYTES
+    )
+
+
+def _continuous_frames(frames: Path) -> bool:
+    with frames.open(encoding="ascii") as frame_log:
+        pts = [
+            int(line.split(",")[2]) for line in frame_log if not line.startswith("#")
+        ]
+    gaps = [right - left for left, right in pairwise(pts)]
+    if not gaps or min(gaps) <= 0:
+        return False
+    return max(gaps) <= min(
+        _MAX_RECORDING_FRAME_GAP_SECONDS * VIDEO_CLOCK_TICKS_PER_SECOND,
+        max(
+            _RECORDING_GAP_TOLERANCE_SECONDS * VIDEO_CLOCK_TICKS_PER_SECOND,
+            _RECORDING_GAP_FRAME_PERIODS * median(gaps),
+        ),
+    )
+
+
 async def _wait_for_file_user[T](work: asyncio.Future[T]) -> T:
     try:
         return await asyncio.shield(work)
@@ -857,7 +1301,10 @@ async def _run_ffmpeg(
 
 
 async def _start_ffmpeg(
-    ffmpeg: str, *args: str, seek_timed_out: asyncio.Event | None
+    ffmpeg: str,
+    *args: str,
+    seek_timed_out: asyncio.Event | None,
+    stdout: int = asyncio.subprocess.DEVNULL,
 ) -> asyncio.subprocess.Process | None:
     if seek_timed_out is not None and seek_timed_out.is_set():
         return None
@@ -870,7 +1317,7 @@ async def _start_ffmpeg(
             "error",
             "-y",
             *args,
-            stdout=asyncio.subprocess.DEVNULL,
+            stdout=stdout,
             stderr=asyncio.subprocess.DEVNULL,
             env={
                 key: os.environ[key]
