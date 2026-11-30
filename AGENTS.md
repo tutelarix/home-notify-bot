@@ -58,6 +58,9 @@ for BotFather and recipient setup. Normal shutdown returns exit code 0.
   feasible options, describe what the user would experience with each one,
   and recommend an option. Get the user's approval before implementing the
   affected behavior.
+- Confirm ambiguous or conflicting requirements with the user. Obtain explicit
+  approval before changing an agreed requirement or adding a new one, including
+  when an independent review proposes the change.
 
 - After each implementation step, have a separate agent review the uncommitted
   task changes, including staged, unstaged, and relevant untracked changes.
@@ -65,10 +68,10 @@ for BotFather and recipient setup. Normal shutdown returns exit code 0.
 - Verify the findings. After fixing confirmed issues within the agreed scope,
   check the fixes and run another independent review of the updated changes.
 - Assess each finding against the supported use cases, expected scale, and
-  project complexity. If a scenario is very unlikely, discuss its likelihood,
-  impact, and the cost and regression risk of a fix with the user. Recommend
-  whether to fix or accept it, and wait for the user's decision before changing
-  the affected behavior.
+  project complexity. For a rare scenario, explain what must happen for it to
+  occur, the user-visible impact, and the effort and regression risk of a fix.
+  Recommend fixing or deferring it and wait for the user's explicit decision
+  before implementing the fix or treating the scenario as an accepted limitation.
 - Check the agreed requirements and the relevant known limitations in the
   project documentation before classifying a finding. Behavior covered by a
   user-approved limitation is acceptable within that scope. If the finding
