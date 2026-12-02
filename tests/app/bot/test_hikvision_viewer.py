@@ -11,10 +11,10 @@ import sqlite3
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from unittest.mock import Mock, patch
 
 import httpx
@@ -39,6 +39,7 @@ from app.hikvision.hikvision_archive import (
     ArchiveFailure,
     ArchiveVideo,
     HikvisionArchive,
+    recording_end_at,
 )
 from app.hikvision.hikvision_client import (
     CameraSource,
@@ -390,6 +391,9 @@ async def test_alert_keeps_collage_and_playable_recording_without_webrtc(
     monkeypatch.setattr("app.bot.hikvision_monitor.which", lambda _: _FFMPEG)
     monkeypatch.setattr(HikvisionArchive, "collage", collage)
     monkeypatch.setattr(HikvisionArchive, "recording", recording)
+    monkeypatch.setattr(
+        "app.bot.hikvision_recording.recording_end_at", lambda _: datetime.now(UTC)
+    )
     monkeypatch.setattr(HTTPXRequest, "do_request", request)
     await app.start()
     try:
@@ -1673,6 +1677,9 @@ async def test_archive_failure_controls_when_the_recording_can_be_retried(
 
     monkeypatch.setattr(HikvisionClient, "camera_sources", sources)
     monkeypatch.setattr(HikvisionArchive, "recording", recording)
+    monkeypatch.setattr(
+        "app.bot.hikvision_recording.recording_end_at", lambda _: datetime.now(UTC)
+    )
     monkeypatch.setattr("app.bot.hikvision_recording._CATALOG_RETRY_SECONDS", 0)
     config = _recording_config(tmp_path).hikvision
     assert config is not None
@@ -1710,6 +1717,365 @@ async def test_archive_failure_controls_when_the_recording_can_be_retried(
             assert calls == 2
     finally:
         await viewer.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seek_after_eviction", "ready_at", "expected_status"),
+    [
+        pytest.param(False, 75, 206, id="early-75s"),
+        pytest.param(False, 63, 206, id="early-63s"),
+        pytest.param(False, None, 503, id="early-unavailable"),
+        pytest.param(True, 48, 206, id="seek"),
+        pytest.param(True, None, 410, id="expired-in-queue"),
+    ],
+)
+async def test_mp4_range_request_waits_for_recording_preparation(
+    tmp_path: Path,
+    agent: _Agent,
+    monkeypatch: pytest.MonkeyPatch,
+    seek_after_eviction: bool,
+    ready_at: int | None,
+    expected_status: int,
+) -> None:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0.0
+    catalog_read = asyncio.Event()
+    request_entered = asyncio.Event()
+    frame_time_checked = asyncio.Event()
+    rendering = asyncio.Event()
+    finish_rendering = asyncio.Event()
+    finish_fresh_jobs = asyncio.Event()
+    fresh_jobs = 0
+    opened = start + timedelta(seconds=1)
+    clip = ArchiveVideo(b"fixture-mp4")
+    reads = 0
+    media = HikvisionRecordings.media
+
+    class RecorderClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(start.timestamp() + elapsed, tz)
+
+    def recording_end(event: datetime) -> datetime:
+        frame_time_checked.set()
+        return recording_end_at(event)
+
+    async def sources(self: HikvisionClient) -> dict[int, CameraSource]:
+        catalog_read.set()
+        return {2: CameraSource("fixture-device", 1, "Entry")}
+
+    async def recording(
+        self: HikvisionArchive, occurred_at: datetime, **kwargs: Any
+    ) -> ArchiveVideo | ArchiveFailure:
+        nonlocal fresh_jobs, reads
+        if occurred_at != opened:
+            fresh_jobs += 1
+            await finish_fresh_jobs.wait()
+            return clip
+        reads += 1
+        if seek_after_eviction and reads == 1:
+            return clip
+        rendering.set()
+        await finish_rendering.wait()
+        if ready_at is None:
+            return ArchiveFailure("recording", "deadline")
+        return clip
+
+    async def track_media(
+        self: HikvisionRecordings, token: str
+    ) -> ArchiveVideo | RecordingStatus:
+        request_entered.set()
+        return await media(self, token)
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    monkeypatch.setattr(
+        "app.bot.hikvision_recording.time", lambda: start.timestamp() + elapsed
+    )
+    monkeypatch.setattr(HikvisionClient, "camera_sources", sources)
+    monkeypatch.setattr(HikvisionArchive, "recording", recording)
+    monkeypatch.setattr(HikvisionRecordings, "media", track_media)
+    if not seek_after_eviction:
+        monkeypatch.setattr("app.bot.hikvision_recording.datetime", RecorderClock)
+        monkeypatch.setattr(
+            "app.bot.hikvision_recording.recording_end_at", recording_end
+        )
+    config = _recording_config(tmp_path).hikvision
+    assert config is not None
+    viewer = HikvisionViewer(_VIEWERS, recordings=HikvisionRecordings(config, tmp_path))
+    viewer.start()
+    try:
+        await _wait_for_origin(viewer)
+        await asyncio.wait_for(catalog_read.wait(), timeout=2)
+        url = viewer.register_recording(
+            CameraEvent(2, opened, EventKind.INTRUSION, "Entry")
+        )
+        assert url is not None
+        path = url.removeprefix(_ORIGIN)
+        headers = agent.forwarded_headers(_VIEWERS[0])
+        range_headers = {**headers, "Range": "bytes=0-1"}
+        async with httpx.AsyncClient(
+            base_url=agent.local_origin, trust_env=False, timeout=None
+        ) as client:
+            if seek_after_eviction:
+                first = await client.get(path + "/video.mp4", headers=range_headers)
+                assert first.status_code == 206
+                assert reads == 1
+                request_entered.clear()
+                elapsed += 24 * 60 * 60 - 5 if expected_status == 410 else 121
+                await _SLEEP(0.01)
+                for offset in (1, 2):
+                    occurred_at = start + timedelta(seconds=elapsed + offset)
+                    fresh = viewer.register_recording(
+                        CameraEvent(2, occurred_at, EventKind.INTRUSION, "Entry")
+                    )
+                    assert fresh is not None
+                    fresh_path = fresh.removeprefix(_ORIGIN)
+                    # Continue polling until the captured link can start its job.
+                    async with asyncio.timeout(2):
+                        while fresh_jobs < offset:
+                            pending = await client.get(fresh_path, headers=headers)
+                            assert pending.status_code == 202
+                            await _SLEEP(0.01)
+            else:
+                elapsed = 1
+
+            request = asyncio.create_task(
+                client.get(path + "/video.mp4", headers=range_headers)
+            )
+            try:
+                await asyncio.wait_for(request_entered.wait(), timeout=2)
+                await _SLEEP(0.01)
+                if expected_status == 410:
+                    elapsed += 131
+                elif seek_after_eviction:
+                    elapsed += 85
+                    await _SLEEP(0.01)
+                    assert not request.done()
+                    finish_fresh_jobs.set()
+                    await asyncio.wait_for(rendering.wait(), timeout=2)
+                    assert ready_at is not None
+                    elapsed += ready_at
+                else:
+                    await asyncio.wait_for(frame_time_checked.wait(), timeout=2)
+                    assert not rendering.is_set()
+                    elapsed += 27
+                    await asyncio.wait_for(rendering.wait(), timeout=2)
+                    elapsed += (ready_at if ready_at is not None else 87) - 27
+                await _SLEEP(0.01)
+                finish_rendering.set()
+                result = await asyncio.wait_for(request, timeout=2)
+                assert result.status_code == expected_status
+                if expected_status == 206:
+                    assert result.content == b"fi"
+                    assert result.headers["Content-Range"] == "bytes 0-1/11"
+                else:
+                    assert result.content == b""
+            finally:
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+    finally:
+        await viewer.stop()
+
+
+@pytest.mark.asyncio
+async def test_recordings_prepare_ready_links_in_order_and_share_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    first, second, seek, newcomer, fresh = (
+        start + timedelta(seconds=offset) for offset in (1, 2, 3, 4, 100)
+    )
+    events = (first, second, seek, newcomer, fresh)
+    now = start + timedelta(seconds=60)
+    clock_offset = 0.0
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    catalog_read = asyncio.Event()
+    eligible = {event: asyncio.Event() for event in events}
+    rendering = {event: asyncio.Event() for event in events}
+    finish = {event: asyncio.Event() for event in events}
+    reads: list[datetime] = []
+    requests: list[asyncio.Task[ArchiveVideo | RecordingStatus]] = []
+    clip = ArchiveVideo(b"fixture-mp4")
+
+    class RecorderClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(now.timestamp(), tz)
+
+    async def sources(self: HikvisionClient) -> dict[int, CameraSource]:
+        catalog_read.set()
+        return {2: CameraSource("fixture-device", 1, "Entry")}
+
+    async def recording(
+        self: HikvisionArchive, occurred_at: datetime, **kwargs: Any
+    ) -> ArchiveVideo:
+        reads.append(occurred_at)
+        rendering[occurred_at].set()
+        await finish[occurred_at].wait()
+        return clip
+
+    def recording_end(event: datetime) -> datetime:
+        eligible[event].set()
+        return recording_end_at(event)
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + clock_offset)
+    monkeypatch.setattr("app.bot.hikvision_recording.time", start.timestamp)
+    monkeypatch.setattr("app.bot.hikvision_recording.datetime", RecorderClock)
+    monkeypatch.setattr("app.bot.hikvision_recording.recording_end_at", recording_end)
+    monkeypatch.setattr(HikvisionClient, "camera_sources", sources)
+    monkeypatch.setattr(HikvisionArchive, "recording", recording)
+    config = _recording_config(tmp_path).hikvision
+    assert config is not None
+    service = HikvisionRecordings(config, tmp_path)
+    await service.start()
+    try:
+        async with asyncio.timeout(3):
+            await catalog_read.wait()
+            tokens = {}
+            for event in events:
+                token = service.register(
+                    CameraEvent(2, event, EventKind.INTRUSION, "Entry")
+                )
+                assert token is not None
+                tokens[event] = token
+
+            for event in (fresh, first, second):
+                requests.append(asyncio.create_task(service.media(tokens[event])))
+                await eligible[event].wait()
+                if event != fresh:
+                    await rendering[event].wait()
+            assert reads == [first, second]
+
+            requests.append(asyncio.create_task(service.media(tokens[seek])))
+            await eligible[seek].wait()
+            requests.append(asyncio.create_task(service.media(tokens[seek])))
+            requests.append(asyncio.create_task(service.media(tokens[newcomer])))
+            await eligible[newcomer].wait()
+            assert reads == [first, second]
+
+            finish[first].set()
+            await rendering[seek].wait()
+            assert reads == [first, second, seek]
+            finish[second].set()
+            await rendering[newcomer].wait()
+            assert reads == [first, second, seek, newcomer]
+            finish[seek].set()
+            finish[newcomer].set()
+
+        # Simulate the wall clock moving 12 seconds back during the initial wait.
+        now = recording_end_at(fresh) - timedelta(seconds=12)
+        clock_offset += 68
+        await _SLEEP(0.01)
+        assert not rendering[fresh].is_set()
+        now = recording_end_at(fresh)
+        clock_offset += 13
+        async with asyncio.timeout(3):
+            await rendering[fresh].wait()
+            finish[fresh].set()
+            assert await asyncio.gather(*requests) == [clip] * len(requests)
+        assert reads == [first, second, seek, newcomer, fresh]
+    finally:
+        await service.stop()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_recording_keeps_queue_position_after_the_range_request_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    epoch = datetime(2026, 1, 1, tzinfo=UTC)
+    elapsed = 0.0
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    names = "ABCDEFGH"
+    dates = {
+        name: epoch + timedelta(seconds=index) for index, name in enumerate(names, 1)
+    }
+    by_date = {date: name for name, date in dates.items()}
+    checking = {name: asyncio.Event() for name in names}
+    started = {name: asyncio.Event() for name in names}
+    finish = {name: asyncio.Event() for name in names}
+    catalog_read = asyncio.Event()
+    order: list[str] = []
+    requests: dict[str, asyncio.Task[ArchiveVideo | RecordingStatus]] = {}
+    tokens: dict[str, str] = {}
+    clip = ArchiveVideo(b"fixture-mp4")
+
+    async def sources(self: HikvisionClient) -> dict[int, CameraSource]:
+        catalog_read.set()
+        return {2: CameraSource("fixture-device", 1, "Entry")}
+
+    def recording_end(event: datetime) -> datetime:
+        checking[by_date[event]].set()
+        return recording_end_at(event)
+
+    async def recording(
+        self: HikvisionArchive, occurred_at: datetime, **kwargs: Any
+    ) -> ArchiveVideo:
+        name = by_date[occurred_at]
+        order.append(name)
+        started[name].set()
+        await finish[name].wait()
+        return clip
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    monkeypatch.setattr(
+        "app.bot.hikvision_recording.time", lambda: epoch.timestamp() + elapsed
+    )
+    monkeypatch.setattr("app.bot.hikvision_recording.recording_end_at", recording_end)
+    monkeypatch.setattr(HikvisionClient, "camera_sources", sources)
+    monkeypatch.setattr(HikvisionArchive, "recording", recording)
+    config = _recording_config(tmp_path).hikvision
+    assert config is not None
+    service = HikvisionRecordings(config, tmp_path)
+    await service.start()
+
+    async def open_clip(name: str) -> None:
+        requests[name] = asyncio.create_task(service.media(tokens[name]))
+        await asyncio.wait_for(checking[name].wait(), 2)
+
+    async def finish_pair(pair: str, next_pair: str) -> None:
+        for name in pair:
+            finish[name].set()
+        for name in next_pair:
+            await asyncio.wait_for(started[name].wait(), 2)
+
+    try:
+        await asyncio.wait_for(catalog_read.wait(), 2)
+        for name, date in dates.items():
+            token = service.register(CameraEvent(2, date, EventKind.INTRUSION, "Entry"))
+            assert token is not None
+            tokens[name] = token
+
+        for name in "ABCDEFG":
+            await open_clip(name)
+        assert order == list("AB")
+        elapsed = 40
+        await open_clip("H")
+        elapsed = 50
+        await finish_pair("AB", "CD")
+        elapsed = 100
+        await finish_pair("CD", "EF")
+
+        elapsed = 131
+        assert await asyncio.wait_for(requests["G"], 2) is RecordingStatus.UNAVAILABLE
+        assert await service.resolve(tokens["G"]) is RecordingStatus.WAITING
+        elapsed = 150
+        finish["E"].set()
+        async with asyncio.timeout(2):
+            while len(order) == 6:
+                await _SLEEP(0.01)
+        assert order == list("ABCDEFG")
+        finish["F"].set()
+        await asyncio.wait_for(started["H"].wait(), 2)
+        assert order == list(names)
+    finally:
+        await service.stop()
+        await asyncio.gather(*requests.values(), return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -2502,7 +2868,9 @@ async def test_recording_links_survive_grouped_events_media_and_restart(
                 assert session.json()["id"] == f"fixture-peer-{channel}"
             pending = await client.get(path, headers=headers)
             assert pending.status_code == 202
+            assert 'http-equiv="refresh"' in pending.text
             assert translate("hikvision.viewer.recording_waiting") in pending.text
+            assert (await client.get(path, headers=headers)).status_code == 202
             prepare_clip.set()
             page = await ready(client, path, headers)
             assert page.status_code == 200 and "video.mp4" in page.text

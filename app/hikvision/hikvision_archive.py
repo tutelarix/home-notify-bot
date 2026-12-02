@@ -40,6 +40,7 @@ _SEARCH_PATH = "/ISAPI/ContentMgmt/search"
 _DOWNLOAD_PATH = "/ISAPI/ContentMgmt/download"
 _XML_HEADERS = {"Content-Type": "application/xml"}
 _ARCHIVE_BUDGET_SECONDS = 60
+MAX_RECORDING_PREPARATION_SECONDS = 2 * _ARCHIVE_BUDGET_SECONDS
 _ARCHIVE_ACCESS_DENIED = {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}
 _DECODER_BUDGET_SECONDS = 24
 _FFMPEG_VERSION_TIMEOUT_SECONDS = 5
@@ -60,7 +61,7 @@ _RECORDING_REDOWNLOAD_SECONDS = 4
 _MAX_RECORDING_REDOWNLOAD_SECONDS = 16
 _FRAME_OFFSETS_SECONDS = (-1, 1, 6)
 _RECORDING_BEFORE_SECONDS = 3
-_RECORDING_AFTER_SECONDS = 12
+_RECORDING_AFTER_SECONDS = 27
 _RECORDING_AUDIO_SAMPLE_RATE_HZ = 48_000
 _RECORDING_PROBE_DURATION_US = (
     VIDEO_PTS_MODULUS * 1_000_000 // VIDEO_CLOCK_TICKS_PER_SECOND
@@ -75,8 +76,21 @@ _MAX_XML_BYTES = 256 * 1024
 _MAX_RECORDING_MIB = 96
 _MAX_RECORDING_BYTES = _MAX_RECORDING_MIB * 1024 * 1024
 _MAX_JPEG_BYTES = 1024 * 1024
-_MAX_MP4_BYTES = 16 * 1024 * 1024
+_MAX_MP4_BYTES = 32 * 1024 * 1024
 _XML_CHUNK_BYTES = 64 * 1024
+
+
+def recording_end_at(opened_at: datetime) -> datetime:
+    """
+    Calculate the instant at which the full event recording can exist.
+
+    :param opened_at: First event timestamp with an explicit recorder offset.
+    :return: End of the recording window in UTC.
+    :raises ValueError: If the event timestamp lacks a time zone.
+    """
+    if opened_at.utcoffset() is None:
+        raise ValueError("The event timestamp requires a time zone.")
+    return opened_at.astimezone(UTC) + timedelta(seconds=_RECORDING_AFTER_SECONDS)
 
 
 async def recording_ffmpeg() -> str | None:
@@ -333,9 +347,8 @@ class HikvisionArchive:
             start = (origin - timedelta(seconds=_RECORDING_BEFORE_SECONDS)).astimezone(
                 zone
             )
-            end = (origin + timedelta(seconds=_RECORDING_AFTER_SECONDS)).astimezone(
-                zone
-            )
+            end_utc = recording_end_at(opened_at)
+            end = end_utc.astimezone(zone)
             if start.utcoffset() != end.utcoffset() or any(
                 t.replace(fold=0).utcoffset() != t.replace(fold=1).utcoffset()
                 for t in (start, end)
@@ -344,10 +357,15 @@ class HikvisionArchive:
                     "prepare", "ambiguous recorder clock time", retryable=False
                 )
             lower, upper = start.replace(tzinfo=None), end.replace(tzinfo=None)
+            remaining = (end_utc - datetime.now(UTC)).total_seconds()
+            if remaining > 0:
+                # Future recorder timestamps must not keep the job waiting indefinitely.
+                async with asyncio.timeout(_ARCHIVE_BUDGET_SECONDS):
+                    await asyncio.sleep(remaining)
             stage = "queue"
             async with asyncio.timeout(_ARCHIVE_BUDGET_SECONDS), self._slots:
                 return await self._recording_interval(
-                    track_id, lower, upper, end, confirm_segment, progress
+                    track_id, lower, upper, end_utc, confirm_segment, progress
                 )
         except _OversizedRecording:
             return ArchiveFailure(
@@ -378,7 +396,7 @@ class HikvisionArchive:
         track_id: int,
         lower: datetime,
         upper: datetime,
-        end: datetime,
+        end_utc: datetime,
         confirm_segment: Callable[[str, datetime], Awaitable[bool | ArchiveFailure]]
         | None,
         progress: _RecordingProgress,
@@ -388,11 +406,7 @@ class HikvisionArchive:
         retry_after: datetime | None = None
         retry_delay = _RECORDING_REDOWNLOAD_SECONDS
         failure: ArchiveFailure | None = None
-        end_utc = end.astimezone(UTC)
         pending_until = end_utc + timedelta(seconds=_ARCHIVE_BUDGET_SECONDS)
-        remaining = (end_utc - datetime.now(UTC)).total_seconds()
-        if remaining > 0:
-            await asyncio.sleep(remaining)
         with TemporaryDirectory(prefix="hikvision-event-") as folder:
             directory = Path(folder)
             input_file = directory / "recording.ps"

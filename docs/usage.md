@@ -536,7 +536,7 @@ Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-se
 When remote viewing is ready, the camera alert can include an event recording
 link. It refers to that alert's first trigger and remains the same when the bot
 adds event lines or a collage. An allowed viewer can open the link for 24 hours
-to request a 15-second clip, from three seconds before the first event to twelve
+to request a 30-second clip, from three seconds before the first event to 27
 seconds after it. The clip includes audio from the same interval when the archive
 has an audio track. For supported Hikvision archives, the bot corrects a stable
 audio clock offset when the packets and track coverage agree throughout the file.
@@ -546,12 +546,19 @@ the available camera identifiers, including a serial number or port reported on
 its own. The recorder channel and first event time identify the archive lookup.
 A confirmed serial and port keep the same link valid if the camera is renamed.
 The page reports when a recording is still being prepared or cannot be confirmed.
+If the link is opened before the end of the clip, the page refreshes while
+waiting for the last frames. Recordings join the preparation queue once that
+time has passed. The bot prepares up to two recordings at a time, in queue
+order. Requests for the same recording share one job. If a direct MP4 request
+times out while the recording is queued, opening the same link again keeps its
+place. The 60-second archive preparation budget starts when the job has a slot.
 After a temporary recorder failure, opening the same link again after five
 seconds can restart preparation. If the camera catalog was unavailable when
 the link was issued, the link retains the original event and known camera
 details, including after a bot restart. When preparing a clip, the viewer
 rechecks the camera catalog before each segment download and after rendering.
-Repeated requests can use the already verified clip from the cache. If the catalog
+The finished MP4 is limited to 32 MiB. Repeated requests can use the verified
+clip from the in-memory cache for up to two minutes. If the catalog
 temporarily omits a channel or a detail needed to confirm an already stored
 link, the link remains available for another attempt. The known limitations
 below cover cases where a new link may fail before it is stored.

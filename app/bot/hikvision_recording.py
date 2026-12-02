@@ -31,10 +31,12 @@ from app.core.config import (
     sqlite_file_uri,
 )
 from app.hikvision.hikvision_archive import (
+    MAX_RECORDING_PREPARATION_SECONDS,
     MIN_RECORDING_FFMPEG_VERSION,
     ArchiveFailure,
     ArchiveVideo,
     HikvisionArchive,
+    recording_end_at,
     recording_ffmpeg,
 )
 from app.hikvision.hikvision_client import (
@@ -54,7 +56,10 @@ _CATALOG_RETRY_SECONDS = 1
 _MAX_VIDEO_JOBS = 2
 _LINK_TOKEN = re.compile(r"(?P<issued>[0-9]{1,12})\.[0-9a-f]{32}")
 _SQLITE_TIMEOUT_SECONDS = 2
-_MEDIA_WAIT_SECONDS = 70
+_MEDIA_LINK_LOOKUP_ALLOWANCE_SECONDS = 10
+_MEDIA_PHASE_WAIT_SECONDS = (
+    MAX_RECORDING_PREPARATION_SECONDS + _MEDIA_LINK_LOOKUP_ALLOWANCE_SECONDS
+)
 _ARCHIVE_MAIN_STREAM_SUFFIX = "01"
 _RECORDER_ZONE = ZoneInfo("Europe/Kyiv")
 _LOGGER = logging.getLogger(LOGGER_NAME)
@@ -118,6 +123,12 @@ class _Catalog:
     unchanged_since: dict[int, datetime]
 
 
+@dataclass(frozen=True, slots=True)
+class _RecordingJob:
+    task: asyncio.Task[ArchiveVideo | RecordingStatus]
+    preparing: asyncio.Event
+
+
 class HikvisionRecordings:
     """
     Bind a protected viewer link to one camera and first event for 24 hours.
@@ -136,7 +147,8 @@ class HikvisionRecordings:
         self._database_lock = Lock()
         self._scope = _fingerprint(config.recorder.address, config.recorder.username)
         self._captures: dict[str, asyncio.Task[None]] = {}
-        self._jobs: dict[str, asyncio.Task[ArchiveVideo | RecordingStatus]] = {}
+        self._jobs: dict[str, _RecordingJob] = {}
+        self._preparation_slots = asyncio.Semaphore(_MAX_VIDEO_JOBS)
         self._cache: OrderedDict[
             str, tuple[ArchiveVideo | RecordingStatus, asyncio.TimerHandle]
         ] = OrderedDict()
@@ -216,8 +228,12 @@ class HikvisionRecordings:
             return RecordingStatus.UNAVAILABLE
         if cached := self._cache.get(token):
             return cached[0]
-        if token not in self._jobs and len(self._jobs) < _MAX_VIDEO_JOBS:
-            self._jobs[token] = asyncio.create_task(self._prepare(token, link))
+        if token not in self._jobs:
+            preparing = asyncio.Event()
+            task = asyncio.create_task(
+                self._prepare(token, link, int(match["issued"]), preparing)
+            )
+            self._jobs[token] = _RecordingJob(task, preparing)
         return RecordingStatus.WAITING
 
     async def media(self, token: str) -> ArchiveVideo | RecordingStatus:
@@ -227,28 +243,31 @@ class HikvisionRecordings:
         :param token: URL token identifying the event.
         :return: MP4 data or a terminal state for this request.
         """
+        match = _LINK_TOKEN.fullmatch(token)
+        if match is None:
+            return RecordingStatus.UNAVAILABLE
+        expires_at = int(match["issued"]) + _LINK_LIFETIME_SECONDS
         try:
-            async with asyncio.timeout(_MEDIA_WAIT_SECONDS):
+            loop = asyncio.get_running_loop()
+            async with asyncio.timeout(_MEDIA_PHASE_WAIT_SECONDS) as deadline:
                 while (result := await self.resolve(token)) is RecordingStatus.WAITING:
                     task = self._captures.get(token)
                     if task is not None:
                         await asyncio.shield(task)
                     elif job := self._jobs.get(token):
-                        result = await asyncio.shield(job)
-                        if (
-                            time() - int(token.split(".", 1)[0])
-                            >= _LINK_LIFETIME_SECONDS
-                        ):
+                        await job.preparing.wait()
+                        deadline.reschedule(loop.time() + _MEDIA_PHASE_WAIT_SECONDS)
+                        result = await asyncio.shield(job.task)
+                        if time() >= expires_at:
                             return RecordingStatus.EXPIRED
                         return result
-                    elif self._jobs:
-                        await asyncio.wait(
-                            tuple(self._jobs.values()),
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
                 return result
         except TimeoutError:
-            return RecordingStatus.UNAVAILABLE
+            return (
+                RecordingStatus.EXPIRED
+                if time() >= expires_at
+                else RecordingStatus.UNAVAILABLE
+            )
 
     async def stop(self) -> None:
         """
@@ -257,8 +276,14 @@ class HikvisionRecordings:
         self._stopping = True
         jobs = tuple(self._jobs.values())
         for job in jobs:
-            job.cancel()
-        await asyncio.gather(*self._captures.values(), *jobs, return_exceptions=True)
+            job.preparing.set()
+            job.task.cancel()
+        await asyncio.gather(
+            *self._captures.values(),
+            *(job.task for job in jobs),
+            return_exceptions=True,
+        )
+        self._jobs.clear()
         catalog = (self._catalog,) if self._catalog is not None else ()
         for task in catalog:
             task.cancel()
@@ -384,25 +409,61 @@ class HikvisionRecordings:
         self._last_catalog = catalog
         return catalog
 
-    async def _prepare(self, token: str, link: _Link) -> ArchiveVideo | RecordingStatus:
+    async def _prepare(
+        self, token: str, link: _Link, issued: int, preparing: asyncio.Event
+    ) -> ArchiveVideo | RecordingStatus:
         try:
-            try:
-                ready = (
-                    await self._confirm_camera(token, link) if link.pending else link
-                )
-                result = (
-                    ready
-                    if isinstance(ready, RecordingStatus)
-                    else await self._load_clip(token, ready)
-                )
-            except HikvisionError as error:
-                result = _source_failure(error.status_code)
-            except OSError, sqlite3.Error, NotImplementedError:
-                result = RecordingStatus.UNAVAILABLE
-            self._remember(token, result)
-            return result
+            loop = asyncio.get_running_loop()
+            end = recording_end_at(link.opened_at)
+            expires_at = issued + _LINK_LIFETIME_SECONDS
+            async with asyncio.timeout(None) as frame_wait:
+                while True:
+                    valid_for = expires_at - time()
+                    if valid_for <= 0:
+                        return RecordingStatus.EXPIRED
+                    remaining = (end - datetime.now(UTC)).total_seconds()
+                    if remaining > 0:
+                        if frame_wait.when() is None:
+                            frame_wait.reschedule(
+                                loop.time() + _MEDIA_PHASE_WAIT_SECONDS
+                            )
+                        await asyncio.sleep(min(remaining, valid_for))
+                        continue
+                    # HTTP requests have their own deadlines. Keep the recording
+                    # in the FIFO even if every current request stops waiting.
+                    frame_wait.reschedule(None)
+                    async with self._preparation_slots:
+                        if time() >= expires_at:
+                            return RecordingStatus.EXPIRED
+                        # The wall clock can change while a job waits for a slot.
+                        if end > datetime.now(UTC):
+                            continue
+                        preparing.set()
+                        result = await self._prepare_clip(token, link)
+                        self._remember(token, result)
+                        return result
+        except TimeoutError:
+            return RecordingStatus.RETRY_LATER
+        except OverflowError, ValueError:
+            return RecordingStatus.UNAVAILABLE
         finally:
             self._jobs.pop(token, None)
+            preparing.set()
+
+    async def _prepare_clip(
+        self, token: str, link: _Link
+    ) -> ArchiveVideo | RecordingStatus:
+        try:
+            ready = await self._confirm_camera(token, link) if link.pending else link
+            return (
+                ready
+                if isinstance(ready, RecordingStatus)
+                else await self._load_clip(token, ready)
+            )
+        except HikvisionError as error:
+            return _source_failure(error.status_code)
+        except OSError, sqlite3.Error, NotImplementedError:
+            return RecordingStatus.UNAVAILABLE
 
     async def _load_clip(
         self, token: str, link: _Link
