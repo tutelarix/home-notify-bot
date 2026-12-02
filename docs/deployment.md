@@ -4,6 +4,51 @@ First obtain the version you want to run, then use its own `scripts/deploy.py`
 to set up and start it on macOS, Ubuntu, or Windows. The script uses the project
 containing it; it does not clone repositories or change versions.
 
+## Quick deployment
+
+1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and
+   extract the complete bot release you want to run. Use its own `scripts/deploy.py`.
+   uv can install Python 3.14 for the bot. On upgrade, stop the old bot with
+   Ctrl+C and extract the new release to a separate directory. Run **Start**
+   from the new release under the same OS account to reuse your settings.
+2. Install the tools for your Hikvision features. The bot can send text alerts
+   with just the recorder settings.
+
+   | Feature | Tools | Check in the terminal |
+   | --- | --- | --- |
+   | Collage | [FFmpeg](https://ffmpeg.org/download.html) | `ffmpeg -version` |
+   | Event recording | ngrok and a numbered FFmpeg release **9.0.2 or later** with `libx264` | `ffmpeg -version` and `ffmpeg -encoders` |
+   | Live | ngrok, [go2rtc v1.10.0](https://github.com/AlexxIT/go2rtc/releases/tag/v1.10.0) and a [Cloudflare TURN key](https://developers.cloudflare.com/realtime/turn/generate-credentials/#create-a-turn-key) | `go2rtc -version` |
+
+   Choose the package for your OS and CPU. Use `go2rtc.exe` on Windows and
+   `go2rtc` on macOS or Linux. Rename the extracted binary if it has a platform
+   suffix. On macOS or Linux, run `chmod +x ./go2rtc` if needed. Add tool
+   directories to `PATH` and reopen the terminal before running the checks.
+
+3. For either video button, install ngrok for
+   [macOS](https://ngrok.com/download/macos), [Windows](https://ngrok.com/download/windows),
+   or [Linux](https://ngrok.com/download/linux). Under the same OS account that
+   will run the bot, configure the [ngrok authtoken](https://dashboard.ngrok.com/get-started/your-authtoken).
+
+   ```text
+   ngrok config add-authtoken "YOUR_AUTHTOKEN"
+   ngrok config check
+   ```
+
+4. In the extracted release directory, run `uv run --no-project scripts/deploy.py`.
+   Choose **Start** to complete initial setup with your [Telegram token and user IDs](telegram-setup.md).
+   For either video button, enable Hikvision, answer `y` at
+   **Enable Hikvision remote viewing? [y/N]**, and enter the allowed Gmail addresses.
+5. To add viewer access later or set up **Live**, stop the running bot with
+   Ctrl+C, wait for it to exit, and reopen the launcher. In **Settings → 14) Hikvision
+   remote viewing**, choose **Enable remote viewing** if you still need to add
+   the Gmail list. For **Live**, also choose **Add Cloudflare TURN credentials**
+   and enter the TURN key's **Token ID** and **API Token**. Enter `y` at the save
+   prompt for each change. Return to the main menu and choose **Start**.
+6. Once the bot is running, check `/test` and open the expected buttons in a new
+   Hikvision alert. With remote viewing enabled, a ready ngrok tunnel logs
+   `Hikvision remote viewing test page is ready.`
+
 ## Prerequisites
 
 - **uv**, installed and available in the terminal. Follow the
@@ -159,9 +204,10 @@ to discard the change.
   Choose **Edit Hikvision connection** to change the address or username for an
   existing recorder. Enter keeps the current value for that field. A changed
   connection requires a password entered through the hidden prompt before saving.
-  Choose **Edit or disable Hikvision remote viewing** to replace the private
-  Gmail viewer list. Leave the list empty and confirm with `y` to disable it.
-  Stop the bot and select **Start** to apply an edited list.
+  Open **Hikvision remote viewing** to enable viewing, edit the allowed Gmail
+  addresses or choose **Disable remote viewing** and confirm with `y`.
+  Enter at the hidden address prompt cancels the edit. Stop the bot and select
+  **Start** to apply changes.
 - **YASNO notification history**: Edit its absolute file path. Enter keeps the
   current path. The launcher checks that the location is writable and that an
   existing SQLite database uses a compatible history schema and can reserve
@@ -231,8 +277,9 @@ supported photo setup and acceptance checks.
 
 #### Hikvision remote viewing test page
 
-The optional viewer serves a protected access confirmation page and provides
-event recordings through the **Event recording** button in camera alerts.
+The optional viewer serves a protected access confirmation page and opens event
+recordings or camera streams through the **Event recording** and **Live** buttons
+in camera alerts.
 Install the native ngrok agent for [macOS](https://ngrok.com/download/macos),
 [Windows](https://ngrok.com/download/windows), or [Linux](https://ngrok.com/download/linux).
 Configure its authtoken using the ngrok instructions under the same OS account
@@ -243,7 +290,9 @@ access to its Secret Service session for the saved recorder password.
 
 During first Hikvision setup, answer `y` at **Enable Hikvision remote viewing?**
 and enter the exact permitted `@gmail.com` addresses at the hidden prompt. On an
-existing installation use **Settings → Edit or disable Hikvision remote viewing**.
+existing installation use **Settings → Hikvision remote viewing → Enable remote viewing**.
+The same menu has **Show ngrok setup instructions** and the option to edit an
+existing viewer list.
 The list lives in the private deployment settings. The bot reuses the existing
 ngrok configuration and stores no ngrok token of its own.
 Use the primary address shown by Google at sign-in. Viewer access is scoped to
@@ -277,10 +326,50 @@ If FFmpeg does not meet the recording requirement, the bot logs the reason and
 continues sending camera alerts without recording buttons. Collages remain
 available with older builds that can decode the archive.
 
-The launcher stores link metadata in `hikvision-recording-links.sqlite` next to
-`settings.json`. Links remain available for 24 hours after the alert, including
-after a restart on the same ngrok domain. Clip files are not retained in that
-database. The bot continues to send camera alerts if the saved YASNO history
+Live viewing uses the recorder's RTSP substream on its standard RTSP port.
+The recorder account needs permission to view the camera. Each camera has one
+on-demand feed shared by its viewers.
+
+#### WebRTC live viewing
+
+1. Download the [go2rtc v1.10.0 release file](https://github.com/AlexxIT/go2rtc/releases/tag/v1.10.0)
+   for the host OS and CPU architecture. Extract the archive if needed.
+   Install the executable under the name `go2rtc` on macOS or Linux, or
+   `go2rtc.exe` on Windows. Rename files with platform-specific names,
+   such as `go2rtc_darwin_arm64`, and on macOS or Linux make the file
+   executable with `chmod +x ./go2rtc` if needed. Add its directory to
+   `PATH` for the account that runs the bot. Run `go2rtc -version` in
+   the same environment that will run the bot to verify that it is discoverable.
+2. Create a dedicated TURN key in **Cloudflare → Realtime → TURN Server**.
+   Keep its **TURN Token ID** and **API Token** private.
+3. After completing initial setup with remote viewing enabled, choose
+   **Settings → Hikvision remote viewing → Add Cloudflare TURN credentials**.
+   Both inputs are hidden and the launcher stores them in the system credential
+   store. Choose **Start** to apply them. For a saved key, choose
+   **Manage Cloudflare TURN credentials → Replace credentials** or
+   **Clear credentials** in that same menu.
+
+For a manual launch, the equivalent private environment variables are
+`HIKVISION_TURN_KEY_ID` and `HIKVISION_TURN_API_TOKEN`. With credentials
+configured, go2rtc serves WebRTC and Cloudflare TURN relays its encrypted media.
+The **Live** button requires both go2rtc and configured TURN credentials.
+The bot issues a separate temporary relay credential per viewer, valid for at
+most 20 minutes, and requests revocation when the session ends. During a longer
+viewing session, the player reconnects automatically before the credential
+expires. A brief pause is possible. Google authorization stays on the ngrok viewer.
+See [known Hikvision limitations](usage.md#known-hikvision-limitations) for
+credentials issued during shutdown.
+
+Cloudflare bills against the account's shared Realtime allowance. Check
+[Realtime pricing](https://developers.cloudflare.com/realtime/sfu/platform/pricing/)
+and monitor **Realtime → TURN Server → Analytics**.
+
+The launcher stores event recording link metadata in
+`hikvision-recording-links.sqlite` next to `settings.json`. Event recording
+links remain available for 24 hours after the alert, including after a restart
+on the same ngrok domain. Live links expire after 24 hours or when the bot stops.
+Clip files are not retained in that database. The bot continues to send camera
+alerts if the saved YASNO history
 path conflicts with the link database. Protection applies even while YASNO is
 disabled. Stop the bot before moving the history. Move the database and any
 matching `-journal`, `-wal`, or `-shm` files together to a private directory,
@@ -288,10 +377,21 @@ keeping their filenames. Select the moved database as the new history path.
 SQLite can then recover any interrupted transaction. Changing the setting
 alone can leave a database at a reserved filename.
 
-To check playback, open a real alert on an iPhone over mobile data,
-seek within the clip, then reopen the
-button from the same message after it has received a collage or another
-event. Repeat on each intended host OS.
+To check playback, open **Event recording** and **Live** from a real alert on
+an iPhone over mobile data. After the collage arrives, reopen both buttons
+from the same alert. Seek within the recording. Check both buttons in the
+Telegram browser and open the viewer in Safari. With two allowed accounts,
+open the same camera at the same time. Leave playback on one device and close
+the other. Confirm the first keeps playing. Close the final viewer and allow
+30 seconds for the shared camera feed and its go2rtc process to stop.
+To test early pause in Safari, tap Play if autoplay is blocked. Once playback
+starts, tap Pause before the first camera frame. Wait at least 20 seconds
+and confirm the player stays paused. Tap Play again to resume on the same
+page. If the first frame arrives before you can pause, record this case as
+unverified.
+Check audio if the recorder supplies it, check a forwarded link from an
+unlisted account, and confirm Ctrl+C cleans up active streams. Repeat on each
+intended host OS.
 
 The HTTPS gateway can read the traffic to apply Google sign-in and access
 rules. In the ngrok account settings, use **Data Retention → Traffic Inspector →
@@ -319,6 +419,13 @@ configuration from the shared settings file. To keep the Hikvision configuration
 use a release with Hikvision support when changing settings. If the configuration
 was removed, open **Settings → Enable or disable Hikvision** when you return to a
 release with Hikvision support and enter the recorder details again.
+
+Saving settings with a release that predates WebRTC live viewing can remove
+the Cloudflare TURN setup flag from the shared settings file. When you return
+to a release with live viewing, new alerts may have no **Live** button. Restore
+it through **Settings → Hikvision remote viewing**. Choose **Add Cloudflare TURN
+credentials**, or choose **Manage Cloudflare TURN credentials → Replace
+credentials** if the menu shows that the key is still stored.
 
 ### Move a database out of an old release
 

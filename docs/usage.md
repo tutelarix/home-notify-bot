@@ -522,9 +522,9 @@ failure, the bot waits 30 seconds and tries the archive once more for the same
 event. For suitable recordings, FFmpeg seeks shortly before each confirmed
 frame window and extracts the frames in parallel. If a seek cannot supply a
 confirmed frame, the bot decodes the downloaded clip from the beginning.
-Collage and event recording jobs share a bot-wide limit of four FFmpeg processes.
-Up to two collage jobs can run at a time. Each FFmpeg process can run
-for up to 24 seconds within the archive budget. If a deadline expires during
+Collages and event recordings share a bot-wide limit of four FFmpeg processes.
+Up to two collage jobs can run at a time. Each FFmpeg process can run for up to
+24 seconds within the archive budget. If a deadline expires during
 FFmpeg processing, the bot logs the cause and keeps the text alert without
 downloading the recording again for that event.
 Each download is capped at 96 MiB. If a recording needed to verify a
@@ -564,11 +564,82 @@ may still be writing the footage, the bot retries an incomplete download
 within the existing archive time budget. The bot sends alerts without a
 recording button while the viewer is unavailable or the recorder channel is
 still unknown. A new event can trigger another camera lookup.
-See
-[viewer setup and checks](deployment.md#hikvision-remote-viewing-test-page).
+
+The **Live** button opens the camera associated with the alert. It is available
+when remote viewing is ready, go2rtc is installed, Cloudflare TURN credentials
+are configured, and the bot has identified the camera.
+If go2rtc or the TURN credentials are unavailable when the bot starts, alerts
+can still include a collage and the **Event recording** button when available.
+The bot can add the button to an existing alert once the protected route and
+camera lookup are ready. It keeps the same link through later updates and the
+collage. A live link is valid for 24 hours from issuance or until the bot stops.
+After a restart, open **Live** from a new alert. If you replaced a camera, use an
+alert for an event that occurred after the restart.
+
+The first authorized viewer starts the camera's substream. Other viewers of the
+same camera share that stream. Up to two distinct cameras can stream at once.
+If both slots are in use, try the third camera again after a slot becomes free.
+WebRTC keeps a separate session per viewer. Losing access or closing a session
+ends that viewer's feed. The shared camera process is released after 30 seconds
+without viewers.
+If a camera disconnects or its video stops advancing, the WebRTC player retries
+once. The player allows another retry after sustained playback resumes. If the
+retry fails, open the link again after the camera reconnects. If the browser
+blocks autoplay, press **Play** in the video controls. Audio is included when
+the browser can play the substream's codec.
+See [WebRTC setup](deployment.md#webrtc-live-viewing).
 
 ### Known Hikvision limitations
 
+- **Live button during tunnel reconnection.** If ngrok disconnects while the
+  bot is looking up the camera for a new alert and the recorder lookup fails
+  before ngrok reconnects, that alert can remain without a **Live** button.
+  Text delivery proceeds independently, and a later event can trigger a new lookup.
+  Recovery for the original alert is deferred by agreement because it would
+  require retaining the pending lookup across this rare combination of failures.
+  See [live link lookup](../app/bot/hikvision_viewer.py#L157).
+- **Reopening a camera during idle cleanup.** If a viewer opens the same
+  camera while its shared process is shutting down after 30 seconds without
+  viewers, the first connection attempt can fail. The player makes one
+  automatic retry. The timing window is limited to process cleanup, so handling
+  it separately is deferred by agreement. See
+  [shared feed cleanup](../app/hikvision/hikvision_webrtc.py#L341).
+- **Server-side WebRTC network isolation.** Google authorization protects the
+  signaling routes, and the bundled player configures its own connection to
+  use TURN. The native go2rtc 1.10.0 bridge still processes the SDP offered by
+  an authorized viewer and can make ICE connectivity checks over its host
+  network. Its configuration does not enforce server-side TURN-only routing.
+  Network isolation is deferred by agreement because it requires a separate
+  bridge build or host-specific networking rules. See
+  [offer forwarding](../app/bot/hikvision_viewer.py) and
+  [go2rtc WebRTC configuration](https://github.com/AlexxIT/go2rtc/blob/v1.10.0/internal/webrtc/webrtc.go)
+  (checked 2026-12-01).
+- **Cross-host RTSP redirects.** During **Live** viewing, if the configured
+  recorder sends an RTSP 301 or 302 redirect to a different host, stock go2rtc
+  v1.10.0 can reuse the recorder credentials at that destination. The bot
+  supplies the initial recorder address and credentials to go2rtc.
+  This risk remains open while the project uses the stock build.
+  A custom go2rtc build is out of scope. See
+  [RTSP feed setup](../app/hikvision/hikvision_webrtc.py#L329) and
+  [go2rtc redirect handling](https://github.com/AlexxIT/go2rtc/blob/v1.10.0/pkg/rtsp/client.go#L98-L131)
+  (checked 2026-12-02).
+- **TURN credentials issued during shutdown.** If the bot stops after
+  Cloudflare issues a temporary credential but before the issuance call
+  returns it to the viewer session, the credential can remain valid until it
+  expires, for up to 20 minutes. The session ends before opening its viewer
+  connection or delivering the credential to the player. Waiting for
+  issuance to finish is deferred by agreement because it can delay shutdown
+  and still cannot recover a response that never arrives. See
+  [viewer session cleanup](../app/hikvision/hikvision_webrtc.py#L415) and
+  [Cloudflare credential revocation](https://developers.cloudflare.com/realtime/turn/generate-credentials/#revoke-credentials)
+  (checked 2026-12-01).
+- **TURN credential issuance diagnostics.** If Cloudflare rejects a request
+  for temporary TURN credentials, **Live** shows that the feed is unavailable.
+  The application log has no TURN-specific warning for this failure. Check the
+  saved Cloudflare TURN credentials when investigating. The separate warning
+  is deferred by agreement because this rejection is uncommon in the expected
+  setup and the player already reports the failure. See
+  [WebRTC session error handling](../app/hikvision/hikvision_webrtc.py#L418).
 - **Negative audio clock correction.** The automatic correction covers the
   positive shift measured on the recorder. If the required shift is negative,
   the clip uses the original timestamps and may have out-of-sync or missing
@@ -618,11 +689,20 @@ See
   See [camera link registration](../app/bot/hikvision_recording.py#L272).
 - **Camera replacement or channel reassignment.** Restart the bot once the
   recorder shows the new camera mapping. This reloads the catalog for new
-  alerts. Changes to the mapping while the bot is running are outside the
-  supported recording workflow. Previously issued links can stay active for
-  their original 24-hour lifetime. If a link captured only the channel number,
-  the recorder can return footage from the replacement camera for that link
-  even after the restart. Use links from new alerts for the reassigned channel.
+  alerts and expires previous live-view links. Changes to the mapping while the
+  bot is running are outside the supported workflow.
+
+  If the recorder delivers an event from the old camera after the restart and
+  the event has no camera name, the new alert's **Live** button can open the
+  replacement camera on that channel. This is accepted because it requires
+  both a camera replacement and a delayed event across the restart. Open
+  **Live** from an alert for an event that occurred after the restart. See
+  [live camera binding](../app/hikvision/hikvision_live.py#L139).
+
+  Previously issued event recording links can stay active for their original
+  24-hour lifetime. If a recording link captured only the channel number, the
+  recorder can return footage from the replacement camera for that link even
+  after the restart. Use links from new alerts for the reassigned channel.
   For a same-name replacement, a delayed event from the old camera can also
   pass the link's time check if the recorder clock is ahead of the bot host.
   Both cases were reproduced with simulated events and archive data. See

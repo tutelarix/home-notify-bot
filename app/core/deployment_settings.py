@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from typing import Protocol
 
 from app.core.config import (
+    CloudflareTurnConfig,
     ConfigError,
     DeyeConfig,
     HikvisionRecorder,
@@ -28,6 +29,7 @@ from app.core.windows_credentials import WindowsCredentials
 _APPLICATION_ID = "home-notify-bot"
 _TOKEN_ACCOUNT = "telegram-bot-token"
 _HIKVISION_ACCOUNT = "hikvision-recorder"
+_HIKVISION_TURN_ACCOUNT = "hikvision-cloudflare-turn"
 _SETTINGS_FILENAME = "settings.json"
 _SETTINGS_LOCK_FILENAME = "settings.lock"
 _SCHEMA_VERSION = 1
@@ -54,6 +56,7 @@ class DeploymentSettings:
     hikvision: HikvisionRecorder | None = field(default=None, repr=False)
     hikvision_enabled: bool = False
     hikvision_viewer_emails: tuple[str, ...] = field(default=(), repr=False)
+    hikvision_turn_saved: bool = False
 
 
 class CredentialStoreUnavailable(RuntimeError):
@@ -232,6 +235,7 @@ def _decode_settings(data: object) -> DeploymentSettings:
         hikvision_viewer_emails=_decode_viewers(
             data.get("hikvision_viewer_emails", [])
         ),
+        hikvision_turn_saved=data.get("hikvision_turn_saved") is True,
     )
 
 
@@ -295,6 +299,7 @@ def save_settings(directory: Path, configuration: DeploymentSettings) -> None:
         "hikvision_address": hikvision.address if hikvision is not None else None,
         "hikvision_username": hikvision.username if hikvision is not None else None,
         "hikvision_viewer_emails": configuration.hikvision_viewer_emails,
+        "hikvision_turn_saved": configuration.hikvision_turn_saved,
     }
     directory.mkdir(mode=_PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
     temporary = None
@@ -461,3 +466,41 @@ def delete_hikvision_password(directory: Path) -> bool:
 
 def _recorder_identity(recorder: HikvisionRecorder) -> str:
     return sha256(f"{recorder.address}\0{recorder.username}".encode()).hexdigest()
+
+
+def load_hikvision_turn(directory: Path) -> CloudflareTurnConfig | None:
+    """
+    Read the optional TURN credential pair from the protected store.
+
+    :param directory: Launcher data directory.
+    :return: The stored credential pair or None if the entry is absent.
+    :raises ConfigError: If the saved credential pair is invalid.
+    :raises CredentialStoreUnavailable: If the protected store cannot be read.
+    """
+    entry = _load_secret(directory, _HIKVISION_TURN_ACCOUNT)
+    if entry is None:
+        return None
+    key_id, _, api_token = entry.partition("\n")
+    return CloudflareTurnConfig(key_id, api_token)
+
+
+def save_hikvision_turn(directory: Path, turn: CloudflareTurnConfig) -> None:
+    """
+    Store or replace both TURN credentials in a single protected entry.
+
+    :param directory: Launcher data directory.
+    :param turn: Validated TURN credential pair.
+    :raises CredentialStoreUnavailable: If the protected store cannot save the pair.
+    """
+    _save_secret(directory, _HIKVISION_TURN_ACCOUNT, f"{turn.key_id}\n{turn.api_token}")
+
+
+def delete_hikvision_turn(directory: Path) -> bool:
+    """
+    Forget the TURN credential pair in the protected store.
+
+    :param directory: Launcher data directory.
+    :return: Whether the pair was present and removed.
+    :raises CredentialStoreUnavailable: If the protected store cannot remove the pair.
+    """
+    return _delete_secret(directory, _HIKVISION_TURN_ACCOUNT)

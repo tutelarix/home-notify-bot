@@ -16,6 +16,7 @@ _YASNO_SOURCE_TIME_ZONE = "Europe/Kyiv"
 _DEFAULT_TIME_ZONE = _YASNO_SOURCE_TIME_ZONE
 HIKVISION_RECORDING_LINKS_FILENAME = "hikvision-recording-links.sqlite"
 HIKVISION_RECORDING_SIDECAR_SUFFIXES = ("-journal", "-shm", "-wal")
+_TURN_CREDENTIAL = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def sqlite_file_uri(path: Path) -> str:
@@ -213,6 +214,31 @@ class HikvisionRecorder:
 
 
 @dataclass(frozen=True, slots=True)
+class CloudflareTurnConfig:
+    """
+    Hold credentials for Cloudflare TURN without exposing either value in repr.
+    """
+
+    key_id: str = field(repr=False)
+    api_token: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        """
+        Validate the credential pair for use in the API path and header.
+
+        :raises ConfigError: If either value is empty or uses unsafe characters.
+        """
+        if not _TURN_CREDENTIAL.fullmatch(self.key_id):
+            raise ConfigError(
+                "Cloudflare TURN key ID must use letters, digits, '-' or '_'."
+            )
+        if not _TURN_CREDENTIAL.fullmatch(self.api_token):
+            raise ConfigError(
+                "Cloudflare TURN API token must use letters, digits, '-' or '_'."
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class HikvisionConfig:
     """
     Hold the recorder and runtime credentials for the Hikvision integration.
@@ -222,6 +248,7 @@ class HikvisionConfig:
     password: str = field(repr=False)
     viewer_emails: tuple[str, ...] = field(default=(), repr=False)
     viewer_data_directory: Path | None = field(default=None, repr=False)
+    turn: CloudflareTurnConfig | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """
@@ -393,5 +420,23 @@ def _load_hikvision(env: Mapping[str, str]) -> HikvisionConfig | None:
         )
         directory = None
     return HikvisionConfig(
-        HikvisionRecorder(address, username), password, viewers, directory
+        HikvisionRecorder(address, username),
+        password,
+        viewers,
+        directory,
+        turn=_load_hikvision_turn(env),
     )
+
+
+def _load_hikvision_turn(env: Mapping[str, str]) -> CloudflareTurnConfig | None:
+    key_id = env.get("HIKVISION_TURN_KEY_ID")
+    api_token = env.get("HIKVISION_TURN_API_TOKEN")
+    if key_id is None and api_token is None:
+        return None
+    try:
+        return CloudflareTurnConfig(key_id or "", api_token or "")
+    except ConfigError:
+        logging.getLogger("home_notify_bot").warning(
+            "Hikvision TURN is disabled because its credentials are incomplete or invalid."
+        )
+        return None

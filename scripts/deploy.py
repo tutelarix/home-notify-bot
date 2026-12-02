@@ -32,6 +32,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.core.config import (
+    CloudflareTurnConfig,
     ConfigError,
     DeyeConfig,
     HikvisionConfig,
@@ -46,12 +47,15 @@ from app.core.deployment_settings import (
     CredentialStoreUnavailable,
     DeploymentSettings,
     delete_hikvision_password,
+    delete_hikvision_turn,
     delete_settings,
     delete_token,
     load_hikvision_password,
+    load_hikvision_turn,
     load_settings,
     load_token,
     save_hikvision_password,
+    save_hikvision_turn,
     save_settings,
     save_token,
     settings_lock,
@@ -84,6 +88,8 @@ _HIKVISION_ENVIRONMENT_KEYS = (
     "HIKVISION_PASSWORD",
     "HIKVISION_VIEWER_EMAILS",
     "HIKVISION_VIEWER_DATA_DIRECTORY",
+    "HIKVISION_TURN_KEY_ID",
+    "HIKVISION_TURN_API_TOKEN",
 )
 
 
@@ -102,7 +108,30 @@ class _SettingsAction(Enum):
     REPLACE_HIKVISION_PASSWORD = "11"
     FORGET_HIKVISION_PASSWORD = "12"
     EDIT_HIKVISION_CONNECTION = "13"
-    EDIT_HIKVISION_VIEWERS = "14"
+    HIKVISION_REMOTE_VIEWING = "14"
+
+
+class _RemoteViewingAction(Enum):
+    BACK = "0"
+    VIEWERS = "1"
+    NGROK_SETUP = "2"
+    TURN = "3"
+    DISABLE = "4"
+
+
+class _TurnAction(Enum):
+    BACK = "0"
+    SAVE = "1"
+    CLEAR = "2"
+
+
+class _TurnStatus(Enum):
+    NOT_CONFIGURED = "Not configured"
+    SAVED = "Saved"
+    MISSING = "Credentials missing"
+    INVALID = "Credentials invalid"
+    DISABLED = "Stored, disabled"
+    UNAVAILABLE = "Credential store unavailable"
 
 
 _SETTINGS_MENU = (
@@ -121,7 +150,7 @@ _SETTINGS_MENU = (
     f"{_SettingsAction.REPLACE_HIKVISION_PASSWORD.value}) Replace Hikvision password\n"
     f"{_SettingsAction.FORGET_HIKVISION_PASSWORD.value}) Forget Hikvision password\n"
     f"{_SettingsAction.EDIT_HIKVISION_CONNECTION.value}) Edit Hikvision connection\n"
-    f"{_SettingsAction.EDIT_HIKVISION_VIEWERS.value}) Edit or disable Hikvision remote viewing\n\n"
+    f"{_SettingsAction.HIKVISION_REMOTE_VIEWING.value}) Hikvision remote viewing\n\n"
     "YASNO notification history\n"
     f"{_SettingsAction.EDIT_HISTORY_PATH.value}) Edit history path\n\n"
     "Maintenance\n"
@@ -205,6 +234,19 @@ def _read_hikvision_password(recorder: HikvisionRecorder) -> str:
     return HikvisionConfig(recorder, password).password
 
 
+def _read_hikvision_turn() -> CloudflareTurnConfig:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            key_id = getpass.getpass("Cloudflare TURN key ID (hidden): ")
+            api_token = getpass.getpass("Cloudflare TURN API token (hidden): ")
+        except getpass.GetPassWarning:
+            raise _DeploymentError(
+                "Hidden TURN credential entry needs an interactive terminal."
+            ) from None
+    return CloudflareTurnConfig(key_id, api_token)
+
+
 def _read_hikvision_recorder(
     previous: HikvisionRecorder | None = None,
 ) -> HikvisionRecorder:
@@ -234,7 +276,7 @@ def _read_hikvision_viewers() -> tuple[str, ...]:
             warnings.simplefilter("error", getpass.GetPassWarning)
             try:
                 raw = getpass.getpass(
-                    "Allowed Gmail addresses (comma-separated, hidden, Enter to disable): "
+                    "Allowed Gmail addresses (comma-separated, hidden, Enter to cancel): "
                 )
             except getpass.GetPassWarning:
                 raise _DeploymentError(
@@ -727,7 +769,35 @@ def _configure_hikvision_environment(
             )
         else:
             environment["HIKVISION_VIEWER_DATA_DIRECTORY"] = str(directory)
+        if settings.hikvision_turn_saved:
+            _configure_hikvision_turn_environment(directory, environment)
     _LOGGER.info("Hikvision: enabled.")
+
+
+def _configure_hikvision_turn_environment(
+    directory: Path, environment: dict[str, str]
+) -> None:
+    try:
+        turn = load_hikvision_turn(directory)
+    except CredentialStoreUnavailable:
+        _LOGGER.warning(
+            "Hikvision TURN is disabled because the credential store is unavailable."
+        )
+    except ConfigError:
+        _LOGGER.warning(
+            "Hikvision TURN is disabled because the saved credentials are invalid. Replace them in Settings."
+        )
+    else:
+        if turn is None:
+            _LOGGER.warning(
+                "Hikvision TURN is disabled because the saved credentials are missing. "
+                "Choose Settings > Hikvision remote viewing > Manage Cloudflare TURN credentials > Add credentials."
+            )
+        else:
+            environment.update(
+                HIKVISION_TURN_KEY_ID=turn.key_id,
+                HIKVISION_TURN_API_TOKEN=turn.api_token,
+            )
 
 
 def _wait_for_exit(process: subprocess.Popen[bytes]) -> int:
@@ -837,6 +907,13 @@ def _reset_settings(data_directory: Path) -> None:
             if unreadable or current != settings:
                 raise _DeploymentError(_SETTINGS_CHANGED)
         try:
+            delete_hikvision_turn(data_directory)
+        except CredentialStoreUnavailable:
+            _LOGGER.error(
+                "Cloudflare TURN credentials could not be removed. "
+                "Unlock the credential store and retry Reset settings."
+            )
+        try:
             delete_hikvision_password(data_directory)
         except CredentialStoreUnavailable:
             _LOGGER.error(
@@ -885,21 +962,6 @@ def _edit_hikvision(
         return
     if recorder is None:
         raise _DeploymentError("Enable Hikvision first to add a recorder.")
-    if action is _SettingsAction.EDIT_HIKVISION_VIEWERS:
-        _LOGGER.info(
-            "Hikvision remote viewing: %s.",
-            "configured" if settings.hikvision_viewer_emails else "disabled",
-        )
-        updated = replace(settings, hikvision_viewer_emails=_read_hikvision_viewers())
-        if updated != settings and _choose_enabled(
-            "Save these Hikvision viewers? [y/N]: ", default=False
-        ):
-            with _unchanged_settings(directory, settings):
-                save_settings(directory, updated)
-            _LOGGER.info("Settings saved. The viewer list applies on the next Start.")
-        else:
-            _LOGGER.info("Settings unchanged.")
-        return
     if action is _SettingsAction.EDIT_HIKVISION_CONNECTION:
         edited = _read_hikvision_recorder(recorder)
         if edited == recorder:
@@ -937,6 +999,154 @@ def _forget_hikvision_password(directory: Path) -> None:
         )
 
 
+def _turn_status(directory: Path, settings: DeploymentSettings) -> _TurnStatus:
+    try:
+        stored = load_hikvision_turn(directory)
+    except CredentialStoreUnavailable:
+        return _TurnStatus.UNAVAILABLE
+    except ConfigError:
+        return (
+            _TurnStatus.INVALID
+            if settings.hikvision_turn_saved
+            else _TurnStatus.DISABLED
+        )
+    if stored is None:
+        return (
+            _TurnStatus.MISSING
+            if settings.hikvision_turn_saved
+            else _TurnStatus.NOT_CONFIGURED
+        )
+    return _TurnStatus.SAVED if settings.hikvision_turn_saved else _TurnStatus.DISABLED
+
+
+def _manage_hikvision_turn(
+    directory: Path, settings: DeploymentSettings, status: _TurnStatus
+) -> None:
+    if status is _TurnStatus.UNAVAILABLE and not settings.hikvision_turn_saved:
+        raise _DeploymentError(
+            "Unlock the system credential store and reopen Hikvision remote viewing."
+        )
+    if status is not _TurnStatus.NOT_CONFIGURED:
+        save_label = (
+            "Add credentials"
+            if status is _TurnStatus.MISSING
+            else "Replace credentials"
+        )
+        choice = input(
+            "\nCloudflare TURN credentials\n\n"
+            f"{_TurnAction.SAVE.value}) {save_label}\n"
+            f"{_TurnAction.CLEAR.value}) Clear credentials\n"
+            f"{_TurnAction.BACK.value}) Back\n\nChoose an action: "
+        ).strip()
+        if choice == _TurnAction.BACK.value:
+            return
+        if choice == _TurnAction.CLEAR.value:
+            _clear_hikvision_turn(directory, settings)
+            return
+        if choice != _TurnAction.SAVE.value:
+            raise _DeploymentError("Unknown action.")
+
+    turn = _read_hikvision_turn()
+    if _choose_enabled(
+        "Save these Cloudflare TURN credentials? [y/N]: ", default=False
+    ):
+        with _unchanged_settings(directory, settings):
+            save_hikvision_turn(directory, turn)
+            if not settings.hikvision_turn_saved:
+                save_settings(directory, replace(settings, hikvision_turn_saved=True))
+        _LOGGER.info("Cloudflare TURN credentials saved. They apply on the next Start.")
+
+
+def _clear_hikvision_turn(directory: Path, settings: DeploymentSettings) -> None:
+    if not _choose_enabled(
+        "Clear saved Cloudflare TURN credentials? [y/N]: ", default=False
+    ):
+        return
+    with _unchanged_settings(directory, settings):
+        if settings.hikvision_turn_saved:
+            save_settings(directory, replace(settings, hikvision_turn_saved=False))
+        try:
+            removed = delete_hikvision_turn(directory)
+        except CredentialStoreUnavailable:
+            raise _DeploymentError(
+                "Cloudflare TURN is disabled. Unlock the credential store, open the Cloudflare TURN item under Hikvision remote viewing, and retry Clear credentials."
+            ) from None
+    _LOGGER.info(
+        "Cloudflare TURN credentials cleared."
+        if removed
+        else "Cloudflare TURN credentials are already absent."
+    )
+
+
+def _manage_remote_viewing(directory: Path, settings: DeploymentSettings) -> None:
+    turn_status = _turn_status(directory, settings)
+    while True:
+        viewers = settings.hikvision_viewer_emails
+        viewer_status = "Configured" if viewers else "Disabled"
+        viewer_label = (
+            "Edit allowed Gmail addresses" if viewers else "Enable remote viewing"
+        )
+        turn_action = "Add" if turn_status is _TurnStatus.NOT_CONFIGURED else "Manage"
+        disable = (
+            f"{_RemoteViewingAction.DISABLE.value}) Disable remote viewing\n"
+            if viewers
+            else ""
+        )
+        choice = input(
+            "\nHikvision remote viewing\n"
+            f"Viewer access: {viewer_status}\nCloudflare TURN: {turn_status.value}\n\n"
+            f"{_RemoteViewingAction.VIEWERS.value}) {viewer_label}\n"
+            f"{_RemoteViewingAction.NGROK_SETUP.value}) Show ngrok setup instructions\n"
+            f"{_RemoteViewingAction.TURN.value}) {turn_action} Cloudflare TURN credentials\n"
+            f"{disable}"
+            f"{_RemoteViewingAction.BACK.value}) Back\n\nChoose an action: "
+        ).strip()
+        if choice == _RemoteViewingAction.BACK.value:
+            return
+        if choice == _RemoteViewingAction.NGROK_SETUP.value:
+            _LOGGER.info(
+                "Install ngrok for your operating system. Run these commands in the terminal as the user who launches the bot:\n"
+                '  ngrok config add-authtoken "YOUR_AUTHTOKEN"\n'
+                "  ngrok config check\n"
+                "Find your authtoken at https://dashboard.ngrok.com/get-started/your-authtoken. "
+                "With Hikvision remote viewing enabled, the bot starts ngrok when you choose Start."
+            )
+            continue
+        if choice == _RemoteViewingAction.TURN.value:
+            _manage_hikvision_turn(directory, settings, turn_status)
+            updated = load_settings(directory)
+            if updated is None:
+                raise _DeploymentError(_SETTINGS_CHANGED)
+            settings = updated
+            turn_status = _turn_status(directory, settings)
+            continue
+        if choice == _RemoteViewingAction.VIEWERS.value:
+            if settings.hikvision is None:
+                raise _DeploymentError("Enable Hikvision first to add a recorder.")
+            new_viewers = _read_hikvision_viewers()
+            if (
+                not new_viewers
+                or new_viewers == viewers
+                or not _choose_enabled(
+                    "Save these Hikvision viewers? [y/N]: ", default=False
+                )
+            ):
+                continue
+        elif choice == _RemoteViewingAction.DISABLE.value and viewers:
+            if not _choose_enabled(
+                "Disable Hikvision remote viewing? [y/N]: ", default=False
+            ):
+                continue
+            new_viewers = ()
+        else:
+            raise _DeploymentError("Unknown action.")
+
+        with _unchanged_settings(directory, settings):
+            settings = replace(settings, hikvision_viewer_emails=new_viewers)
+            save_settings(directory, settings)
+        _LOGGER.info("Settings saved. The viewer list applies on the next Start.")
+
+
 def _settings(deployment: _Deployment) -> None:
     while True:
         choice = input(_SETTINGS_MENU).strip()
@@ -964,11 +1174,13 @@ def _settings(deployment: _Deployment) -> None:
                 )
             if action is None:
                 raise _DeploymentError("Unknown action.")
+            if action is _SettingsAction.HIKVISION_REMOTE_VIEWING:
+                _manage_remote_viewing(deployment.data_directory, settings)
+                continue
             if action in (
                 _SettingsAction.TOGGLE_HIKVISION,
                 _SettingsAction.REPLACE_HIKVISION_PASSWORD,
                 _SettingsAction.EDIT_HIKVISION_CONNECTION,
-                _SettingsAction.EDIT_HIKVISION_VIEWERS,
             ):
                 _edit_hikvision(deployment, settings, action)
                 continue

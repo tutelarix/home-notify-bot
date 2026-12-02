@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core.config import ConfigError, YasnoConfig, load_config
+from app.core.config import CloudflareTurnConfig, ConfigError, YasnoConfig, load_config
 
 _TOKEN = "FAKE_SECRET_FOR_TESTS"
 
@@ -123,6 +123,57 @@ def test_hikvision_configuration_is_optional_and_keeps_credentials_private() -> 
             {**env, "HIKVISION_ADDRESS": "http://operator:secret@recorder.invalid"}
         )
     assert "secret" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("key_id", "api_token", "warns"),
+    [
+        (None, None, False),
+        ("fixture-key-id", "fixture_api-token", False),
+        ("fixture-key-id", None, True),
+        (None, "fixture_api-token", True),
+        ("../fixture-key-id", "fixture_api-token", True),
+        ("fixture-key-id", "fixture\r\napi-token", True),
+        ("fixture-key-id", "", True),
+    ],
+)
+def test_optional_turn_env_preserves_hikvision_configuration(
+    key_id: str | None,
+    api_token: str | None,
+    warns: bool,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    env = {
+        "TELEGRAM_BOT_TOKEN": _TOKEN,
+        "ALLOWED_TELEGRAM_USER_IDS": "123",
+        "HIKVISION_ADDRESS": "recorder.example.invalid",
+        "HIKVISION_USERNAME": "fictional-operator",
+        "HIKVISION_PASSWORD": "fictional-password",
+        "HIKVISION_VIEWER_EMAILS": "hnb.fixture.turn@gmail.com",
+        "HIKVISION_VIEWER_DATA_DIRECTORY": str(tmp_path),
+    }
+    if key_id is not None:
+        env["HIKVISION_TURN_KEY_ID"] = key_id
+    if api_token is not None:
+        env["HIKVISION_TURN_API_TOKEN"] = api_token
+    config = load_config(env)
+    hikvision = config.hikvision
+    assert hikvision is not None
+    assert hikvision.password == env["HIKVISION_PASSWORD"]
+    assert hikvision.viewer_emails == (env["HIKVISION_VIEWER_EMAILS"],)
+    assert hikvision.viewer_data_directory == tmp_path
+    assert config.allowed_telegram_user_ids == (123,)
+    assert ("Hikvision TURN is disabled" in caplog.text) is warns
+    if key_id and api_token and not warns:
+        assert hikvision.turn == CloudflareTurnConfig(key_id, api_token)
+        assert key_id not in repr(hikvision.turn)
+        assert api_token not in repr(hikvision.turn)
+    else:
+        assert hikvision.turn is None
+    for value in (key_id, api_token):
+        if value:
+            assert value not in caplog.text
 
 
 def test_optional_deye_configuration() -> None:

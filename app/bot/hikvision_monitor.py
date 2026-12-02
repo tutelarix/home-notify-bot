@@ -5,9 +5,9 @@ Connect recorder events to independent and editable Telegram notifications.
 import asyncio
 import logging
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import aclosing, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from shutil import which
@@ -49,6 +49,7 @@ _HALL_ARCHIVE_TRACK_ID = 301
 _HALL_RECORDER_ZONE = ZoneInfo("Europe/Kyiv")
 _NAME_REFRESH_ATTEMPTS = 2
 _NAME_RETRY_SECONDS = 10
+_LIVE_CATALOG_ATTEMPTS = 2
 _WINDOW_RETENTION_SECONDS = 5 * 60
 _ARCHIVE_RETRY_SECONDS = 30
 _SLOW_COLLAGE_SECONDS = 30
@@ -77,6 +78,7 @@ class _Recipient:
     finished: bool = False
     photo_status: DeliveryStatus | None = None
     last_text: str | None = None
+    last_keyboard: InlineKeyboardMarkup | None = None
     photo_edit_seconds: float = 0.0
 
     @contextmanager
@@ -110,15 +112,23 @@ class _Window:
     named_at: datetime | None = None
     stream_generation: int = 0
     recording_url: str | None = None
+    live_url: str | None = None
+    live_lookup_attempts: int = 0
+    live_lookup: asyncio.Task[None] | None = field(default=None, repr=False)
+    live_lookup_refreshes: bool = False
+    live_lookup_retry_requested: bool = False
 
     @property
-    def recording_keyboard(self) -> InlineKeyboardMarkup | None:
-        if self.recording_url is None:
-            return None
-        button = InlineKeyboardButton(
-            translate("hikvision.viewer.recording"), url=self.recording_url
-        )
-        return InlineKeyboardMarkup([[button]])
+    def viewer_keyboard(self) -> InlineKeyboardMarkup | None:
+        buttons = [
+            InlineKeyboardButton(translate(key), url=url)
+            for key, url in (
+                ("hikvision.viewer.recording", self.recording_url),
+                ("hikvision.viewer.live", self.live_url),
+            )
+            if url is not None
+        ]
+        return InlineKeyboardMarkup([buttons]) if buttons else None
 
     @property
     def camera_label(self) -> str:
@@ -158,6 +168,8 @@ class HikvisionMonitor:
         recipient_ids: tuple[int, ...],
         time_zone: ZoneInfo,
         register_recording: Callable[[CameraEvent], str | None] | None = None,
+        register_live: Callable[[CameraEvent], str | None] | None = None,
+        wait_for_live: Callable[[CameraEvent], Awaitable[str | None]] | None = None,
         ffmpeg_slots: asyncio.Semaphore | None = None,
     ) -> None:
         self._config = config
@@ -165,6 +177,8 @@ class HikvisionMonitor:
         self._recipient_ids = recipient_ids
         self._time_zone = time_zone
         self._register_recording = register_recording
+        self._register_live = register_live
+        self._wait_for_live = wait_for_live
         self._ffmpeg_slots = ffmpeg_slots
         self._windows: dict[int, deque[_Window]] = {}
         self._names: dict[int, str] = {}
@@ -353,6 +367,7 @@ class HikvisionMonitor:
             ):
                 window.name = name
                 window.revision += 1
+                self._schedule_live_lookup(window, refresh=False)
                 self._schedule_deliveries(window)
                 self._schedule_collage(window, archive)
 
@@ -503,6 +518,7 @@ class HikvisionMonitor:
                 window.name = event.channel_name
                 window.named_at = event_time
             window.revision += 1
+        self._schedule_live_lookup(window)
         self._schedule_deliveries(window)
         self._schedule_collage(window, archive)
         if not previous_stream and channel not in self._names:
@@ -618,6 +634,91 @@ class HikvisionMonitor:
                 recipient.task = task
                 self._track(task)
 
+    def _schedule_live_lookup(self, window: _Window, *, refresh: bool = True) -> None:
+        if (
+            self._stopping
+            or window.live_url is not None
+            or window.live_lookup_attempts >= _LIVE_CATALOG_ATTEMPTS
+        ):
+            return
+        opening = window.events[0]
+        current = window.stream_generation == self._stream_generation
+        if not current and opening.channel_name is None:
+            return
+        pending = window.live_lookup
+        if pending is not None and not pending.done():
+            if not refresh:
+                return
+            if window.live_lookup_refreshes:
+                window.live_lookup_retry_requested = True
+                return
+            pending.cancel()
+        if opening.channel_name is None and window.name is not None:
+            opening = replace(opening, channel_name=window.name)
+        if refresh:
+            window.live_lookup_retry_requested = False
+            window.live_lookup_attempts += 1
+            if self._register_live is not None:
+                window.live_url = self._register_live(opening)
+        if window.live_url is None and current and self._wait_for_live is not None:
+            window.live_lookup_refreshes = refresh
+            window.live_lookup = asyncio.create_task(
+                self._complete_live_lookup(window, opening, self._wait_for_live)
+            )
+            self._track(window.live_lookup)
+
+    async def _complete_live_lookup(
+        self,
+        window: _Window,
+        opening: CameraEvent,
+        wait_for_live: Callable[[CameraEvent], Awaitable[str | None]],
+    ) -> None:
+        deadline = window.observed_at + _WINDOW_RETENTION_SECONDS
+        try:
+            async with asyncio.timeout(deadline - monotonic()):
+                url = await wait_for_live(opening)
+                if (
+                    url is not None
+                    and opening.channel_name is None
+                    and window.name is not None
+                ):
+                    opening = replace(opening, channel_name=window.name)
+                    url = await wait_for_live(opening)
+        except TimeoutError:
+            return
+
+        original = window.events[0]
+        if (
+            self._stopping
+            or monotonic() >= deadline
+            or (
+                window.stream_generation != self._stream_generation
+                and original.channel_name is None
+            )
+            or opening.occurred_at
+            < self._name_changed_at.get(opening.channel_id, opening.occurred_at)
+        ):
+            return
+        if url is None:
+            if window.live_lookup_retry_requested:
+                window.live_lookup = None
+                self._schedule_live_lookup(window)
+                if window.live_url is not None:
+                    window.revision += 1
+                    self._schedule_deliveries(window)
+            return
+        confirmed_name = window.name
+        current_name = self._names.get(opening.channel_id)
+        expected_name = opening.channel_name
+        if expected_name is not None and any(
+            name is not None and name.casefold() != expected_name.casefold()
+            for name in (confirmed_name, current_name)
+        ):
+            return
+        window.live_url = url
+        window.revision += 1
+        self._schedule_deliveries(window)
+
     def _track(self, task: asyncio.Task[None]) -> None:
         self._work.add(task)
         task.add_done_callback(self._delivery_done)
@@ -639,8 +740,9 @@ class HikvisionMonitor:
             text = format_camera_message(
                 window.camera_label, window.events[:1], time_zone=self._time_zone
             )
+            keyboard = window.viewer_keyboard
             sent = await self._send_initial(
-                text, chat_id, _log_context(window.events[0]), window.recording_keyboard
+                text, chat_id, _log_context(window.events[0]), keyboard
             )
             if sent is None or sent.message_id <= 0:
                 recipient.finished = True
@@ -648,6 +750,7 @@ class HikvisionMonitor:
             recipient.message_id = sent.message_id
             recipient.revision = revision
             recipient.last_text = text
+            recipient.last_keyboard = keyboard
 
         while window.revision > recipient.revision:
             recipient.revision = window.revision
@@ -665,7 +768,7 @@ class HikvisionMonitor:
         self, window: _Window, chat_id: int, recipient: _Recipient, message_id: int
     ) -> None:
         context = _log_context(window.events[0])
-        keyboard = window.recording_keyboard
+        keyboard = window.viewer_keyboard
         collage = window.collage
         caption = None
         if (
@@ -697,9 +800,8 @@ class HikvisionMonitor:
             window.camera_label, window.events, time_zone=self._time_zone
         )
         if (
-            text == recipient.last_text
-            or camera_message_length(text) > MessageLimit.CAPTION_LENGTH
-        ):
+            text == recipient.last_text and keyboard == recipient.last_keyboard
+        ) or camera_message_length(text) > MessageLimit.CAPTION_LENGTH:
             return
         result = await deliver(
             partial(
@@ -715,6 +817,7 @@ class HikvisionMonitor:
         )
         if result.status is DeliveryStatus.CONFIRMED:
             recipient.last_text = text
+            recipient.last_keyboard = keyboard
         # The previous media request could have changed the original message to a photo.
         elif (
             result.category == "rejected"

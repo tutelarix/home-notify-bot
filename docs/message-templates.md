@@ -648,3 +648,14 @@ Example #44 illustrates a timeline of confirmed external grid availability. «С
 Use the actual camera name and event times. Show the count for repeated events
 of the same type from the same camera in one second. Include the frame times
 in chronological order when the collage is attached.
+
+If both viewer actions are available, show the buttons in one row as
+**Запис події** and **Наживо**. Keep the same URLs when the bot updates the text,
+attaches a collage, or edits the caption.
+
+The live player uses the following approved states.
+
+- Підключаємося до камери…
+- Прямий ефір недоступний
+- Термін дії посилання минув
+- Одночасно можна переглядати до двох камер. Спробуйте відкрити цю камеру ще раз, коли один з ефірів завершиться.

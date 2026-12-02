@@ -16,8 +16,8 @@ The application runs a private long-polling Telegram bot:
   high grid import or battery discharge, and completion of a battery charging cycle.
 - Hikvision sends local intrusion and line-crossing alerts. For the tested Hall
   camera, it can add three archive frames as one collage to the original message.
-  The optional [remote viewing test page](docs/deployment.md#hikvision-remote-viewing-test-page)
-  and event recordings from alerts are protected by a Gmail account allowlist.
+  The optional [remote viewer](docs/deployment.md#hikvision-remote-viewing-test-page)
+  protects event recordings and live camera views with a Gmail account allowlist.
 - `/test` sends a notification per configured recipient and reports API-confirmed and unconfirmed counts.
 - Outbound messages retry transient failures, with at most three attempts and a 30-second budget per recipient. Duplicates remain possible.
 - Access requires an allowed sender in their own private chat.
@@ -50,7 +50,8 @@ configuration examples, logs, translation catalogs, and verification commands.
 For setup from a tagged checkout or source archive, run
 `uv run --no-project scripts/deploy.py`. The launcher saves settings and uses
 the system credential store for the Telegram token and optional Hikvision
-password. Later releases can use the same settings and YASNO history.
+and Cloudflare TURN credentials. Later releases can use the same settings and
+YASNO history.
 See [Manual deployment](docs/deployment.md).
 
 ## Layout

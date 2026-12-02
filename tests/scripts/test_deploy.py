@@ -34,11 +34,13 @@ from app.core.config import (
     load_config,
 )
 from app.core.deployment_settings import (
+    DeploymentSettings,
     load_hikvision_password,
     load_settings,
     load_token,
     save_hikvision_password,
     save_settings,
+    save_token,
 )
 from app.hikvision.hikvision_client import CameraSource, HikvisionClient
 from app.hikvision.hikvision_models import CameraEvent, EventKind
@@ -48,6 +50,8 @@ _TOKEN = "123456:FICTIONAL_DEPLOY_TOKEN"
 _IDS = "111111111,222222222"
 _TOKEN_SERVICE = "home-notify-bot"
 _TOKEN_ACCOUNT = "telegram-bot-token"
+_TURN_ACCOUNT = "hikvision-cloudflare-turn"
+_TURN_ENV = ("HIKVISION_TURN_KEY_ID", "HIKVISION_TURN_API_TOKEN")
 _Deployment = tuple[ModuleType, Path, Mock, Mock, Mock]
 
 
@@ -151,7 +155,7 @@ def settings_backend(
         winerror = 1168
 
     def _read_windows_credential(TargetName: str, Type: int) -> dict[str, str | bytes]:
-        for account in (_TOKEN_ACCOUNT, "hikvision-recorder"):
+        for account in (_TOKEN_ACCOUNT, "hikvision-recorder", _TURN_ACCOUNT):
             token = backend.get_password(TargetName, account)
             if token is not None:
                 return {
@@ -1820,6 +1824,7 @@ def test_setup_saves_settings_and_token_outside_release(
         "hikvision_address": None,
         "hikvision_username": None,
         "hikvision_viewer_emails": [],
+        "hikvision_turn_saved": False,
     }
     assert _TOKEN not in content + caplog.text
     if os.name != "nt":
@@ -2252,24 +2257,46 @@ def test_hikvision_viewers_are_optional_and_can_be_replaced_on_restart(
 
     writes = backend.set_password.call_count
     monkeypatch.setattr("getpass.getpass", Mock(return_value=first))
-    _enter(monkeypatch, "2", "14", "", "0", "1")
+    _enter(monkeypatch, "2", "14", "1", "", "0", "0", "1")
     assert module.main() == 0
     assert launcher.call_args.kwargs["env"][env_key] == f"{first},{second}"
     edited = Mock(side_effect=["fixture@example.invalid", first])
     monkeypatch.setattr("getpass.getpass", edited)
-    _enter(monkeypatch, "2", "14", "y", "0", "1")
+    _enter(monkeypatch, "2", "14", "1", "y", "0", "0", "1")
     assert module.main() == 0
     assert edited.call_count == 2
     assert launcher.call_args.kwargs["env"][env_key] == first
     assert backend.set_password.call_count == writes
 
-    monkeypatch.setattr("getpass.getpass", Mock(return_value=""))
-    _enter(monkeypatch, "2", "14", "y", "0", "1")
+    blank = Mock(return_value="")
+    monkeypatch.setattr("getpass.getpass", blank)
+    _enter(monkeypatch, "2", "14", "1", "4", "", "0", "0", "1")
     assert module.main() == 0
+    blank.assert_called_once()
+    assert launcher.call_args.kwargs["env"][env_key] == first
+
+    blank.reset_mock()
+    _enter(monkeypatch, "2", "14", "4", "y", "0", "0", "1")
+    assert module.main() == 0
+    blank.assert_not_called()
     assert env_key not in launcher.call_args.kwargs["env"]
     disabled = load_settings(directory)
     assert disabled is not None and disabled.hikvision_enabled
     assert disabled.hikvision_viewer_emails == ()
+
+    reader = _enter(monkeypatch, "2", "14", "2", "0", "0", "0")
+    assert module.main() == 0
+    blank.assert_not_called()
+    menu = reader.call_args_list[2].args[0]
+    assert "Viewer access: Disabled" in menu
+    assert "1) Enable remote viewing" in menu
+    assert "Disable remote viewing" not in menu
+    assert "ngrok config check" in caplog.text
+
+    monkeypatch.setattr("getpass.getpass", Mock(return_value=second))
+    _enter(monkeypatch, "2", "14", "1", "y", "0", "0", "1")
+    assert module.main() == 0
+    assert launcher.call_args.kwargs["env"][env_key] == second
     assert first not in caplog.text and second not in caplog.text
 
 
@@ -2314,6 +2341,330 @@ def test_invalid_or_legacy_viewer_settings_keep_hikvision_alerts_enabled(
         assert env["HIKVISION_PASSWORD"] == "fictional-password"
     assert "saved viewer list is invalid" in caplog.text
     assert bad not in caplog.text
+
+
+def _save_turn_test_settings(directory: Path) -> DeploymentSettings:
+    recorder = HikvisionRecorder("recorder.example.invalid", "fictional-operator")
+    settings = DeploymentSettings(
+        recipients=(111111111,),
+        telegram_token_saved=True,
+        hikvision=recorder,
+        hikvision_enabled=True,
+        hikvision_viewer_emails=("hnb.fixture.turn@gmail.com",),
+    )
+    save_settings(directory, settings)
+    save_token(directory, _TOKEN)
+    save_hikvision_password(directory, recorder, "fictional-recorder-password")
+    return settings
+
+
+@pytest.mark.parametrize("credential_platform", ["darwin", "linux", "win32"])
+def test_turn_settings_hide_save_replace_clear_and_reset_credentials(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    credential_platform: str,
+) -> None:
+    monkeypatch.setattr(sys, "platform", credential_platform)
+    module, _, installer, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _save_turn_test_settings(directory)
+    path = directory / "settings.json"
+    original = path.read_bytes()
+    first = ("fixture-first-key", "fixture-first-token")
+    replacement = ("fixture-next-key", "fixture-next-token")
+    hidden = Mock(side_effect=[*first, *replacement, *replacement])
+    monkeypatch.setattr("getpass.getpass", hidden)
+    for key in _TURN_ENV:
+        monkeypatch.setenv(key, "inherited-value-must-not-be-used")
+
+    reader = _enter(monkeypatch, "2", "14", "3", "y", "0", "0", "1")
+    assert module.main() == 0
+    assert "14) Hikvision remote viewing" in reader.call_args_list[1].args[0]
+    assert "3) Add Cloudflare TURN credentials" in reader.call_args_list[2].args[0]
+    assert "3) Manage Cloudflare TURN credentials" in reader.call_args_list[4].args[0]
+    assert [call.args[0] for call in hidden.call_args_list] == [
+        "Cloudflare TURN key ID (hidden): ",
+        "Cloudflare TURN API token (hidden): ",
+    ]
+    service, account, _ = backend.set_password.call_args.args
+    assert tuple(launcher.call_args.kwargs["env"][key] for key in _TURN_ENV) == first
+    enabled = path.read_bytes()
+    assert json.loads(enabled) == {**json.loads(original), "hikvision_turn_saved": True}
+
+    reader = _enter(monkeypatch, "2", "14", "3", "1", "y", "0", "0", "1")
+    assert module.main() == 0
+    assert "1) Replace credentials" in reader.call_args_list[3].args[0]
+    assert (
+        tuple(launcher.call_args.kwargs["env"][key] for key in _TURN_ENV) == replacement
+    )
+    assert path.read_bytes() == enabled
+
+    _enter(monkeypatch, "2", "14", "3", "2", "", "0", "0", "1")
+    assert module.main() == 0
+    assert path.read_bytes() == enabled
+    assert (
+        tuple(launcher.call_args.kwargs["env"][key] for key in _TURN_ENV) == replacement
+    )
+
+    _enter(monkeypatch, "2", "14", "3", "2", "y", "0", "0", "1")
+    assert module.main() == 0
+    assert backend.get_password(service, account) is None
+    assert all(key not in launcher.call_args.kwargs["env"] for key in _TURN_ENV)
+    assert path.read_bytes() == original
+    assert all(
+        key not in call.kwargs["env"]
+        for call in installer.call_args_list
+        for key in _TURN_ENV
+    )
+
+    _enter(monkeypatch, "2", "14", "3", "y", "0", "9", "y", "0", "0")
+    assert module.main() == 0
+    assert not path.exists()
+    assert backend.get_password(service, account) is None
+    assert all(value.encode() not in enabled for value in (*first, *replacement))
+    assert all(value not in caplog.text for value in (*first, *replacement))
+
+
+def test_turn_store_failure_preserves_archive_and_notification_settings(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    turn_settings = _save_turn_test_settings(directory)
+    hidden = Mock(side_effect=["fixture-turn-key", "fixture-turn-token"])
+    monkeypatch.setattr("getpass.getpass", hidden)
+    _enter(monkeypatch, "2", "14", "3", "y", "0", "0", "0")
+    assert module.main() == 0
+    turn_settings = replace(turn_settings, hikvision_turn_saved=True)
+    service, account, _ = backend.set_password.call_args.args
+    read = backend.get_password.side_effect
+    private_error = "FICTIONAL_PRIVATE_TURN_STORE_DETAIL"
+
+    def _read_unavailable_turn(target: str, username: str) -> str | None:
+        if (target, username) == (service, account):
+            raise RuntimeError(private_error)
+        result: str | None = read(target, username)
+        return result
+
+    backend.get_password.side_effect = _read_unavailable_turn
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    config = load_config(launcher.call_args.kwargs["env"])
+    assert config.allowed_telegram_user_ids == turn_settings.recipients
+    assert config.hikvision is not None
+    assert config.hikvision.turn is None
+    assert config.hikvision.password == "fictional-recorder-password"
+    assert config.hikvision.viewer_emails == turn_settings.hikvision_viewer_emails
+    assert config.hikvision.viewer_data_directory == directory
+    assert load_settings(directory) == turn_settings
+    assert "Hikvision TURN is disabled" in caplog.text
+    assert private_error not in caplog.text
+
+    save_settings(directory, replace(turn_settings, hikvision_viewer_emails=()))
+    backend.get_password.reset_mock()
+    caplog.clear()
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    config = load_config(launcher.call_args.kwargs["env"])
+    assert config.hikvision is not None and config.hikvision.password
+    assert config.hikvision.turn is None and not config.hikvision.viewer_emails
+    assert (service, account) not in [
+        call.args for call in backend.get_password.call_args_list
+    ]
+    assert "Hikvision TURN" not in caplog.text
+
+
+@pytest.mark.parametrize("add_again", [True, False], ids=["add-again", "clear"])
+def test_missing_saved_turn_warns_and_can_be_added_again_or_cleared(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    add_again: bool,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    settings = replace(_save_turn_test_settings(directory), hikvision_turn_saved=True)
+    save_settings(directory, settings)
+    hidden = Mock(side_effect=["fixture-recovery-key", "fixture-recovery-token"])
+    monkeypatch.setattr("getpass.getpass", hidden)
+
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    config = load_config(launcher.call_args.kwargs["env"])
+    assert config.hikvision is not None and config.hikvision.turn is None
+    assert config.hikvision.viewer_emails == settings.hikvision_viewer_emails
+    assert config.hikvision.viewer_data_directory == directory
+    assert load_settings(directory) == settings
+    assert "saved credentials are missing" in caplog.text
+    assert "Manage Cloudflare TURN credentials > Add credentials" in caplog.text
+    hidden.assert_not_called()
+
+    caplog.clear()
+    turn_action = "1" if add_again else "2"
+    reader = _enter(monkeypatch, "2", "14", "3", turn_action, "y", "0", "0", "1")
+    assert module.main() == 0
+    assert "Cloudflare TURN: Credentials missing" in reader.call_args_list[2].args[0]
+    assert "3) Manage Cloudflare TURN credentials" in reader.call_args_list[2].args[0]
+    assert "1) Add credentials" in reader.call_args_list[3].args[0]
+    assert "2) Clear credentials" in reader.call_args_list[3].args[0]
+    env = launcher.call_args.kwargs["env"]
+    if add_again:
+        assert "Cloudflare TURN: Saved" in reader.call_args_list[5].args[0]
+        assert tuple(env[key] for key in _TURN_ENV) == (
+            "fixture-recovery-key",
+            "fixture-recovery-token",
+        )
+    else:
+        assert "Cloudflare TURN: Not configured" in reader.call_args_list[5].args[0]
+        assert all(key not in env for key in _TURN_ENV)
+        hidden.assert_not_called()
+    assert load_settings(directory) == replace(settings, hikvision_turn_saved=add_again)
+    assert "saved credentials are missing" not in caplog.text
+    assert "fixture-recovery-key" not in caplog.text
+    assert "fixture-recovery-token" not in caplog.text
+
+
+def test_turn_can_clear_a_stored_entry_after_failed_removal(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, _, _ = deployment
+    directory, _, backend = settings_backend
+    initial = _save_turn_test_settings(directory)
+    hidden = Mock(side_effect=["fixture-turn-key", "fixture-turn-token"])
+    monkeypatch.setattr("getpass.getpass", hidden)
+    _enter(monkeypatch, "2", "14", "3", "y", "0", "0", "0")
+    assert module.main() == 0
+    service, account, _ = backend.set_password.call_args.args
+    delete = backend.delete_password.side_effect
+    backend.delete_password.side_effect = RuntimeError("FICTIONAL_PRIVATE_STORE_ERROR")
+    hidden.reset_mock()
+
+    _enter(monkeypatch, "2", "14", "3", "2", "y", "0", "0")
+    assert module.main() == 0
+    assert load_settings(directory) == initial
+    assert backend.get_password(service, account) is not None
+    assert "retry Clear credentials" in caplog.text
+    assert "FICTIONAL_PRIVATE_STORE_ERROR" not in caplog.text
+
+    backend.delete_password.side_effect = delete
+    reader = _enter(monkeypatch, "2", "14", "3", "2", "y", "0", "0", "0")
+    assert module.main() == 0
+    assert "Cloudflare TURN: Stored, disabled" in reader.call_args_list[2].args[0]
+    assert "3) Manage Cloudflare TURN credentials" in reader.call_args_list[2].args[0]
+    assert "2) Clear credentials" in reader.call_args_list[3].args[0]
+    assert "3) Add Cloudflare TURN credentials" in reader.call_args_list[5].args[0]
+    assert backend.get_password(service, account) is None
+    hidden.assert_not_called()
+
+
+def test_reset_discards_turn_opt_in_when_keyring_removal_fails(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    _save_turn_test_settings(directory)
+    monkeypatch.setattr(
+        "getpass.getpass",
+        Mock(side_effect=["fixture-reset-key", "fixture-reset-token"]),
+    )
+    _enter(monkeypatch, "2", "14", "3", "y", "0", "0", "0")
+    assert module.main() == 0
+    service, account, _ = backend.set_password.call_args.args
+    delete = backend.delete_password.side_effect
+    private_error = "FICTIONAL_TURN_RESET_ERROR"
+
+    def _delete_unavailable_turn(target: str, username: str) -> None:
+        if (target, username) == (service, account):
+            raise RuntimeError(private_error)
+        delete(target, username)
+
+    backend.delete_password.side_effect = _delete_unavailable_turn
+    _enter(monkeypatch, "2", "9", "y", "0", "0")
+    assert module.main() == 0
+    assert load_settings(directory) is None
+    assert backend.get_password(service, account) is not None
+    assert "Settings file removed." in caplog.text
+    assert "retry Reset settings" in caplog.text
+    assert private_error not in caplog.text
+
+    monkeypatch.setattr(
+        "getpass.getpass",
+        Mock(
+            side_effect=[_TOKEN, "new-recorder-password", "hnb.fixture.turn@gmail.com"]
+        ),
+    )
+    monkeypatch.setattr(
+        "builtins.input",
+        Mock(
+            side_effect=[
+                "1",
+                _IDS,
+                "n",
+                "",
+                "y",
+                "recorder.example.invalid",
+                "fictional-operator",
+                "y",
+            ]
+        ),
+    )
+    backend.get_password.reset_mock()
+    assert module.main() == 0
+    settings = load_settings(directory)
+    assert settings is not None and not settings.hikvision_turn_saved
+    # Older settings files also default to opting out, even with a stray entry.
+    path = directory / "settings.json"
+    data = json.loads(path.read_bytes())
+    del data["hikvision_turn_saved"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    for call in launcher.call_args_list:
+        config = load_config(call.kwargs["env"])
+        assert config.hikvision is not None
+        assert config.hikvision.turn is None
+        assert config.hikvision.viewer_data_directory == directory
+        assert config.hikvision.password == "new-recorder-password"
+    assert (service, account) not in [
+        call.args for call in backend.get_password.call_args_list
+    ]
+
+    backend.delete_password.side_effect = delete
+    _enter(monkeypatch, "2", "9", "y", "0", "0")
+    assert module.main() == 0
+    assert load_settings(directory) is None
+    assert backend.get_password(service, account) is None
+
+
+def test_reset_with_unavailable_keyring_still_removes_settings_without_turn(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, _, _, _ = deployment
+    directory, _, backend = settings_backend
+    save_settings(directory, DeploymentSettings(recipients=(111111111,)))
+    private_error = "FICTIONAL_LOCKED_KEYRING_DETAIL"
+    backend.get_password.side_effect = RuntimeError(private_error)
+
+    _enter(monkeypatch, "2", "9", "y", "0", "0")
+    assert module.main() == 0
+    assert load_settings(directory) is None
+    assert "Settings file removed." in caplog.text
+    assert private_error not in caplog.text
 
 
 def test_invalid_deye_host_does_not_save_configuration(

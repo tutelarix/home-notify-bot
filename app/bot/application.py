@@ -30,6 +30,8 @@ from app.bot.yasno_handlers import ScheduleHandlers
 from app.bot.yasno_monitor import Monitor
 from app.core.config import Config, recording_links_conflict, yasno_source_zone
 from app.hikvision.hikvision_archive import ffmpeg_process_slots
+from app.hikvision.hikvision_turn import CloudflareTurn
+from app.hikvision.hikvision_webrtc import HikvisionWebRTC
 from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
@@ -126,7 +128,17 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
     if config.hikvision is not None:
         ffmpeg_slots = ffmpeg_process_slots()
         viewer = None
+        webrtc = None
         if config.hikvision.viewer_emails:
+            turn = config.hikvision.turn
+            if turn is not None:
+                recorder = config.hikvision.recorder
+                webrtc = HikvisionWebRTC(
+                    recorder.address,
+                    recorder.username,
+                    config.hikvision.password,
+                    CloudflareTurn(turn.key_id, turn.api_token),
+                )
             directory = config.hikvision.viewer_data_directory
             recordings = None
             if directory is not None:
@@ -142,7 +154,9 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
                         config.hikvision, directory, ffmpeg_slots=ffmpeg_slots
                     )
             viewer = HikvisionViewer(
-                config.hikvision.viewer_emails, recordings=recordings
+                config.hikvision.viewer_emails,
+                recordings=recordings,
+                webrtc=webrtc,
             )
             application.bot_data["hikvision_viewer"] = viewer
         application.bot_data["hikvision_monitor"] = HikvisionMonitor(
@@ -153,6 +167,12 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
             ffmpeg_slots=ffmpeg_slots,
             register_recording=viewer.register_recording
             if viewer is not None
+            else None,
+            register_live=viewer.register_live
+            if viewer is not None and webrtc is not None
+            else None,
+            wait_for_live=viewer.wait_for_live
+            if viewer is not None and webrtc is not None
             else None,
         )
     handlers = CommandHandlers(config, source_zone=source_zone)
