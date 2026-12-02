@@ -598,6 +598,12 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
 
 ### Known Hikvision limitations
 
+- **Recording evicted before the page refreshes.** If three recordings finish
+  before the first waiting page refreshes, the two-entry MP4 cache can evict
+  the first clip. The page may show that recording is being prepared again.
+  The fix is deferred by agreement because it requires several simultaneous
+  requests and the same link can prepare the clip again. See
+  [recording cache](../app/bot/hikvision_recording.py#L537).
 - **Live button during tunnel reconnection.** If ngrok disconnects while the
   bot is looking up the camera for a new alert and the recorder lookup fails
   before ngrok reconnects, that alert can remain without a **Live** button.
