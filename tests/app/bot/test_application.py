@@ -1,5 +1,11 @@
 import asyncio
+import json
 import logging
+import os
+import tempfile
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from unittest.mock import ANY, AsyncMock, Mock
 from zoneinfo import ZoneInfo
@@ -9,10 +15,14 @@ from _fixtures import bot_app as _bot_app  # noqa: F401 - register pytest fixtur
 from telegram import Update
 from telegram.constants import MessageLimit
 from telegram.error import TimedOut
+from telegram.ext import Application
+from telegram.request import HTTPXRequest
 from test_handlers import make_update
 
 from app.bot.application import build_application, run_bot
-from app.core.config import Config, YasnoConfig
+from app.core.config import Config, HikvisionConfig, HikvisionRecorder, YasnoConfig
+from app.hikvision.hikvision_client import HikvisionClient
+from app.hikvision.hikvision_models import CameraEvent, EventKind
 from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
@@ -71,7 +81,8 @@ async def test_access_alert_global_cooldown(bot_app: Any, monkeypatch: Any) -> N
     assert all(int(call["chat_id"]) in (123, 456) for call in calls)
 
 
-def test_polling_options(monkeypatch: Any) -> None:
+def test_polling_options(monkeypatch: Any, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
     application = Mock()
     monkeypatch.setattr(
         "app.bot.application.build_application", Mock(return_value=application)
@@ -82,6 +93,132 @@ def test_polling_options(monkeypatch: Any) -> None:
         allowed_updates=["message", "callback_query"],
         bootstrap_retries=0,
     )
+
+
+def test_hikvision_polling_uses_release_temporary_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    release = tmp_path / "Renamed release"
+    release.mkdir()
+    monkeypatch.chdir(release)
+    original = Path(tempfile.gettempdir())
+
+    def poll(**kwargs: object) -> None:
+        working = Path(tempfile.gettempdir())
+        assert working.parent == release / "tmp"
+        assert all(
+            os.environ[variable] == str(working)
+            for variable in ("TMPDIR", "TEMP", "TMP")
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            assert Path(folder).parent == working
+
+    application = Mock()
+    application.run_polling.side_effect = poll
+    monkeypatch.setattr(
+        "app.bot.application.build_application", Mock(return_value=application)
+    )
+    run_bot(
+        Config(
+            "123456:FAKE",
+            (123,),
+            hikvision=HikvisionConfig(
+                HikvisionRecorder("recorder.example.invalid", "fictional-reader"),
+                "fictional-password",
+            ),
+        )
+    )
+
+    assert Path(tempfile.gettempdir()) == original
+    assert list((release / "tmp").iterdir()) == []
+
+
+def test_polling_continues_when_release_temp_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    blocker = tmp_path / "tmp"
+    blocker.write_text("keep", encoding="ascii")
+    config = Config(
+        "123456:FAKE",
+        (123, 456),
+        time_zone=ZoneInfo("UTC"),
+        hikvision=HikvisionConfig(
+            HikvisionRecorder("recorder.example.invalid", "fictional-reader"),
+            "fictional-password",
+            ("fixture@gmail.com",),
+            viewer_data_directory=tmp_path,
+        ),
+    )
+    locate_ffmpeg = Mock(return_value="fixture-ffmpeg")
+    deliveries: list[dict[str, Any]] = []
+
+    async def watch(self: HikvisionClient, **kwargs: Any) -> AsyncIterator[CameraEvent]:
+        yield CameraEvent(
+            3, datetime(2026, 1, 1, 12, 34, 56, tzinfo=UTC), EventKind.INTRUSION, "Hall"
+        )
+        await asyncio.Future[None]()
+
+    async def names(self: HikvisionClient) -> dict[int, str]:
+        return {3: "Hall"}
+
+    async def request(
+        self: HTTPXRequest,
+        url: str,
+        method: str,
+        request_data: Any = None,
+        **kwargs: Any,
+    ) -> tuple[int, bytes]:
+        if url.endswith("/getMe"):
+            result = {"id": 999, "is_bot": True, "first_name": "Test"}
+        else:
+            assert url.endswith("/sendMessage")
+            params = dict(request_data.parameters)
+            deliveries.append(params)
+            result = {
+                "message_id": len(deliveries),
+                "date": 1,
+                "chat": {"id": int(params["chat_id"]), "type": "private"},
+                "text": params["text"],
+            }
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    def poll(
+        application: Application[Any, Any, Any, Any, Any, Any], **kwargs: Any
+    ) -> None:
+        async def run() -> None:
+            assert "hikvision_viewer" not in application.bot_data
+            async with application:
+                await application.start()
+                try:
+                    async with asyncio.timeout(3):
+                        while len(deliveries) < 2:
+                            await _REAL_SLEEP(0.01)
+                finally:
+                    await application.stop()
+
+        asyncio.run(run())
+
+    monkeypatch.setattr(HikvisionClient, "watch", watch)
+    monkeypatch.setattr(HikvisionClient, "camera_names", names)
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+    monkeypatch.setattr("app.bot.hikvision_monitor.which", locate_ffmpeg)
+    monkeypatch.setattr(Application, "run_polling", poll)
+    run_bot(config)
+
+    locate_ffmpeg.assert_not_called()
+    assert {int(message["chat_id"]) for message in deliveries} == {123, 456}
+    heading = translate("hikvision.heading").format(camera="Hall")
+    event = translate("hikvision.intrusion").format(time="12:34:56")
+    assert all(
+        heading in message["text"]
+        and event in message["text"]
+        and not message.get("reply_markup")
+        for message in deliveries
+    )
+    assert blocker.read_text(encoding="ascii") == "keep"
+    assert "temporary directory" in caplog.text
+    assert str(tmp_path) not in caplog.text
 
 
 @pytest.mark.asyncio

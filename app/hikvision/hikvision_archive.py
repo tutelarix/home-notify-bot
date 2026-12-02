@@ -1347,7 +1347,7 @@ async def _start_ffmpeg(
             stderr=asyncio.subprocess.DEVNULL,
             env={
                 key: os.environ[key]
-                for key in ("PATH", "SystemRoot", "WINDIR")
+                for key in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR")
                 if key in os.environ
             },
         )

@@ -557,8 +557,10 @@ seconds can restart preparation. If the camera catalog was unavailable when
 the link was issued, the link retains the original event and known camera
 details, including after a bot restart. When preparing a clip, the viewer
 rechecks the camera catalog before each segment download and after rendering.
-The finished MP4 is limited to 32 MiB. Repeated requests can use the verified
-clip from the in-memory cache for up to two minutes. If the catalog
+Temporary working files are removed after preparation. The finished MP4 is
+limited to 32 MiB. Repeated requests can use the verified clip from the in-memory
+cache for up to two minutes.
+The recorder manages retention of its original footage. If the catalog
 temporarily omits a channel or a detail needed to confirm an already stored
 link, the link remains available for another attempt. The known limitations
 below cover cases where a new link may fail before it is stored.
@@ -604,6 +606,19 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
   The fix is deferred by agreement because it requires several simultaneous
   requests and the same link can prepare the clip again. See
   [recording cache](../app/bot/hikvision_recording.py#L537).
+- **Long release paths on Windows.** If the release is installed in a deeply
+  nested folder, the temporary working directory can exceed the Windows limit
+  for the go2rtc process. In this case **Live** can be unavailable. Use a
+  shorter path to the release folder. Automatic handling is deferred by
+  agreement because it requires an unusually long installation path. See
+  [temporary workspace](../app/utils/runtime_temp.py) and
+  [go2rtc process startup](../app/hikvision/hikvision_webrtc.py).
+- **Inherited permissions on macOS.** A shared release folder can pass access
+  rules to `tmp/` and its media files. Other local users granted access by
+  those rules may be able to read temporary recordings and collages. Install
+  the release in a private folder without inherited access for other users.
+  Automatic ACL checks are deferred by agreement for private installations.
+  See [temporary workspace setup](../app/utils/runtime_temp.py).
 - **Live button during tunnel reconnection.** If ngrok disconnects while the
   bot is looking up the camera for a new alert and the recorder lookup fails
   before ngrok reconnects, that alert can remain without a **Live** button.
@@ -799,6 +814,20 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
   diagnostic limitation is accepted because both messages identify FFmpeg
   processing as the point of failure. See
   [archive deadline handling](../app/hikvision/hikvision_archive.py#L334).
+- **Manual replacement during temporary directory cleanup.** After the bot
+  clears a workspace, it checks the directory before removing the empty entry.
+  If someone replaces that workspace with a different empty directory of the
+  same name between those two operations, cleanup can remove the replacement.
+  The fix is deferred by agreement because the timing window is narrow and
+  this final operation affects only empty directories. Keep the temporary
+  directory layout in place while the bot runs or stops. See
+  [workspace removal](../app/utils/runtime_temp.py).
+- **Manual replacement of a workspace marker during cleanup.** If someone
+  replaces the ownership marker inside a verified workspace between its final
+  identity check and removal, the replacement file can be removed. This is
+  accepted because it requires manually changing an internal marker during
+  that brief interval. Keep workspace markers in place while the bot runs or
+  stops. See [workspace removal](../app/utils/runtime_temp.py).
 
 ### Manual Hikvision acceptance
 

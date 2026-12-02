@@ -171,6 +171,7 @@ class HikvisionMonitor:
         register_live: Callable[[CameraEvent], str | None] | None = None,
         wait_for_live: Callable[[CameraEvent], Awaitable[str | None]] | None = None,
         ffmpeg_slots: asyncio.Semaphore | None = None,
+        archive_enabled: bool = True,
     ) -> None:
         self._config = config
         self._bot = bot
@@ -180,6 +181,7 @@ class HikvisionMonitor:
         self._register_live = register_live
         self._wait_for_live = wait_for_live
         self._ffmpeg_slots = ffmpeg_slots
+        self._archive_enabled = archive_enabled
         self._windows: dict[int, deque[_Window]] = {}
         self._names: dict[int, str] = {}
         self._previous_stream_cameras: dict[int, tuple[str, datetime | None]] = {}
@@ -222,7 +224,7 @@ class HikvisionMonitor:
         self._stream_generation = 0
 
     async def _run(self) -> None:
-        ffmpeg = which("ffmpeg")
+        ffmpeg = which("ffmpeg") if self._archive_enabled else None
         try:
             async with self._http() as http, self._http() as archive_http:
                 client = HikvisionClient(http)
@@ -527,7 +529,12 @@ class HikvisionMonitor:
     def _schedule_collage(
         self, window: _Window, archive: HikvisionArchive | None
     ) -> None:
-        if self._stopping or window.archive_started or not window.is_hall:
+        if (
+            not self._archive_enabled
+            or self._stopping
+            or window.archive_started
+            or not window.is_hall
+        ):
             return
         window.archive_started = True
         if archive is None:

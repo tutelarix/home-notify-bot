@@ -895,6 +895,10 @@ async def test_collages_and_videos_share_four_ffmpeg_processes(
     release = asyncio.Event()
     active = 0
     peak = 0
+    temporary_environment = {key: str(tmp_path) for key in ("TMPDIR", "TMP", "TEMP")}
+    for key, value in temporary_environment.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:FICTIONAL_SECRET")
 
     class Decoder:
         def __init__(self, args: tuple[str, ...]) -> None:
@@ -932,6 +936,12 @@ async def test_collages_and_videos_share_four_ffmpeg_processes(
 
     async def create_decoder(*args: str, **kwargs: object) -> Decoder:
         nonlocal active, peak
+        environment = kwargs["env"]
+        assert isinstance(environment, dict)
+        assert all(
+            environment[key] == value for key, value in temporary_environment.items()
+        )
+        assert "TELEGRAM_BOT_TOKEN" not in environment
         active += 1
         peak = max(peak, active)
         if active == 4:

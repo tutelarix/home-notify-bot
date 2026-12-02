@@ -16,6 +16,7 @@ dist/
 /TASK.md
 /RESEARCH.md
 /logs/
+/tmp/
 
 # Local notification history (including SQLite journal files).
 *.sqlite

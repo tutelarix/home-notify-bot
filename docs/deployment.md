@@ -412,7 +412,17 @@ inspection. See [what the gateway can see](https://ngrok.com/docs/gateway/securi
 To return to a previous release, stop the new process and use the previous
 release's script. A version with persistent setup uses the same settings. If an
 older version asks for configuration, enter the desired absolute history path.
-Each release uses its own `.venv` and `logs/`.
+Each release uses its own `.venv` and `logs/`. When Hikvision is enabled,
+the bot uses the release's `tmp/` for camera media and remote viewing.
+The bot scans this release's `tmp/` at startup and hourly, including after
+Hikvision is disabled. A workspace is eligible for cleanup after both its
+directory entry and ownership marker have gone at least 24 hours without a
+modification. The bot verifies the marker before removing the workspace and
+holds a lock on it while the workspace is active. If setup or cleanup is
+interrupted, the bot preserves directories whose ownership it cannot verify.
+If working storage is unavailable, camera alerts continue as text. Scheduled
+cleanup continues in text-only mode whenever the release's `tmp/` is accessible.
+Check `tmp/` and its permissions if media are unavailable.
 
 Saving settings with a release that predates Hikvision can remove the recorder
 configuration from the shared settings file. To keep the Hikvision configuration,

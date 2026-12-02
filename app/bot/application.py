@@ -4,7 +4,9 @@ Construct and run the private Telegram application.
 
 import logging
 import time
+from contextlib import ExitStack, suppress
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from telegram import MessageEntity, Update
@@ -34,6 +36,7 @@ from app.hikvision.hikvision_turn import CloudflareTurn
 from app.hikvision.hikvision_webrtc import HikvisionWebRTC
 from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
+from app.utils.runtime_temp import release_temp_directory
 
 _ACCESS_ALERT_COOLDOWN_SECONDS = 300
 _YASNO_RESPONSE_TIMEOUT_SECONDS = 10
@@ -90,11 +93,14 @@ async def _error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     raise ApplicationHandlerStop
 
 
-def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, Any]:
+def build_application(
+    config: Config, *, hikvision_media: bool = True
+) -> Application[Any, Any, Any, Any, Any, Any]:
     """
     Build an application with centralized authorization.
 
     :param config: Validated configuration.
+    :param hikvision_media: Whether temporary storage is available for camera media.
     :return: Registered Telegram application.
     """
     application = (
@@ -129,7 +135,7 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
         ffmpeg_slots = ffmpeg_process_slots()
         viewer = None
         webrtc = None
-        if config.hikvision.viewer_emails:
+        if hikvision_media and config.hikvision.viewer_emails:
             turn = config.hikvision.turn
             if turn is not None:
                 recorder = config.hikvision.recorder
@@ -165,6 +171,7 @@ def build_application(config: Config) -> Application[Any, Any, Any, Any, Any, An
             recipient_ids=config.allowed_telegram_user_ids,
             time_zone=time_zone,
             ffmpeg_slots=ffmpeg_slots,
+            archive_enabled=hikvision_media,
             register_recording=viewer.register_recording
             if viewer is not None
             else None,
@@ -236,9 +243,30 @@ def run_bot(config: Config) -> None:
     :param config: Validated configuration.
     :raises Exception: If construction or polling fails.
     """
-    logging.getLogger(LOGGER_NAME).info("Connecting to Telegram...")
-    build_application(config).run_polling(
-        drop_pending_updates=True,
-        allowed_updates=["message", "callback_query"],
-        bootstrap_retries=0,
-    )
+    logger = logging.getLogger(LOGGER_NAME)
+    with ExitStack() as working_files:
+        try:
+            working_files.enter_context(
+                release_temp_directory(Path.cwd(), prepare=config.hikvision is not None)
+            )
+        except OSError:
+            logger.warning(
+                "Cannot use the release temporary directory. Check tmp/ and its permissions."
+            )
+            if config.hikvision is not None:
+                logger.warning(
+                    "Hikvision media are unavailable. Camera text alerts remain active."
+                )
+                with suppress(OSError):
+                    working_files.enter_context(
+                        release_temp_directory(Path.cwd(), prepare=False)
+                    )
+            application = build_application(config, hikvision_media=False)
+        else:
+            application = build_application(config)
+        logger.info("Connecting to Telegram...")
+        application.run_polling(
+            drop_pending_updates=True,
+            allowed_updates=["message", "callback_query"],
+            bootstrap_retries=0,
+        )
