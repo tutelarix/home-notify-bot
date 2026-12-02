@@ -5,7 +5,9 @@ import subprocess
 from array import array
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta, tzinfo
+from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Self
 from xml.etree import ElementTree
@@ -1737,10 +1739,17 @@ async def test_fractional_event_keeps_sparse_frames_in_the_requested_second(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(_FFMPEG is None, reason="FFmpeg is not installed")
+@pytest.mark.parametrize("release_name", ["Release", "Release %done", "Release %03d"])
 async def test_collage_accepts_frames_explicitly_stamped_at_start_of_second(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_name: str
 ) -> None:
     assert _FFMPEG is not None
+    work = tmp_path / release_name / "tmp"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(
+        "app.hikvision.hikvision_archive.TemporaryDirectory",
+        partial(TemporaryDirectory, dir=work),
+    )
     clip = tmp_path / "fixture.mpg"
     await asyncio.to_thread(
         subprocess.run,

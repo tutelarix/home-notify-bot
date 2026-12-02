@@ -1229,7 +1229,17 @@ async def _decode_frames(
             f"[source{index}]select='{within_window}',"
             f"{reverse}select=not(n),setpts=PTS-STARTPTS,scale=800:-2,format=yuvj420p[frame{index}]"
         )
-        outputs.extend(("-map", f"[frame{index}]", "-frames:v", "1", str(frame.path)))
+        outputs.extend(
+            (
+                "-map",
+                f"[frame{index}]",
+                "-update",
+                "1",
+                "-frames:v",
+                "1",
+                str(frame.path),
+            )
+        )
     seek = (
         (
             "-xerror",
@@ -1283,6 +1293,8 @@ async def _render_collage(
         f"{joined}vstack=inputs={len(frames)}[collage]",
         "-map",
         "[collage]",
+        "-update",
+        "1",
         "-frames:v",
         "1",
         str(output),
