@@ -1,5 +1,5 @@
 """
-Read Hikvision recorder events and channel names over an authenticated HTTP session.
+Read Hikvision recorder events and channel data over an authenticated HTTP session.
 """
 
 import asyncio
@@ -29,6 +29,8 @@ from app.hikvision.hikvision_models import (
 
 _EVENT_PATH = "/ISAPI/Event/notification/alertStream"
 _CHANNELS_PATH = "/ISAPI/ContentMgmt/InputProxy/channels"
+_CHANNEL_STATUS_PATH = f"{_CHANNELS_PATH}/status"
+_ONLINE_VALUES = {"true": True, "1": True, "false": False, "0": False}
 _STREAM_READ_TIMEOUT_SECONDS = 45
 _REQUEST_TIMEOUT_SECONDS = 5
 _INITIAL_RECONNECT_DELAY_SECONDS = 2
@@ -319,6 +321,48 @@ class CameraSource:
     name: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ChannelAvailability:
+    """
+    Hold a configured channel and its confirmed or unknown online state.
+    """
+
+    channel_id: int
+    name: str | None
+    online: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class CameraAvailability:
+    """
+    Pair the configured recorder channels with their current online states.
+    """
+
+    channels: tuple[ChannelAvailability, ...]
+
+    @property
+    def online_cameras(self) -> dict[int, str]:
+        """
+        Select named channels explicitly marked online.
+
+        :return: Camera names by channel ID in recorder order.
+        """
+        return {
+            channel.channel_id: channel.name
+            for channel in self.channels
+            if channel.online is True and channel.name is not None
+        }
+
+    @property
+    def all_offline(self) -> bool:
+        """
+        Distinguish a confirmed empty selection from unknown availability.
+
+        :return: True when no channels are configured or every channel is offline.
+        """
+        return all(channel.online is False for channel in self.channels)
+
+
 class HikvisionClient:
     """
     Use the caller's HTTP session to read a single recorder.
@@ -374,23 +418,75 @@ class HikvisionClient:
             )
         return sources
 
+    async def camera_availability(self) -> CameraAvailability:
+        """
+        Read the configured channels and their fresh recorder statuses by ID.
+
+        :return: Named and unnamed channels with optional online evidence.
+        :raises HikvisionError: If either channel document cannot be read or used.
+        """
+        root = await self._channels()
+        names: dict[int, str | None] = {}
+        for channel in root.findall("InputProxyChannel"):
+            number = decode_channel_id(channel.findtext("id", ""))
+            if number is None or number in names:
+                raise HikvisionError("Invalid recorder channel ID in channel list.")
+            names[number] = decode_camera_name(channel.findtext("name", ""))
+        status_root = await self._read_channel_xml(
+            _CHANNEL_STATUS_PATH, "InputProxyChannelStatusList", "channel status list"
+        )
+        statuses: dict[int | None, bool | None] = {}
+        for status in status_root.findall("InputProxyChannelStatus"):
+            number = decode_channel_id(status.findtext("id", ""))
+            flags = status.findall("online") + status.findall(
+                "sourceInputPortDescriptor/online"
+            )
+            values = {
+                _ONLINE_VALUES.get((flag.text or "").strip())
+                if len(flag) == 0
+                else None
+                for flag in flags
+            }
+            statuses[number] = (
+                values.pop() if number not in statuses and len(values) == 1 else None
+            )
+        availability = CameraAvailability(
+            tuple(
+                ChannelAvailability(number, name, statuses.get(number))
+                for number, name in names.items()
+            )
+        )
+        if availability.all_offline and any(
+            online is not False and number not in names
+            for number, online in statuses.items()
+        ):
+            raise HikvisionError(
+                "Recorder status could not be matched to the configured channel list."
+            )
+        return availability
+
     async def _channels(self) -> Element:
+        return await self._read_channel_xml(
+            _CHANNELS_PATH, "InputProxyChannelList", "channel list"
+        )
+
+    async def _read_channel_xml(self, path: str, root_tag: str, label: str) -> Element:
         try:
             async with asyncio.timeout(_REQUEST_TIMEOUT_SECONDS):
-                async with self._http.stream("GET", _CHANNELS_PATH) as response:
+                async with self._http.stream("GET", path) as response:
                     _check_response(response)
                     data = bytearray()
                     async for chunk in response.aiter_bytes(_STREAM_CHUNK_BYTES):
                         data.extend(chunk)
                         if len(data) > _XML_MAX_BYTES:
                             raise HikvisionError(
-                                "Recorder channel list exceeds its size limit."
+                                f"Recorder {label} exceeds its size limit."
                             )
             root = decode_xml(bytes(data))
         except ValueError, httpx.HTTPError, TimeoutError, NotImplementedError:
-            raise HikvisionError("Unable to read the recorder channel list.") from None
-        if root.tag != "InputProxyChannelList":
-            raise HikvisionError("Invalid recorder channel list.")
+            raise HikvisionError(f"Unable to read the recorder {label}.") from None
+        if root.tag != root_tag:
+            raise HikvisionError(f"Invalid recorder {label}.")
         return root
 
     async def read_events(self) -> AsyncGenerator[CameraEvent]:

@@ -641,6 +641,12 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
 
 ### Known Hikvision limitations
 
+- **Malformed camera status records.** The recorder should supply one channel
+  ID per status record. A record with two distinct IDs may be attributed to the
+  first. Two explicitly offline records without IDs may make a camera
+  availability check report an error even when all configured channels are
+  offline. Handling these cases is deferred because both require malformed
+  recorder XML. See [camera availability](../app/hikvision/hikvision_client.py#L421).
 - **Recording evicted before the page refreshes.** If three recordings finish
   before the first waiting page refreshes, the two-entry MP4 cache can evict
   the first clip. The page may show that recording is being prepared again.

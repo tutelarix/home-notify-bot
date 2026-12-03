@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import datetime
 
@@ -13,6 +14,12 @@ from app.hikvision.hikvision_client import (
 from app.hikvision.hikvision_models import CameraEvent, EventKind
 
 _STREAM = "/ISAPI/Event/notification/alertStream"
+_CHANNELS = "/ISAPI/ContentMgmt/InputProxy/channels"
+_CHANNEL_STATUS = f"{_CHANNELS}/status"
+_EMPTY_CHANNEL_DOCUMENTS = {
+    _CHANNELS: b"<InputProxyChannelList/>",
+    _CHANNEL_STATUS: b"<InputProxyChannelStatusList/>",
+}
 _BASE_URL = "http://recorder.example.invalid"
 _BOUNDARY = "fictional-boundary"
 
@@ -325,6 +332,291 @@ async def test_digest_stream_with_chunked_events_and_camera_names() -> None:
         CameraEvent(3, stamp, EventKind.INTRUSION),
         CameraEvent(3, stamp, EventKind.LINE_CROSSING),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested_status", [False, True], ids=["direct", "nested"])
+async def test_camera_availability_matches_fresh_authenticated_statuses_by_id(
+    nested_status: bool,
+) -> None:
+    requests: list[str] = []
+    statuses = iter(
+        (
+            ("false", "true", "false", "true"),
+            ("true", "false", "false", "false"),
+            ("false", "false", "false", "false"),
+        )
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if "Authorization" not in request.headers:
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": 'Digest realm="recorder", nonce="fictional", qop="auth"'
+                },
+            )
+        assert request.headers["Authorization"].startswith("Digest ")
+        requests.append(request.url.path)
+        if request.url.path == _CHANNELS:
+            return httpx.Response(
+                200,
+                text=(
+                    '<InputProxyChannelList xmlns="http://www.isapi.org/ver20/XMLSchema">'
+                    "<InputProxyChannel><id>11</id><name>Майстерня</name></InputProxyChannel>"
+                    "<InputProxyChannel><id>12</id><name>Гараж</name></InputProxyChannel>"
+                    "<InputProxyChannel><id>13</id><name>Сад</name></InputProxyChannel>"
+                    "<InputProxyChannel><id>14</id><name>Ґанок</name></InputProxyChannel>"
+                    "</InputProxyChannelList>"
+                ),
+            )
+        assert request.url.path == _CHANNEL_STATUS
+        entries = []
+        for number, online in zip((14, 13, 12, 11), next(statuses), strict=True):
+            flag = f"<isapi:online>{online}</isapi:online>"
+            if nested_status:
+                flag = f"<isapi:sourceInputPortDescriptor>{flag}</isapi:sourceInputPortDescriptor>"
+            entries.append(
+                f"<isapi:InputProxyChannelStatus><isapi:id>{number}</isapi:id>"
+                f"{flag}</isapi:InputProxyChannelStatus>"
+            )
+        return httpx.Response(
+            200,
+            text=(
+                '<isapi:InputProxyChannelStatusList xmlns:isapi="http://www.isapi.org/ver20/XMLSchema">'
+                f"{''.join(entries)}</isapi:InputProxyChannelStatusList>"
+            ),
+        )
+
+    async with httpx.AsyncClient(
+        base_url=_BASE_URL,
+        auth=RecorderAuth("fictional-operator", "fictional-password"),
+        transport=httpx.MockTransport(respond),
+    ) as http:
+        client = HikvisionClient(http)
+        initial = await client.camera_availability()
+        later = await client.camera_availability()
+        disconnected = await client.camera_availability()
+    assert list(initial.online_cameras.items()) == [(11, "Майстерня"), (13, "Сад")]
+    assert not initial.all_offline
+    assert list(later.online_cameras.items()) == [(14, "Ґанок")]
+    assert disconnected.all_offline
+    assert requests == [_CHANNELS, _CHANNEL_STATUS] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entries", "states", "online_cameras", "all_offline"),
+    [
+        pytest.param(((1, "false"), (2, "0")), (False, False), {}, True, id="offline"),
+        pytest.param(((1, "false"),), (False, None), {}, False, id="missing-status"),
+        pytest.param(
+            ((1, "standby"), (2, "1")),
+            (None, True),
+            {2: "Сад"},
+            False,
+            id="online-with-unrecognized-status",
+        ),
+        pytest.param(
+            ((1, "true"), (1, "false"), (2, "true"), (55, "true")),
+            (None, True),
+            {2: "Сад"},
+            False,
+            id="ambiguous-and-unconfigured-status",
+        ),
+    ],
+)
+async def test_camera_availability_preserves_unknown_status(
+    entries: tuple[tuple[int, str], ...],
+    states: tuple[bool | None, ...],
+    online_cameras: dict[int, str],
+    all_offline: bool,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CHANNELS:
+            return httpx.Response(
+                200,
+                text=(
+                    "<InputProxyChannelList>"
+                    "<InputProxyChannel><id>1</id><name>Майстерня</name></InputProxyChannel>"
+                    "<InputProxyChannel><id>2</id><name>Сад</name></InputProxyChannel>"
+                    "</InputProxyChannelList>"
+                ),
+            )
+        assert request.url.path == _CHANNEL_STATUS
+        parts = "".join(
+            f"<InputProxyChannelStatus><id>{number}</id><online>{online}</online>"
+            "</InputProxyChannelStatus>"
+            for number, online in entries
+        )
+        return httpx.Response(
+            200,
+            text=f"<InputProxyChannelStatusList>{parts}</InputProxyChannelStatusList>",
+        )
+
+    async with httpx.AsyncClient(
+        base_url=_BASE_URL, transport=httpx.MockTransport(respond)
+    ) as http:
+        availability = await HikvisionClient(http).camera_availability()
+    assert tuple(channel.online for channel in availability.channels) == states
+    assert availability.online_cameras == online_cameras
+    assert availability.all_offline is all_offline
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_configured_channel", "extra_status", "expected_error"),
+    [
+        pytest.param(False, "", False, id="two-empty-lists"),
+        pytest.param(
+            False,
+            "<id>2</id><online>true</online>",
+            True,
+            id="online-channel-missing-from-empty-list",
+        ),
+        pytest.param(
+            True,
+            "<id>2</id><online>true</online>",
+            True,
+            id="online-channel-missing-from-offline-list",
+        ),
+        pytest.param(True, "<id>2</id>", True, id="unmatched-channel-with-no-state"),
+        pytest.param(
+            False, "<online>true</online>", True, id="online-channel-with-no-id"
+        ),
+        pytest.param(
+            False, "<id>2</id><online>false</online>", False, id="unmatched-offline"
+        ),
+    ],
+)
+async def test_camera_availability_rejects_contradictory_offline_evidence(
+    has_configured_channel: bool, extra_status: str, expected_error: bool
+) -> None:
+    channels = ""
+    statuses = ""
+    if has_configured_channel:
+        channels = "<InputProxyChannel><id>1</id><name>Сад</name></InputProxyChannel>"
+        statuses = (
+            "<InputProxyChannelStatus><id>1</id><online>false</online>"
+            "</InputProxyChannelStatus>"
+        )
+    if extra_status:
+        statuses += f"<InputProxyChannelStatus>{extra_status}</InputProxyChannelStatus>"
+    documents = {
+        _CHANNELS: f"<InputProxyChannelList>{channels}</InputProxyChannelList>",
+        _CHANNEL_STATUS: (
+            f"<InputProxyChannelStatusList>{statuses}</InputProxyChannelStatusList>"
+        ),
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=documents[request.url.path])
+
+    async with httpx.AsyncClient(
+        base_url=_BASE_URL, transport=httpx.MockTransport(respond)
+    ) as http:
+        client = HikvisionClient(http)
+        if expected_error:
+            with pytest.raises(HikvisionError, match="could not be matched"):
+                await client.camera_availability()
+        else:
+            availability = await client.camera_availability()
+            assert not availability.channels
+            assert availability.all_offline
+
+
+@pytest.mark.asyncio
+async def test_camera_availability_does_not_resolve_conflicting_online_fields() -> None:
+    documents = {
+        _CHANNELS: (
+            "<InputProxyChannelList>"
+            "<InputProxyChannel><id>1</id><name>Сад</name></InputProxyChannel>"
+            "</InputProxyChannelList>"
+        ),
+        _CHANNEL_STATUS: (
+            "<InputProxyChannelStatusList><InputProxyChannelStatus>"
+            "<id>1</id><online>true</online>"
+            "<sourceInputPortDescriptor><online>false</online></sourceInputPortDescriptor>"
+            "</InputProxyChannelStatus></InputProxyChannelStatusList>"
+        ),
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=documents[request.url.path])
+
+    async with httpx.AsyncClient(
+        base_url=_BASE_URL, transport=httpx.MockTransport(respond)
+    ) as http:
+        availability = await HikvisionClient(http).camera_availability()
+    assert availability.channels[0].online is None
+    assert availability.online_cameras == {}
+    assert not availability.all_offline
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["http", "xml", "transport"])
+async def test_camera_availability_does_not_hide_failed_status_read(error: str) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CHANNELS:
+            return httpx.Response(200, text="<InputProxyChannelList/>")
+        assert request.url.path == _CHANNEL_STATUS
+        if error == "http":
+            return httpx.Response(503)
+        if error == "transport":
+            raise httpx.ReadTimeout("Fictional timeout.", request=request)
+        return httpx.Response(200, text="<ResponseStatus/>")
+
+    async with httpx.AsyncClient(
+        base_url=_BASE_URL, transport=httpx.MockTransport(respond)
+    ) as http:
+        with pytest.raises(HikvisionError) as exc:
+            await HikvisionClient(http).camera_availability()
+    assert exc.value.status_code == (503 if error == "http" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow_path", [_CHANNELS, _CHANNEL_STATUS])
+async def test_camera_availability_bounds_each_recorder_request(
+    slow_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal elapsed
+        if request.url.path == slow_path:
+            response_ready = asyncio.Event()
+            loop.call_later(6, response_ready.set)
+            elapsed += 6
+            await response_ready.wait()
+        return httpx.Response(200, content=_EMPTY_CHANNEL_DOCUMENTS[request.url.path])
+
+    async with httpx.AsyncClient(
+        base_url=_BASE_URL, transport=httpx.MockTransport(respond)
+    ) as http:
+        with pytest.raises(HikvisionError, match="Unable to read the recorder"):
+            await HikvisionClient(http).camera_availability()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversized_path", [_CHANNELS, _CHANNEL_STATUS])
+async def test_camera_availability_rejects_oversized_channel_documents(
+    oversized_path: str,
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        document = _EMPTY_CHANNEL_DOCUMENTS[request.url.path]
+        if request.url.path == oversized_path:
+            document += b" " * (256 * 1024)
+        return httpx.Response(200, content=document)
+
+    async with httpx.AsyncClient(
+        base_url=_BASE_URL, transport=httpx.MockTransport(respond)
+    ) as http:
+        with pytest.raises(HikvisionError, match="exceeds its size limit"):
+            await HikvisionClient(http).camera_availability()
 
 
 @pytest.mark.asyncio
