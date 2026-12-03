@@ -9,7 +9,7 @@ import os
 from asyncio.subprocess import DEVNULL, Process
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from secrets import token_hex, token_urlsafe
 from shutil import which
@@ -19,9 +19,16 @@ from time import monotonic, time
 
 import httpx
 
+from app.hikvision.hikvision_client import (
+    CAMERA_AVAILABILITY_BUDGET_SECONDS,
+    CameraAvailability,
+    CameraSource,
+    HikvisionError,
+)
 from app.hikvision.hikvision_live import (
     LiveCamera,
     LiveCameraCatalog,
+    LiveCameraSelection,
     LiveStatus,
     live_rtsp_source,
     same_live_camera,
@@ -85,6 +92,7 @@ class _Feed:
     last_used: _Activity
     viewers: int = 0
     task: asyncio.Task[None] | None = None
+    from_selection: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +131,7 @@ class HikvisionWebRTC:
         self._turn = turn
         self._catalog = LiveCameraCatalog(address, username, password)
         self._executable: str | None = None
+        self._generation = 0
         self._feeds: dict[int, _Feed] = {}
         self._sessions: dict[str, _Session] = {}
 
@@ -143,6 +152,7 @@ class HikvisionWebRTC:
         Stop every viewer and shared feed and wait for process cleanup.
         """
         self._executable = None
+        self._generation += 1
         for session in self._sessions.values():
             session.closed = True
             # A task cancelled before its first run cannot signal readiness itself.
@@ -187,8 +197,24 @@ class HikvisionWebRTC:
         camera = await self._catalog.wait_for_camera(event)
         return camera if self._executable is not None else None
 
+    async def camera_availability(self) -> CameraAvailability | None:
+        """
+        Read the live camera list when its playback bridge can be offered.
+
+        :return: Fresh availability evidence, or None if the bridge is unavailable.
+        :raises HikvisionError: If recorder availability cannot be read.
+        """
+        if self._executable is None:
+            return None
+        generation = self._generation
+        availability = await self._catalog.camera_availability()
+        return availability if generation == self._generation else None
+
     async def open(
-        self, camera: LiveCamera, scope: tuple[str, str], expires: _Activity
+        self,
+        camera: LiveCamera | LiveCameraSelection,
+        scope: tuple[str, str],
+        expires: _Activity,
     ) -> WebRTCSession | LiveStatus:
         """
         Reserve a viewer and prepare its independent peer.
@@ -198,20 +224,78 @@ class HikvisionWebRTC:
         :param expires: Wall-clock and monotonic deadlines of that link, in order.
         :return: Session settings, or a displayable failure state.
         """
+        startup_budget = _START_SECONDS
+        if isinstance(camera, LiveCameraSelection):
+            startup_budget += CAMERA_AVAILABILITY_BUDGET_SECONDS
+        try:
+            async with asyncio.timeout(startup_budget):
+                return await self._open_session(camera, scope, expires)
+        except TimeoutError, HikvisionError:
+            return LiveStatus.UNAVAILABLE
+
+    async def _open_session(
+        self,
+        camera: LiveCamera | LiveCameraSelection,
+        scope: tuple[str, str],
+        expires: _Activity,
+    ) -> WebRTCSession | LiveStatus:
         executable = self._executable
-        last_used = _activity()
         if executable is None or _seconds_left(expires) <= 0:
             return LiveStatus.UNAVAILABLE
+        generation = self._generation
+        from_selection = isinstance(camera, LiveCameraSelection)
+        if isinstance(camera, LiveCameraSelection):
+            availability = await self.camera_availability()
+            if (
+                availability is None
+                or availability.online_cameras.get(camera.channel) != camera.name
+                or _seconds_left(expires) <= 0
+            ):
+                return LiveStatus.UNAVAILABLE
+            camera = LiveCamera(camera.channel, CameraSource(None, None, camera.name))
         feed = self._feeds.get(camera.channel)
-        if feed is not None and not same_live_camera(camera.source, feed.camera.source):
-            return LiveStatus.UNAVAILABLE
+        # A fresh selection can join its channel when the alert catalog had no name.
+        if feed is not None and not (
+            same_live_camera(camera.source, feed.camera.source)
+            or (from_selection and feed.camera.source.name is None)
+        ):
+            if (
+                from_selection
+                or not feed.from_selection
+                or feed.camera.source.serial is not None
+                or feed.camera.source.port is not None
+            ):
+                return LiveStatus.UNAVAILABLE
+            # Strengthen a name-only feed with the existing alert identity check.
+            current = await self._catalog.confirm(camera)
+            previous = feed.camera.source
+            if (
+                current is None
+                or generation != self._generation
+                or _seconds_left(expires) <= 0
+                or self._feeds.get(camera.channel) is not feed
+                or current.source.name not in (None, previous.name)
+                or (
+                    previous.serial is not None
+                    and previous.serial != current.source.serial
+                )
+                or (previous.port is not None and previous.port != current.source.port)
+            ):
+                return LiveStatus.UNAVAILABLE
+            # A missing display name must not erase the selection's known name.
+            feed.camera = replace(
+                current, source=replace(current.source, name=previous.name)
+            )
         if feed is None and len(self._feeds) >= _MAX_CAMERAS:
             return LiveStatus.BUSY
         if len(self._sessions) >= _MAX_SESSIONS:
             return LiveStatus.UNAVAILABLE
         loop = asyncio.get_running_loop()
+        last_used = _activity()
         if feed is None:
-            feed = _Feed(camera, loop.create_future(), last_used)
+            feed = _Feed(
+                camera, loop.create_future(), last_used, from_selection=from_selection
+            )
             self._feeds[camera.channel] = feed
             feed.task = asyncio.create_task(self._run_feed(executable, feed))
         identifier = token_hex()
@@ -222,8 +306,7 @@ class HikvisionWebRTC:
             self._run_session(executable, identifier, session)
         )
         try:
-            async with asyncio.timeout(_START_SECONDS):
-                peer = await asyncio.shield(session.ready)
+            peer = await asyncio.shield(session.ready)
             if peer is not None and self._get(identifier, scope) is session:
                 assert session.turn_deadline is not None
                 remaining_turn = _seconds_left(session.turn_deadline)
@@ -233,8 +316,6 @@ class HikvisionWebRTC:
                     else None
                 )
                 return WebRTCSession(identifier, peer.credentials, renew_after)
-        except TimeoutError:
-            pass
         except asyncio.CancelledError:
             session.closed = True
             _release_feed(session)
@@ -326,9 +407,10 @@ class HikvisionWebRTC:
     async def _run_feed(self, executable: str, feed: _Feed) -> None:
         channel = feed.camera.channel
         try:
-            if (current := await self._catalog.confirm(feed.camera)) is None:
-                return
-            feed.camera = current
+            if not feed.from_selection:
+                if (current := await self._catalog.confirm(feed.camera)) is None:
+                    return
+                feed.camera = current
             port = _free_port()
             capability = token_hex()
             source = live_rtsp_source(

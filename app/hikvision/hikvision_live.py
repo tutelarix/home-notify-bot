@@ -10,6 +10,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from app.hikvision.hikvision_client import (
+    CameraAvailability,
     CameraSource,
     HikvisionClient,
     HikvisionError,
@@ -39,6 +40,16 @@ class LiveCamera:
 
     channel: int
     source: CameraSource = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class LiveCameraSelection:
+    """
+    Bind an on-demand link to a channel and its unique recorder name.
+    """
+
+    channel: int
+    name: str
 
 
 class LiveCameraCatalog:
@@ -163,6 +174,30 @@ class LiveCameraCatalog:
             return LiveCamera(camera.channel, current)
         return None
 
+    async def camera_availability(self) -> CameraAvailability:
+        """
+        Read current recorder availability without updating alert bindings.
+
+        :return: Fresh named cameras and channel statuses.
+        :raises HikvisionError: If recorder availability cannot be read.
+        """
+        try:
+            async with self._recorder_session() as http:
+                return await HikvisionClient(http).camera_availability()
+        except OSError, NotImplementedError:
+            raise HikvisionError(
+                "Unable to read recorder camera availability."
+            ) from None
+
+    def _recorder_session(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self._address,
+            auth=RecorderAuth(self._username, self._password),
+            transport=RecorderTransport(trust_env=False),
+            trust_env=False,
+            headers={"Accept-Encoding": "identity"},
+        )
+
     def _request(
         self, *, route_retry: bool = False
     ) -> asyncio.Task[dict[int, CameraSource] | None]:
@@ -183,13 +218,7 @@ class LiveCameraCatalog:
 
     async def _read_sources(self) -> dict[int, CameraSource] | None:
         try:
-            async with httpx.AsyncClient(
-                base_url=self._address,
-                auth=RecorderAuth(self._username, self._password),
-                transport=RecorderTransport(trust_env=False),
-                trust_env=False,
-                headers={"Accept-Encoding": "identity"},
-            ) as http:
+            async with self._recorder_session() as http:
                 sources = await HikvisionClient(http).camera_sources()
         except HikvisionError, OSError, NotImplementedError:
             return None

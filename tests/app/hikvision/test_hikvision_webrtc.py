@@ -87,6 +87,117 @@ def live_processes(monkeypatch: pytest.MonkeyPatch) -> list[_Process]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "feed_origin",
+    ["selection", "alert", "alert-without-name", "selection-then-name-missing"],
+)
+async def test_selected_camera_is_rechecked_before_starting_or_sharing_a_feed(
+    monkeypatch: pytest.MonkeyPatch,
+    live_processes: list[_Process],
+    feed_origin: str,
+) -> None:
+    from app.hikvision.hikvision_client import CameraAvailability, ChannelAvailability
+    from app.hikvision.hikvision_live import LiveCameraSelection
+
+    name = "Workshop"
+    catalog_name = None if feed_origin == "alert-without-name" else name
+    initial_alert = feed_origin.startswith("alert")
+    online = True
+    reads = 0
+
+    async def availability(self: HikvisionClient) -> CameraAvailability:
+        nonlocal reads
+        reads += 1
+        return CameraAvailability((ChannelAvailability(2, name, online),))
+
+    async def sources(self: HikvisionClient) -> dict[int, CameraSource]:
+        return {2: CameraSource("fixture-camera-2", 1, catalog_name)}
+
+    issue = AsyncMock(return_value=TurnCredentials("fixture-user", "fixture-key"))
+    monkeypatch.setattr(CloudflareTurn, "issue", issue)
+    monkeypatch.setattr(HikvisionClient, "camera_availability", availability)
+    monkeypatch.setattr(HikvisionClient, "camera_sources", sources)
+    live = HikvisionWebRTC(
+        "http://recorder.example.invalid",
+        "fictional-reader",
+        "fixture-recorder-secret",
+        CloudflareTurn("fictional-id", "fictional-api-secret"),
+    )
+    await live.start()
+    try:
+        camera = LiveCameraSelection(2, name)
+        event_camera = LiveCamera(2, CameraSource("fixture-camera-2", 1, catalog_name))
+        expires = (time() + 60, monotonic() + 60)
+        scope = ("fixture-viewer", "fixture-link")
+        online = False
+        assert await live.open(camera, scope, expires) is LiveStatus.UNAVAILABLE
+        assert not live_processes
+        issue.assert_not_called()
+        online = True
+        initial_link = event_camera if initial_alert else camera
+        assert isinstance(await live.open(initial_link, scope, expires), WebRTCSession)
+        relay, _ = live_processes
+        assert "/Streaming/Channels/202#" in relay.env["HNB_RTC_SOURCE"]
+        catalog_name = None if feed_origin == "selection-then-name-missing" else name
+        next_link = camera if initial_alert else event_camera
+        assert isinstance(await live.open(next_link, scope, expires), WebRTCSession)
+        online = False
+        assert await live.open(camera, scope, expires) is LiveStatus.UNAVAILABLE
+        assert len(live_processes) == 3  # One camera feed and two viewer peers.
+        assert reads == 3
+        assert issue.await_count == 2
+    finally:
+        await live.stop()
+
+
+@pytest.mark.asyncio
+async def test_named_camera_open_allows_recorder_and_turn_to_finish(
+    monkeypatch: pytest.MonkeyPatch,
+    live_processes: list[_Process],
+) -> None:
+    from app.hikvision.hikvision_client import CameraAvailability, ChannelAvailability
+    from app.hikvision.hikvision_live import LiveCameraSelection
+
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+
+    async def delay(seconds: float) -> None:
+        nonlocal elapsed
+        ready = asyncio.Event()
+        loop.call_later(seconds, ready.set)
+        elapsed += seconds
+        await ready.wait()
+
+    async def availability(self: HikvisionClient) -> CameraAvailability:
+        await delay(8)
+        return CameraAvailability((ChannelAvailability(2, "Workshop", True),))
+
+    async def issue(self: CloudflareTurn, ttl: int) -> TurnCredentials:
+        await delay(7.5)
+        return TurnCredentials("fixture-user", "fixture-key")
+
+    monkeypatch.setattr(CloudflareTurn, "issue", issue)
+    monkeypatch.setattr(HikvisionClient, "camera_availability", availability)
+    live = HikvisionWebRTC(
+        "http://recorder.example.invalid",
+        "fictional-reader",
+        "fixture-recorder-secret",
+        CloudflareTurn("fictional-id", "fictional-api-secret"),
+    )
+    await live.start()
+    try:
+        scope = ("fixture-viewer", "fixture-link")
+        expires = (time() + 60, monotonic() + 60)
+        selection = LiveCameraSelection(2, "Workshop")
+        assert isinstance(await live.open(selection, scope, expires), WebRTCSession)
+        assert elapsed == 15.5 and len(live_processes) == 2
+    finally:
+        await live.stop()
+
+
+@pytest.mark.asyncio
 async def test_stop_releases_open_when_session_has_not_started(
     monkeypatch: pytest.MonkeyPatch, live_processes: list[_Process]
 ) -> None:

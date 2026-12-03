@@ -6,6 +6,7 @@
   const sessionPath = location.pathname + "/session";
   const headers = {"X-Home-Notify-Playback": "1"};
   const startupMilliseconds = 18000;
+  const sessionTimeout = startupMilliseconds + Number(status.dataset.sessionTimeoutExtra ?? 0);
   const stallMilliseconds = 10000;
   const recoveryPlaybackMilliseconds = 12000;
   const recoveryFrameGapMilliseconds = 2000;
@@ -17,9 +18,10 @@
   let resumePaused = false;
 
   function request(path, method, extra = {}) {
+    const timeout = path === sessionPath && method === "POST" ? sessionTimeout : startupMilliseconds;
     return fetch(path, {
       method, cache: "no-store", redirect: "error",
-      signal: AbortSignal.timeout(startupMilliseconds), ...extra,
+      signal: AbortSignal.timeout(timeout), ...extra,
       headers: {...headers, ...extra.headers},
     });
   }

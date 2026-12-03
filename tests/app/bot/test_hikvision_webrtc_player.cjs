@@ -11,13 +11,13 @@ const settled = () => new Promise(setImmediate);
 
 async function openPlayer({
   autoplay = true, frameCallbacks = true, renewal = null, createStatuses = [],
-  nativeEvents = false, offerDelay = 0, hasTrack = true, holdHeartbeat = false,
+  nativeEvents = false, offerDelay = 0, hasTrack = true, holdHeartbeat = false, sessionTimeoutExtra,
 } = {}) {
   const scheduled = new Map();
-  const requests = {created: 0, deleted: [], heartbeats: []};
+  const requests = {created: 0, deleted: [], heartbeats: [], timeouts: []};
   const events = new Map();
   const videoEvents = new EventTarget();
-  const status = {dataset: {starting: "starting", unavailable: "unavailable"}};
+  const status = {dataset: {starting: "starting", unavailable: "unavailable", sessionTimeoutExtra}};
   const navigator = {onLine: true};
   let now = 0;
   let nextId = 0;
@@ -112,7 +112,7 @@ async function openPlayer({
     document, navigator,
     location: {pathname: "/live/fixture"},
     performance: {now: () => now},
-    AbortSignal,
+    AbortSignal: {timeout: (delay) => ({delay})},
     addEventListener: (type, callback) => events.set(type, callback),
     RTCPeerConnection: Peer,
     MediaStream: class { addTrack() {} },
@@ -120,7 +120,8 @@ async function openPlayer({
     setInterval: (callback, delay) => schedule(callback, delay, delay),
     clearTimeout: (id) => scheduled.delete(id),
     clearInterval: (id) => scheduled.delete(id),
-    fetch: async (path, {method}) => {
+    fetch: async (path, {method, signal}) => {
+      requests.timeouts.push(signal.delay);
       const parts = path.split("/");
       if (path.endsWith("/session") && method === "POST") {
         assert.ok(navigator.onLine);
@@ -162,6 +163,13 @@ async function openPlayer({
     },
   };
 }
+
+test("named camera grants additional time only to opening the session", async () => {
+  const selected = await openPlayer({sessionTimeoutExtra: "10000"});
+  assert.deepEqual(selected.requests.timeouts.slice(0, 2), [28000, 18000]);
+  const event = await openPlayer();
+  assert.deepEqual(event.requests.timeouts.slice(0, 2), [18000, 18000]);
+});
 
 for (const frameCallbacks of [true, false]) {
   const mode = frameCallbacks ? "frame callbacks" : "playback quality fallback";

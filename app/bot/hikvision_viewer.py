@@ -13,7 +13,7 @@ import shutil
 from asyncio.subprocess import DEVNULL, PIPE, STDOUT, Process
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from hmac import compare_digest
 from html import escape
@@ -26,8 +26,12 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from app.bot.hikvision_recording import HikvisionRecordings, RecordingStatus
-from app.hikvision.hikvision_archive import ArchiveVideo
-from app.hikvision.hikvision_live import LiveCamera, LiveStatus
+from app.hikvision.hikvision_archive import (
+    RECORDING_FFMPEG_PROBE_BUDGET_SECONDS,
+    ArchiveVideo,
+)
+from app.hikvision.hikvision_client import CAMERA_AVAILABILITY_BUDGET_SECONDS
+from app.hikvision.hikvision_live import LiveCamera, LiveCameraSelection, LiveStatus
 from app.hikvision.hikvision_models import CameraEvent
 from app.hikvision.hikvision_webrtc import HikvisionWebRTC, WebRTCSession
 from app.i18n.messages import translate
@@ -39,6 +43,7 @@ _EMAIL_HEADER = "x-home-notify-viewer-email"
 _GOOGLE_EMAIL = "actions.ngrok.oauth.identity.email"
 _CONFIG_SECONDS = 5
 _START_SECONDS = 20
+_ROUTE_STARTUP_GRACE_SECONDS = 5  # Process creation and local HTTP listener setup.
 _RECONNECT_SECONDS = 5
 _CONFIG_PREFIX = "Valid configuration file at "
 _NGROK_ERROR = re.compile(rb"\bERR_NGROK_[0-9]{1,6}\b")
@@ -84,9 +89,30 @@ class _TunnelInterrupted(_ViewerUnavailable):
 
 @dataclass(frozen=True, slots=True)
 class _LiveLink:
-    camera: LiveCamera
+    camera: LiveCamera | LiveCameraSelection
     expires: float
     wall_expiry: float
+
+
+@dataclass(frozen=True, slots=True)
+class LiveCameraLink:
+    """
+    Hold a protected URL for one channel and its recorder display name.
+    """
+
+    channel: int
+    name: str
+    url: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class LiveCameraLinks:
+    """
+    Hold protected URLs for named online cameras and the confirmed empty state.
+    """
+
+    links: tuple[LiveCameraLink, ...]
+    all_offline: bool
 
 
 class HikvisionViewer:
@@ -169,6 +195,37 @@ class HikvisionViewer:
             return None
         return self._register_live_camera(camera)
 
+    async def camera_links(self) -> LiveCameraLinks | None:
+        """
+        Issue protected links from fresh recorder evidence, without opening feeds.
+
+        :return: Available camera links, or None if protected live viewing is unavailable.
+        :raises HikvisionError: If the recorder cannot confirm camera availability.
+        """
+        task = self._task
+        live = self._webrtc
+        if live is None or task is None:
+            return None
+        route_wait = _CONFIG_SECONDS + _START_SECONDS + _ROUTE_STARTUP_GRACE_SECONDS
+        if self._recordings is not None:
+            route_wait += RECORDING_FFMPEG_PROBE_BUDGET_SECONDS
+        try:
+            async with asyncio.timeout(route_wait):
+                if not await self._wait_for_route():
+                    return None
+        except TimeoutError:
+            return None
+        availability = await live.camera_availability()
+        if availability is None or task is not self._task or self._public_url is None:
+            return None
+        links = []
+        for number, name in availability.online_cameras.items():
+            if (
+                url := self._register_live_camera(LiveCameraSelection(number, name))
+            ) is not None:
+                links.append(LiveCameraLink(number, name, url))
+        return LiveCameraLinks(tuple(links), availability.all_offline)
+
     async def _wait_for_route(self) -> bool:
         while self._public_url is None:
             task = self._task
@@ -177,7 +234,9 @@ class HikvisionViewer:
             await self._route_ready.wait()
         return True
 
-    def _register_live_camera(self, camera: LiveCamera | None) -> str | None:
+    def _register_live_camera(
+        self, camera: LiveCamera | LiveCameraSelection | None
+    ) -> str | None:
         if self._public_url is None or camera is None:
             return None
         now = monotonic()
@@ -342,7 +401,9 @@ class HikvisionViewer:
         else:
             status = 200
             token = escape(request.match_info["token"], quote=True)
-            body = _webrtc_player(token)
+            body = _webrtc_player(
+                token, selected=isinstance(link.camera, LiveCameraSelection)
+            )
         return web.Response(
             status=status,
             text=(
@@ -507,14 +568,20 @@ class HikvisionViewer:
             self._route_ready.clear()
 
 
-def _webrtc_player(token: str) -> str:
+def _webrtc_player(token: str, *, selected: bool) -> str:
     starting = escape(translate("hikvision.viewer.live_starting"), quote=True)
     unavailable = escape(translate("hikvision.viewer.live_unavailable"), quote=True)
     busy = escape(translate("hikvision.viewer.live_busy"), quote=True)
     expired = escape(translate("hikvision.viewer.link_expired"), quote=True)
+    session_timeout_extra = (
+        f' data-session-timeout-extra="{CAMERA_AVAILABILITY_BUDGET_SECONDS * 1000}"'
+        if selected
+        else ""
+    )
     return (
         f'<p id="live-status" role="status" data-starting="{starting}" '
-        f'data-unavailable="{unavailable}" data-busy="{busy}" data-expired="{expired}">{starting}</p>'
+        f'data-unavailable="{unavailable}" data-busy="{busy}" data-expired="{expired}"'
+        f"{session_timeout_extra}>{starting}</p>"
         '<video id="live-video" autoplay muted controls playsinline style="max-width:100%"></video>'
         f'<script defer src="/live/{token}/player.js"></script>'
     )

@@ -762,10 +762,14 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
   was never stored. The button stays unavailable. This was reproduced offline
   and accepted because it affects the remainder of a single second at startup.
   See [camera link registration](../app/bot/hikvision_recording.py#L272).
-- **Camera replacement or channel reassignment.** Restart the bot once the
-  recorder shows the new camera mapping. This reloads the catalog for new
-  alerts and expires previous live-view links. Changes to the mapping while the
-  bot is running are outside the supported workflow.
+- **Camera names for direct live links.** Give each camera channel a distinct
+  display name in the recorder. Channels with matching names have identical
+  labels, even though their links open different channels. See
+  [live camera links](../app/bot/hikvision_viewer.py#L198).
+- **Camera replacement, reassignment or rename.** Restart the bot once the
+  recorder shows the new camera names or channel mapping. This reloads the
+  catalog for new alerts and expires previous live-view links. Changes to camera
+  names or channel mapping while the bot is running are outside the supported workflow.
 
   If the recorder delivers an event from the old camera after the restart and
   the event has no camera name, the new alert's **Live** button can open the

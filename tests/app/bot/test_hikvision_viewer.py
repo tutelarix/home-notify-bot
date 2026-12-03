@@ -1245,6 +1245,202 @@ async def test_viewer_stop_cancels_turn_issuance_before_http_shutdown(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("second_name", "expires"),
+    [("Workshop", False), ("Garden", True)],
+    ids=["unique-names-restart", "same-name-expiry"],
+)
+async def test_camera_list_links_are_ready_on_cold_start_without_an_alert(
+    agent: _Agent, monkeypatch: pytest.MonkeyPatch, second_name: str, expires: bool
+) -> None:
+    from app.hikvision.hikvision_live import LiveCameraSelection
+
+    agent.ready = False
+    reads: list[str] = []
+    opened: list[LiveCameraSelection] = []
+    steady = 1000.0
+    channels = (
+        "<InputProxyChannelList>"
+        "<InputProxyChannel><id>2</id><name>Garden</name></InputProxyChannel>"
+        f"<InputProxyChannel><id>3</id><name>{second_name}</name></InputProxyChannel>"
+        "<InputProxyChannel><id>4</id><name>Garage</name></InputProxyChannel>"
+        "</InputProxyChannelList>"
+    )
+
+    async def recorder(
+        self: RecorderTransport, request: httpx.Request
+    ) -> httpx.Response:
+        path = request.url.path
+        reads.append(path)
+        if path.endswith("/status"):
+            return httpx.Response(
+                200,
+                text=(
+                    "<InputProxyChannelStatusList>"
+                    "<InputProxyChannelStatus><id>4</id><online>false</online></InputProxyChannelStatus>"
+                    "<InputProxyChannelStatus><id>3</id><online>true</online></InputProxyChannelStatus>"
+                    "<InputProxyChannelStatus><id>2</id><online>true</online></InputProxyChannelStatus>"
+                    "</InputProxyChannelStatusList>"
+                ),
+            )
+        assert path == "/ISAPI/ContentMgmt/InputProxy/channels"
+        return httpx.Response(200, text=channels)
+
+    async def open_selection(
+        self: HikvisionWebRTC,
+        camera: LiveCameraSelection,
+        scope: tuple[str, str],
+        expires: tuple[float, float],
+    ) -> WebRTCSession:
+        assert scope[0] == _VIEWERS[0]
+        assert expires[1] == steady + _LIVE_LINK_LIFETIME_SECONDS
+        opened.append(camera)
+        return WebRTCSession(
+            "fictional-peer", TurnCredentials("ephemeral", "fixture-secret")
+        )
+
+    monkeypatch.setattr(RecorderTransport, "handle_async_request", recorder)
+    monkeypatch.setattr(
+        "app.hikvision.hikvision_webrtc.which", lambda _: "fixture-go2rtc"
+    )
+    monkeypatch.setattr("app.bot.hikvision_viewer.monotonic", lambda: steady)
+    monkeypatch.setattr(HikvisionWebRTC, "open", open_selection)
+    live = HikvisionWebRTC(
+        "http://recorder.example.invalid",
+        "fictional-reader",
+        _RECORDER_PASSWORD,
+        CloudflareTurn("fictional-id", "fictional-key"),
+    )
+    viewer = HikvisionViewer(_VIEWERS, webrtc=live)
+    viewer.start()
+    try:
+        listing = asyncio.create_task(viewer.camera_links())
+        async with asyncio.timeout(3):
+            await agent.started.wait()
+            assert not listing.done()
+            agent.announce_ready()
+            result = await listing
+        assert result is not None and not result.all_offline
+        assert [(link.channel, link.name) for link in result.links] == [
+            (2, "Garden"),
+            (3, second_name),
+        ]
+        assert reads.count("/ISAPI/ContentMgmt/InputProxy/channels/status") == 1
+        assert not opened
+        async with httpx.AsyncClient(
+            base_url=agent.local_origin, trust_env=False
+        ) as http:
+            playback = {"X-Home-Notify-Playback": "1"}
+            outside = {
+                **agent.forwarded_headers("unlisted@example.invalid"),
+                **playback,
+            }
+            allowed = {**agent.forwarded_headers(_VIEWERS[0]), **playback}
+            first_path, path = (link.url.removeprefix(_ORIGIN) for link in result.links)
+            assert first_path != path
+            assert (await http.get(path, headers=outside)).status_code == 403
+            assert (
+                await http.post(path + "/session", headers=outside)
+            ).status_code == 403
+            page = await http.get(path, headers=allowed)
+            assert page.status_code == 200
+            assert 'data-session-timeout-extra="10000"' in page.text
+            assert not opened
+            assert (
+                await http.post(path + "/session", headers=allowed)
+            ).status_code == 200
+            assert (
+                await http.post(first_path + "/session", headers=allowed)
+            ).status_code == 200
+            assert opened == [
+                LiveCameraSelection(3, second_name),
+                LiveCameraSelection(2, "Garden"),
+            ]
+            if expires:
+                steady += _LIVE_LINK_LIFETIME_SECONDS
+                assert (
+                    await http.post(path + "/session", headers=allowed)
+                ).status_code == 410
+        if not expires:
+            await viewer.stop()
+            agent.ready = True
+            viewer.start()
+            await _wait_for_origin(viewer)
+            async with httpx.AsyncClient(
+                base_url=agent.local_origin, trust_env=False
+            ) as restarted:
+                allowed = {**agent.forwarded_headers(_VIEWERS[0]), **playback}
+                assert (
+                    await restarted.post(path + "/session", headers=allowed)
+                ).status_code == 410
+        assert len(opened) == 2
+    finally:
+        await viewer.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_recordings", [False, True])
+async def test_camera_listing_waits_for_config_check_and_tunnel_start(
+    agent: _Agent, monkeypatch: pytest.MonkeyPatch, with_recordings: bool
+) -> None:
+    from app.hikvision.hikvision_client import CameraAvailability
+
+    agent.ready = False
+    clock = asyncio.get_running_loop().time
+    elapsed = 0.0
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock() + elapsed)
+    original_spawn = asyncio.create_subprocess_exec
+    waiting_for_tunnel = asyncio.Event()
+
+    async def delayed_spawn(executable: str, *args: str, **kwargs: Any) -> Any:
+        nonlocal elapsed
+        if executable == agent.executable and args == ("config", "check"):
+            elapsed += 4.6 if with_recordings else 3
+        if executable == agent.executable and args[0] == "http" and with_recordings:
+            elapsed += 1  # Process creation precedes ngrok's endpoint timeout.
+        process = await original_spawn(executable, *args, **kwargs)
+        if executable == agent.executable and args[0] == "http":
+            assert process.stdout is not None
+            readline = process.stdout.readline
+
+            async def observe_read() -> bytes:
+                waiting_for_tunnel.set()
+                return await readline()
+
+            monkeypatch.setattr(process.stdout, "readline", observe_read)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
+    live = Mock(spec=HikvisionWebRTC)
+    live.camera_availability.return_value = CameraAvailability(())
+    recordings = None
+    if with_recordings:
+        recordings = Mock(spec=HikvisionRecordings)
+
+        async def probe_ffmpeg() -> None:
+            nonlocal elapsed
+            await _SLEEP(0)
+            elapsed += 11.6  # Two FFmpeg launches plus two successful probes.
+
+        recordings.start.side_effect = probe_ffmpeg
+    viewer = HikvisionViewer(_VIEWERS, webrtc=live, recordings=recordings)
+    viewer.start()
+    try:
+        listing = asyncio.create_task(viewer.camera_links())
+        await asyncio.wait_for(waiting_for_tunnel.wait(), timeout=22)
+        assert not listing.done()
+        elapsed += 18.2 if with_recordings else 18
+        # Let timers at the new monotonic time run before the agent announces its route.
+        await _SLEEP(0.001)
+        agent.announce_ready()
+        result = await asyncio.wait_for(listing, timeout=2)
+        assert result is not None and result.all_offline
+        live.camera_availability.assert_awaited_once()
+    finally:
+        await viewer.stop()
+
+
+@pytest.mark.asyncio
 async def test_webrtc_routes_authorize_and_keep_event_camera_across_requests(
     agent: _Agent, monkeypatch: pytest.MonkeyPatch
 ) -> None:
