@@ -3,7 +3,7 @@ Decide source health and confirm independent Deye signals.
 """
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -31,6 +31,7 @@ class InverterNotice:
     grid_observed_at: datetime | None = None
     relay_observed_at: datetime | None = None
     confirmed_at: datetime | None = None
+    previous_grid_period: GridPeriod | None = None
 
     @property
     def has_transition(self) -> bool:
@@ -76,9 +77,15 @@ class _SignalConfirmation:
         return (value, observed_at) if changed else None
 
 
+@dataclass(frozen=True, slots=True)
+class _GridTransition:
+    observed_at: datetime | None
+    previous_period: GridPeriod | None
+
+
 class InverterPlanner:
     """
-    Confirm inverter frequency, relay and physical grid evidence independently.
+    Confirm the selected external-grid signal and the independent relay state.
     """
 
     def __init__(
@@ -96,10 +103,9 @@ class InverterPlanner:
         self._last_supported_sample: datetime | None = None
         self._candidate: tuple[bool, datetime] | None = None
         self._last_confirmed: bool | None = None
-        self._grid_present: bool | None = None
-        self._after_gap = False
+        self._grid_state: bool | None = None
+        self._grid_period_start: datetime | None = None
         self._relay = _SignalConfirmation()
-        self._frequency = _SignalConfirmation()
         self._failure_since: float | None = None
         self._last_alert: float | None = None
         self._successes = 0
@@ -111,7 +117,9 @@ class InverterPlanner:
 
         :return: Confirmed physical grid presence, or None if unknown or disputed.
         """
-        return self._grid_present if self._candidate is None else None
+        if self._physical_grid_configured and self._candidate is None:
+            return self._grid_state
+        return None
 
     @property
     def periods(self) -> tuple[GridPeriod, ...]:
@@ -131,7 +139,6 @@ class InverterPlanner:
         self._successes = 0
         self._grid_gap(at)
         self._relay._observe(at, None)
-        self._frequency._observe(at, None)
 
     def _grid_gap(self, at: datetime) -> None:
         first_candidate = self._candidate[1] if self._candidate else None
@@ -139,8 +146,8 @@ class InverterPlanner:
         self._history.mark(at, None)
         self._last_supported_sample = None
         self._candidate = None
-        self._grid_present = None
-        self._after_gap = True
+        self._grid_state = None
+        self._grid_period_start = None
 
     def failure(self, at: datetime, *, elapsed: float) -> tuple[InverterNotice, ...]:
         """
@@ -203,15 +210,17 @@ class InverterPlanner:
         """
         self._failure_since = None
         self._successes = min(self._successes + 1, _RECOVERY_SAMPLES)
-        if grid_present is not None:
+        if grid_present is not None and not self._physical_grid_configured:
+            # A caller introducing physical evidence starts a new grid baseline.
+            self._grid_gap(at)
+            self._last_confirmed = None
             self._physical_grid_configured = True
-        grid_event = self._observe_grid(at, grid_present)
-        relay_event = self._relay._observe(at, relay_connected)
-        frequency_event = self._frequency._observe(at, frequency_visible)
-        grid_state = self.grid_present
-        if not self._physical_grid_configured:
-            grid_state = self._frequency.supported_state
-            grid_event = frequency_event
+        selected_grid = (
+            grid_present if self._physical_grid_configured else frequency_visible
+        )
+        observed_at = at.astimezone(UTC)
+        grid_event = self._observe_grid(observed_at, selected_grid)
+        relay_event = self._relay._observe(observed_at, relay_connected)
         recovering = (
             self._last_alert is not None and self._successes >= _RECOVERY_SAMPLES
         )
@@ -228,24 +237,25 @@ class InverterPlanner:
                     if grid_event is not None
                     else "relay"
                 ),
-                grid_available=grid_state,
+                grid_available=self._grid_state if self._candidate is None else None,
                 relay_connected=self._relay.supported_state,
                 grid_changed=grid_event is not None,
                 relay_changed=relay_event is not None,
-                grid_observed_at=grid_event[1] if grid_event is not None else None,
+                grid_observed_at=grid_event.observed_at if grid_event else None,
                 relay_observed_at=relay_event[1] if relay_event is not None else None,
                 confirmed_at=at if recovering else None,
+                previous_grid_period=grid_event.previous_period if grid_event else None,
             ),
         )
 
     def _observe_grid(
         self, at: datetime, present: bool | None
-    ) -> tuple[bool, datetime | None] | None:
+    ) -> _GridTransition | None:
         if present is None:
             self._grid_gap(at)
             return None
 
-        if self._grid_present is present:
+        if self._grid_state is present:
             self._candidate = None
             self._last_supported_sample = at
             self._history.mark(at, present)
@@ -258,11 +268,21 @@ class InverterPlanner:
         changed = (
             self._last_confirmed is not None and self._last_confirmed is not present
         )
-        event_at = None if self._after_gap else first
-        self._last_confirmed = self._grid_present = present
+        previous_state = self._grid_state
+        start = self._grid_period_start
+        previous_period = (
+            GridPeriod(start, first, previous_state)
+            if previous_state is not None and start is not None and start < first
+            else None
+        )
+        self._last_confirmed = self._grid_state = present
+        self._grid_period_start = first
         self._last_supported_sample = at
         self._candidate = None
-        self._after_gap = False
         self._history.mark(first, present)
         self._history.mark(at, present)
-        return (present, event_at) if changed else None
+        if changed:
+            return _GridTransition(
+                first if previous_state is not None else None, previous_period
+            )
+        return None

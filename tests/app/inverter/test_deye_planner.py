@@ -13,6 +13,49 @@ def _at(seconds: int) -> datetime:
     return _NOW + timedelta(seconds=seconds)
 
 
+def test_default_grid_notice_and_history_share_the_confirmed_frequency(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    planner = InverterPlanner(time_zone=kyiv_zone)
+    for seconds in (0, 30):
+        assert (
+            planner.reading(_at(seconds), grid_present=None, frequency_visible=False)
+            == ()
+        )
+    baseline = (GridPeriod(_at(0), _at(30), False),)
+    assert tuple(planner.periods) == baseline
+
+    assert planner.reading(_at(60), grid_present=None, frequency_visible=True) == ()
+    assert tuple(planner.periods) == baseline
+    (notice,) = planner.reading(_at(90), grid_present=None, frequency_visible=True)
+    assert notice.grid_observed_at == _at(60)
+    assert notice.previous_grid_period == GridPeriod(_at(0), _at(60), False)
+    assert planner.periods == (
+        notice.previous_grid_period,
+        GridPeriod(_at(60), _at(90), True),
+    )
+
+
+def test_transition_retains_interval_start_older_than_daily_history(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    planner = InverterPlanner(time_zone=kyiv_zone)
+    # The planner receives successful observations throughout a three-day outage.
+    for seconds in range(0, 3 * 24 * 3600, 30):
+        assert (
+            planner.reading(_at(seconds), grid_present=None, frequency_visible=False)
+            == ()
+        )
+    assert planner.periods[0].start > _NOW
+    returned = _NOW + timedelta(days=3)
+    assert planner.reading(returned, grid_present=None, frequency_visible=True) == ()
+    (notice,) = planner.reading(
+        returned + timedelta(seconds=30), grid_present=None, frequency_visible=True
+    )
+    assert notice.previous_grid_period == GridPeriod(_NOW, returned, False)
+    assert planner.periods[0].start > _NOW
+
+
 def test_baseline_and_transition_require_two_consecutive_observations(
     kyiv_zone: ZoneInfo,
 ) -> None:
@@ -26,7 +69,11 @@ def test_baseline_and_transition_require_two_consecutive_observations(
     assert planner.reading(_at(120), grid_present=False) == ()
     assert planner.reading(_at(150), grid_present=False) == (
         InverterNotice(
-            "grid", grid_available=False, grid_changed=True, grid_observed_at=_at(120)
+            "grid",
+            grid_available=False,
+            grid_changed=True,
+            grid_observed_at=_at(120),
+            previous_grid_period=GridPeriod(_at(0), _at(120), True),
         ),
     )
     assert planner.grid_present is False
@@ -59,20 +106,36 @@ def test_physical_grid_source_does_not_switch_to_frequency_when_unconfirmed(
         )
     assert planner.reading(_at(210), grid_present=False, frequency_visible=False) == (
         InverterNotice(
-            "grid", grid_available=False, grid_changed=True, grid_observed_at=_at(180)
+            "grid",
+            grid_available=False,
+            grid_changed=True,
+            grid_observed_at=_at(180),
+            previous_grid_period=GridPeriod(
+                _at(0 if disputed is False else 120), _at(180), True
+            ),
         ),
     )
 
 
 @pytest.mark.parametrize("previous", [True, False])
+@pytest.mark.parametrize("physical", [True, False])
 def test_conflicting_sample_before_failure_does_not_extend_confirmed_period(
     kyiv_zone: ZoneInfo,
     previous: bool,
+    physical: bool,
 ) -> None:
-    planner = InverterPlanner(time_zone=kyiv_zone)
-    planner.reading(_at(0), grid_present=previous)
-    planner.reading(_at(30), grid_present=previous)
-    assert planner.reading(_at(60), grid_present=not previous) == ()
+    planner = InverterPlanner(time_zone=kyiv_zone, physical_grid_configured=physical)
+
+    def observe(seconds: int, value: bool) -> tuple[InverterNotice, ...]:
+        return planner.reading(
+            _at(seconds),
+            grid_present=value if physical else None,
+            frequency_visible=value,
+        )
+
+    observe(0, previous)
+    observe(30, previous)
+    assert observe(60, not previous) == ()
     assert planner.failure(_at(90), elapsed=90) == ()
     assert planner.grid_present is None
     gap_periods = planner.periods
@@ -80,9 +143,9 @@ def test_conflicting_sample_before_failure_does_not_extend_confirmed_period(
         GridPeriod(_at(0), _at(30), previous),
         GridPeriod(_at(30), _at(90), None),
     )
-    assert planner.reading(_at(120), grid_present=not previous) == ()
+    assert observe(120, not previous) == ()
     assert planner.grid_present is None
-    assert planner.reading(_at(150), grid_present=not previous) == (
+    assert observe(150, not previous) == (
         InverterNotice("grid", grid_available=not previous, grid_changed=True),
     )
     assert planner.periods == (

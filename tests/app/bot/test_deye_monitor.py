@@ -462,6 +462,7 @@ async def test_freshness_accounts_for_suspend_and_wall_clock_changes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("physical", [False, True], ids=["frequency", "physical"])
 @pytest.mark.parametrize(
     "start,adjustment",
     [
@@ -474,7 +475,7 @@ async def test_freshness_accounts_for_suspend_and_wall_clock_changes(
     ],
 )
 async def test_grid_coverage_distinguishes_clock_jumps_from_dst(
-    kyiv_zone: ZoneInfo, start: datetime, adjustment: int
+    kyiv_zone: ZoneInfo, start: datetime, adjustment: int, physical: bool
 ) -> None:
     elapsed = 0
     sleeps: asyncio.Queue[float] = asyncio.Queue()
@@ -487,6 +488,7 @@ async def test_grid_coverage_distinguishes_clock_jumps_from_dst(
     async def read() -> Reading:
         registers = dict.fromkeys((169, 178, 183, 184, 190, 194, 70, 71, 76, 84), 0)
         registers[194] = int(adjustment == 0 or elapsed < 90)
+        registers[79] = 5000 * registers[194]
         return decode_reading(registers, observed_at=clock())
 
     async def sleep(delay: float) -> None:
@@ -499,7 +501,9 @@ async def test_grid_coverage_distinguishes_clock_jumps_from_dst(
     monitor = InverterMonitor(
         DeyeConfig("inverter.example.invalid"),
         client=client,
-        grid_presence=lambda reading: reading.grid_relay_connected,
+        grid_presence=(lambda reading: reading.grid_relay_connected)
+        if physical
+        else None,
         clock=clock,
         monotonic=lambda: elapsed,
         sleep=sleep,
@@ -527,7 +531,7 @@ async def test_grid_coverage_distinguishes_clock_jumps_from_dst(
             if resumed > baseline_end:
                 expected.append(GridPeriod(baseline_end, resumed, None))
             expected.append(GridPeriod(resumed, end, False))
-            assert monitor.status.grid_present is False
+            assert monitor.status.grid_present is (False if physical else None)
             assert monitor.statistics().periods == tuple(expected)
     finally:
         await monitor.stop()

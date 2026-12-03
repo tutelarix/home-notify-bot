@@ -14,6 +14,7 @@ The application runs a private long-polling Telegram bot:
 - Deye alerts report when the inverter detects or loses grid frequency, when its
   relay connects or disconnects the home, extended read failures, sustained
   high grid import or battery discharge, and completion of a battery charging cycle.
+  Grid transition alerts include the preceding interval when it was continuously observed.
 - Hikvision sends local intrusion and line-crossing alerts. For the tested Hall
   camera, it can add three archive frames as one collage to the original message.
   The optional [remote viewer](docs/deployment.md#hikvision-remote-viewing-test-page)

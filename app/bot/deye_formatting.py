@@ -11,7 +11,7 @@ from app.bot.icons import OUTAGE_PERIOD_ICON, SUPPLY_PERIOD_ICON
 from app.i18n.messages import translate
 from app.inverter.deye_charge import ChargeCompleteNotice
 from app.inverter.deye_consumption import Channel
-from app.inverter.deye_history import DailyStatistics
+from app.inverter.deye_history import DailyStatistics, GridPeriod
 from app.inverter.deye_models import ACMeasurement, InverterSnapshot, Reading
 from app.inverter.deye_planner import InverterNotice
 from app.utils.duration import format_duration
@@ -148,6 +148,24 @@ def _transition_time(observed_at: datetime | None, time_zone: ZoneInfo) -> str:
     return translate("inverter.notice.observed").format(time=escape(stamp))
 
 
+def _previous_grid_period(period: GridPeriod, time_zone: ZoneInfo) -> str:
+    start = period.start.astimezone(time_zone)
+    end = period.end.astimezone(time_zone)
+    overnight = start.date() != end.date()
+    stamp_format = "%d.%m.%Y · %H:%M" if overnight else "%H:%M"
+    key = (
+        "inverter.notice.grid_period_overnight"
+        if overnight
+        else "inverter.notice.grid_period"
+    )
+    return translate(key).format(
+        icon=SUPPLY_PERIOD_ICON if period.present else OUTAGE_PERIOD_ICON,
+        start=start.strftime(stamp_format),
+        end=end.strftime(stamp_format),
+        duration=format_duration(period.start, period.end),
+    )
+
+
 def format_inverter_notice(notice: InverterNotice, *, time_zone: ZoneInfo) -> str:
     """
     Render a Deye source or confirmed transition in Ukrainian.
@@ -172,6 +190,8 @@ def format_inverter_notice(notice: InverterNotice, *, time_zone: ZoneInfo) -> st
                 relay_changed=notice.relay_changed,
             )
         )
+        if notice.previous_grid_period is not None:
+            lines.append(_previous_grid_period(notice.previous_grid_period, time_zone))
         grid_at, relay_at = notice.grid_observed_at, notice.relay_observed_at
         if notice.grid_changed and notice.relay_changed and grid_at != relay_at:
             lines.append(f"{_GRID_ICON} {_transition_time(grid_at, time_zone)}")

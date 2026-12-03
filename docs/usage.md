@@ -423,6 +423,12 @@ connection in the same order as the commands. They highlight confirmed changes
 and label an unconfirmed companion state as unknown. Each transition shows the
 time of the first matching reading during continuous observation. After a gap,
 two fresh matching readings are needed and the transition time is unknown.
+When grid availability changes during continuous observation, its notice
+includes the preceding observed interval. 💡 marks preceding availability
+and ▪️ marks preceding unavailability. The interval starts with the first
+supported observation in that run or period. An interval that crosses midnight
+shows both dates on one line. A change of apartment connection alone does not
+include an interval.
 Changes confirmed in the same poll share one message. Changes confirmed in
 later polls arrive separately. A transition confirmed in the same poll as Deye recovery
 shares the recovery message for recipients of the unavailability warning.
@@ -466,15 +472,25 @@ Open `/power_stats` in your private chat and use the day buttons. The report sho
 the inverter's daily counters in kWh as of the displayed time, which can include
 energy accumulated before this bot run. The grid timeline appears when the run
 contains confirmed grid observations for the selected date. It identifies gaps
-in those observations and shows up to 40 recent periods. The default Deye
-configuration leaves verified physical grid observations unavailable for this
-timeline.
+in those observations and shows up to 40 recent periods. The timeline and the
+grid notices use the same confirmed signal. By default this comes from Deye
+frequency readings. A separately configured physical grid signal takes priority,
+including when its state is unknown.
 
 The monitor schedules one serialized reading at 23:59 local time. The report uses
 the observed timestamp. A missed or failed final sample uses the last suitable
 same-date reading and marks the summary incomplete. The final snapshot does not
 cover the remaining fraction of the day. A new run starts with empty local
 history, so yesterday becomes unavailable. A read crossing midnight is discarded.
+
+### Known Deye limitations
+
+- When an observed interval crosses the autumn clock rollback in the configured
+  time zone, its notice can show local times such as `03:59–03:00 (1 хв)`.
+  The end can look earlier than the start because the
+  [formatter](../app/bot/deye_formatting.py#L151) omits UTC offsets. The elapsed
+  duration remains correct. This display ambiguity is accepted because it
+  occurs only when the interval spans the clock rollback.
 
 ### Manual acceptance on macOS and Windows
 

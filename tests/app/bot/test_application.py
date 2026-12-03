@@ -20,6 +20,7 @@ from telegram.request import HTTPXRequest
 from test_handlers import make_update
 
 from app.bot.application import build_application, run_bot
+from app.bot.icons import OUTAGE_PERIOD_ICON, SUPPLY_PERIOD_ICON
 from app.core.config import Config, HikvisionConfig, HikvisionRecorder, YasnoConfig
 from app.hikvision.hikvision_client import HikvisionClient
 from app.hikvision.hikvision_models import CameraEvent, EventKind
@@ -885,10 +886,104 @@ _DEYE_UNAVAILABLE = (translate("inverter.notice.unavailable"), _CHECK_OBSERVED)
 _DEYE_RECOVERED = translate("inverter.notice.recovered")
 
 
+def _observed_grid_period(
+    present: bool, start: str, end: str, duration: str, *, overnight: bool = False
+) -> str:
+    key = (
+        "inverter.notice.grid_period_overnight"
+        if overnight
+        else "inverter.notice.grid_period"
+    )
+    return translate(key).format(
+        icon=SUPPLY_PERIOD_ICON if present else OUTAGE_PERIOD_ICON,
+        start=start,
+        end=end,
+        duration=duration,
+    )
+
+
+def _approved_grid_day(
+    *, overnight: bool
+) -> tuple[tuple[tuple[int, int], ...], dict[int, tuple[str, ...]]]:
+    # The offsets are minutes from 07:00 local time. Each interval is sampled
+    # every 30 seconds, including through the daily closing reading overnight.
+    returned_at = 1140 if overnight else 1005
+    restored_period = (
+        _observed_grid_period(
+            False, "02.12.2026 · 23:00", "03.12.2026 · 02:00", "3 год", overnight=True
+        )
+        if overnight
+        else _observed_grid_period(False, "23:00", "23:45", "45 хв")
+    )
+    runs = (
+        (0, (5000, 1), ()),
+        (360, (5000, 0), (_GRID_AVAILABLE, _APARTMENT_DISCONNECTED_EVENT)),
+        (
+            361,
+            (0, 0),
+            (
+                _GRID_LOST,
+                _APARTMENT_DISCONNECTED,
+                _observed_grid_period(True, "07:00", "13:01", "6 год 1 хв"),
+            ),
+        ),
+        (
+            500,
+            (5000, 0),
+            (
+                _GRID_RETURNED,
+                _APARTMENT_DISCONNECTED,
+                _observed_grid_period(False, "13:01", "15:20", "2 год 19 хв"),
+            ),
+        ),
+        (505, (5000, 1), (_GRID_AVAILABLE, _APARTMENT_CONNECTED_EVENT)),
+        (
+            960,
+            (0, 0),
+            (
+                _GRID_LOST,
+                _APARTMENT_DISCONNECTED_EVENT,
+                _observed_grid_period(True, "15:20", "23:00", "7 год 40 хв"),
+            ),
+        ),
+        (
+            returned_at,
+            (5000, 1),
+            (_GRID_RETURNED, _APARTMENT_CONNECTED_EVENT, restored_period),
+        ),
+    )
+    ends = [*(item[0] for item in runs[1:]), returned_at + 1]
+    samples = tuple(
+        sample
+        for (minute, sample, _), until in zip(runs, ends, strict=True)
+        for _ in range(2 * (until - minute))
+    )
+    notices = {
+        minute * 2 + 1: (*lines, _FIRST_OBSERVED) for minute, _, lines in runs if lines
+    }
+    return samples, notices
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("samples", "notices"),
     [
+        pytest.param(*_approved_grid_day(overnight=False), id="approved-grid-notices"),
+        pytest.param(
+            *_approved_grid_day(overnight=True), id="approved-overnight-notice"
+        ),
+        pytest.param(
+            ((0, 0),) * 120 + ((5000, 0),) * 2,
+            {
+                121: (
+                    _GRID_RETURNED,
+                    _APARTMENT_DISCONNECTED,
+                    _observed_grid_period(False, "07:00", "08:00", "1 год"),
+                    _FIRST_OBSERVED,
+                )
+            },
+            id="outage-already-in-progress-at-startup",
+        ),
         pytest.param(((5000, 0),), {}, id="first-reading-with-open-relay"),
         pytest.param(
             ((0, 0), (0, 0), (5000, 0)),
@@ -904,7 +999,12 @@ _DEYE_RECOVERED = translate("inverter.notice.recovered")
                 (5000, 1, 1740, 0),
             ),
             {
-                3: (_GRID_RETURNED, _APARTMENT_DISCONNECTED, _FIRST_OBSERVED),
+                3: (
+                    _GRID_RETURNED,
+                    _APARTMENT_DISCONNECTED,
+                    _observed_grid_period(False, "07:00", "07:01", "1 хв"),
+                    _FIRST_OBSERVED,
+                ),
                 13: (_GRID_AVAILABLE, _APARTMENT_CONNECTED_EVENT, _FIRST_OBSERVED),
             },
             id="frequency-returns-before-relay-closes",
@@ -912,8 +1012,18 @@ _DEYE_RECOVERED = translate("inverter.notice.recovered")
         pytest.param(
             ((5000, 1), (5000, 1), (0, 0), (0, 0), (5000, 1), (5000, 1), (5000, 1)),
             {
-                3: (_GRID_LOST, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED),
-                5: (_GRID_RETURNED, _APARTMENT_CONNECTED_EVENT, _FIRST_OBSERVED),
+                3: (
+                    _GRID_LOST,
+                    _APARTMENT_DISCONNECTED_EVENT,
+                    _observed_grid_period(True, "07:00", "07:01", "1 хв"),
+                    _FIRST_OBSERVED,
+                ),
+                5: (
+                    _GRID_RETURNED,
+                    _APARTMENT_CONNECTED_EVENT,
+                    _observed_grid_period(False, "07:01", "07:02", "1 хв"),
+                    _FIRST_OBSERVED,
+                ),
             },
             id="simultaneous-transitions",
         ),
@@ -921,7 +1031,12 @@ _DEYE_RECOVERED = translate("inverter.notice.recovered")
             ((5000, 1), (5000, 1), (5000, 0), (5000, 0), (0, 0), (0, 0)),
             {
                 3: (_GRID_AVAILABLE, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED),
-                5: (_GRID_LOST, _APARTMENT_DISCONNECTED, _FIRST_OBSERVED),
+                5: (
+                    _GRID_LOST,
+                    _APARTMENT_DISCONNECTED,
+                    _observed_grid_period(True, "07:00", "07:02", "2 хв"),
+                    _FIRST_OBSERVED,
+                ),
             },
             id="relay-opens-before-frequency-is-lost",
         ),
@@ -932,14 +1047,26 @@ _DEYE_RECOVERED = translate("inverter.notice.recovered")
         ),
         pytest.param(
             ((5000, 0), (5000, 0), (0, 0), (0, 0), (0, 0)),
-            {3: (_GRID_LOST, _APARTMENT_DISCONNECTED, _FIRST_OBSERVED)},
+            {
+                3: (
+                    _GRID_LOST,
+                    _APARTMENT_DISCONNECTED,
+                    _observed_grid_period(True, "07:00", "07:01", "1 хв"),
+                    _FIRST_OBSERVED,
+                )
+            },
             id="grid-lost-with-relay-already-open",
         ),
         pytest.param(
             ((5000, 1), (5000, 1), (5000, 0), (0, 0), (0, 0)),
             {
                 3: (_GRID_UNKNOWN, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED),
-                4: (_GRID_LOST, _APARTMENT_DISCONNECTED, _FIRST_OBSERVED),
+                4: (
+                    _GRID_LOST,
+                    _APARTMENT_DISCONNECTED,
+                    _observed_grid_period(True, "07:00", "07:01", "1 хв"),
+                    _FIRST_OBSERVED,
+                ),
             },
             id="grid-sample-disputed-when-relay-opens",
         ),
@@ -955,8 +1082,20 @@ _DEYE_RECOVERED = translate("inverter.notice.recovered")
             id="short-gap-without-change",
         ),
         pytest.param(
-            ((5000, 1), (5000, 1), (0, 0), None, (0, 0), (0, 0)),
-            {5: (_GRID_LOST, _APARTMENT_DISCONNECTED_EVENT, _TRANSITION_TIME_UNKNOWN)},
+            ((5000, 1), (5000, 1), (0, 0), None, (0, 0), (0, 0), (5000, 0), (5000, 0)),
+            {
+                5: (
+                    _GRID_LOST,
+                    _APARTMENT_DISCONNECTED_EVENT,
+                    _TRANSITION_TIME_UNKNOWN,
+                ),
+                7: (
+                    _GRID_RETURNED,
+                    _APARTMENT_DISCONNECTED,
+                    _observed_grid_period(False, "07:02", "07:03", "1 хв"),
+                    _FIRST_OBSERVED,
+                ),
+            },
             id="short-gap-resets-confirmation",
         ),
         pytest.param(
@@ -1008,7 +1147,12 @@ _DEYE_RECOVERED = translate("inverter.notice.recovered")
         pytest.param(
             ((0, 0), (0, 0), (5000, 2), (5001, 2), (5000, 1), (5000, 1)),
             {
-                3: (_GRID_RETURNED, _APARTMENT_UNKNOWN, _FIRST_OBSERVED),
+                3: (
+                    _GRID_RETURNED,
+                    _APARTMENT_UNKNOWN,
+                    _observed_grid_period(False, "07:00", "07:01", "1 хв"),
+                    _FIRST_OBSERVED,
+                ),
                 5: (
                     _GRID_AVAILABLE,
                     _APARTMENT_CONNECTED_EVENT,
@@ -1060,7 +1204,47 @@ async def test_deye_grid_and_relay_notifications_through_application(
     samples: tuple[tuple[int, int] | tuple[int, int, int, int] | None, ...],
     notices: dict[int, tuple[str, ...]],
 ) -> None:
-    from datetime import UTC, datetime, timedelta
+    await _assert_grid_notifications(
+        kyiv_zone,
+        bot_app,
+        monkeypatch,
+        samples,
+        notices,
+        start=datetime(2026, 12, 2, 5, tzinfo=UTC),
+    )
+
+
+@pytest.mark.asyncio
+async def test_deye_groups_simultaneous_transitions_during_the_repeated_hour(
+    kyiv_zone: ZoneInfo, bot_app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _assert_grid_notifications(
+        kyiv_zone,
+        bot_app,
+        monkeypatch,
+        ((5000, 1), (5000, 1), (0, 0), (0, 0)),
+        {
+            3: (
+                _GRID_LOST,
+                _APARTMENT_DISCONNECTED_EVENT,
+                _observed_grid_period(True, "03:59", "03:00", "1 хв"),
+                _FIRST_OBSERVED,
+            )
+        },
+        start=datetime(2026, 10, 25, 0, 59, tzinfo=UTC),
+    )
+
+
+async def _assert_grid_notifications(
+    kyiv_zone: ZoneInfo,
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    samples: tuple[tuple[int, int] | tuple[int, int, int, int] | None, ...],
+    notices: dict[int, tuple[str, ...]],
+    *,
+    start: datetime,
+) -> None:
+    from datetime import timedelta
 
     from app.bot.deye_monitor import InverterMonitor
     from app.core.config import DeyeConfig
@@ -1069,14 +1253,13 @@ async def test_deye_grid_and_relay_notifications_through_application(
 
     _, calls, _ = bot_app
     recipients = (123, 456)
-    start = datetime(2026, 11, 18, 18, 42, 30, tzinfo=UTC)
     elapsed = 0.0
     sample_index = 0
     sleeping: asyncio.Queue[float] = asyncio.Queue()
     resume = asyncio.Semaphore(0)
 
     def clock() -> datetime:
-        return start + timedelta(seconds=elapsed)
+        return (start + timedelta(seconds=elapsed)).astimezone(kyiv_zone)
 
     async def sleep(delay: float) -> None:
         sleeping.put_nowait(delay)
@@ -1117,8 +1300,10 @@ async def test_deye_grid_and_relay_notifications_through_application(
                     resume.release()
                 assert await asyncio.wait_for(sleeping.get(), 1) == 30
                 if parts := notices.get(sample_index):
-                    checked = clock().astimezone(kyiv_zone)
-                    first = checked - timedelta(seconds=30)
+                    checked = clock()
+                    first = (
+                        checked.astimezone(UTC) - timedelta(seconds=30)
+                    ).astimezone(kyiv_zone)
                     expected.append(
                         "\n".join(parts).format(
                             first=first.strftime("%d.%m.%Y о %H:%M"),

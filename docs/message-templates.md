@@ -26,41 +26,54 @@ The numbers retain the review sequence. Deye and YASNO notification numbering ea
 
 Grid availability and apartment connection use separate signals. A transition notice puts the grid first and the apartment second, with bold text for each confirmed change. An unconfirmed companion state is shown as unknown. The grid can return before the relay closes, as shown in [inverter example #36](#36-the-grid-is-available-while-the-relay-is-open).
 
+When grid availability changes during continuous observation, show the preceding observed interval above the transition time. Use 💡 for the preceding available period and ▪️ for the preceding unavailable period. Show both dates when the interval crosses midnight.
+
 #### 1. External grid signal lost
 
 > ⚡ **Електромережа недоступна**\
 > 🏠 Квартира відключена від електромережі\
-> Зафіксовано: 20.11.2026 о 17:30
+> 💡 07:00–13:01 (6 год 1 хв)\
+> Зафіксовано: 02.12.2026 о 13:01
 
 #### 2. External grid signal restored
 
 > ⚡ **Електромережа доступна**\
 > 🏠 Квартира відключена від електромережі\
-> Зафіксовано: 20.11.2026 о 20:43
+> ▪️ 13:01–15:20 (2 год 19 хв)\
+> Зафіксовано: 02.12.2026 о 15:20
 
 #### 3. Apartment disconnected while the external grid signal remains visible
 
 > ⚡ Електромережа доступна\
 > 🏠 **Квартира відключена від електромережі**\
-> Зафіксовано: 20.11.2026 о 17:30
+> Зафіксовано: 02.12.2026 о 13:00
 
 #### 4. Apartment connected after the external grid signal returned
 
 > ⚡ Електромережа доступна\
 > 🏠 **Квартира підключена до електромережі**\
-> Зафіксовано: 20.11.2026 о 20:48
+> Зафіксовано: 02.12.2026 о 15:25
 
 #### 5. Apartment disconnected and the external grid signal disappeared in the same poll
 
 > ⚡ **Електромережа недоступна**\
 > 🏠 **Квартира відключена від електромережі**\
-> Зафіксовано: 20.11.2026 о 17:30
+> 💡 15:20–23:00 (7 год 40 хв)\
+> Зафіксовано: 02.12.2026 о 23:00
 
 #### 6. External grid signal returned and the apartment connected in the same poll
 
 > ⚡ **Електромережа доступна**\
 > 🏠 **Квартира підключена до електромережі**\
-> Зафіксовано: 20.11.2026 о 20:48
+> ▪️ 23:00–23:45 (45 хв)\
+> Зафіксовано: 02.12.2026 о 23:45
+
+##### Overnight variant
+
+> ⚡ **Електромережа доступна**\
+> 🏠 **Квартира підключена до електромережі**\
+> ▪️ 02.12.2026 · 23:00 – 03.12.2026 · 02:00 (3 год)\
+> Зафіксовано: 03.12.2026 о 02:00
 
 ### Deye data availability
 
@@ -578,7 +591,7 @@ The `/inverter` reply shows power, voltage, and frequency in that order. Its bat
 
 The `/power_stats` reply has **Сьогодні** and **Вчора** buttons. The date and reading time share the title line when a reading exists. Use the incomplete-total warning when the closing reading is unavailable and an earlier reading is shown.
 
-Example #44 illustrates a timeline of confirmed external grid availability. «Світло» in that block refers to supply from the external grid. The current default configuration lacks a verified signal for those historical periods, so rendering this block in practice depends on confirmed observations. Show an unknown interval when it falls between observed periods.
+Example #44 illustrates a timeline of confirmed external grid availability. «Світло» in that block refers to supply from the external grid. The timeline uses the same confirmed signal as the notices: the inverter's frequency observations by default, or a verified physical signal when configured. Show an unknown interval when it falls between observed periods.
 
 ### 40. Today's totals at the latest reading
 
