@@ -14,7 +14,7 @@ from app.inverter.deye_consumption import Channel
 from app.inverter.deye_history import DailyStatistics, GridPeriod
 from app.inverter.deye_models import ACMeasurement, InverterSnapshot, Reading
 from app.inverter.deye_planner import InverterNotice
-from app.utils.duration import format_duration
+from app.utils.duration import format_duration, format_elapsed_duration
 
 _WATTS_PER_KILOWATT = 1000
 _POWER_DECIMALS = 2
@@ -340,34 +340,49 @@ def format_power_stats(stats: DailyStatistics, *, time_zone: ZoneInfo) -> str:
                 )
             )
 
+    durations = stats.grid_durations
+    if durations is None:
+        return "\n".join(lines)
+    available, unavailable = durations
+    lines.extend(
+        (
+            "",
+            translate("inverter.stats.coverage"),
+            translate("inverter.stats.grid_totals").format(
+                available_icon=SUPPLY_PERIOD_ICON,
+                available=format_elapsed_duration(available),
+                unavailable_icon=OUTAGE_PERIOD_ICON,
+                unavailable=format_elapsed_duration(unavailable),
+            ),
+            translate("inverter.stats.by_hour"),
+        )
+    )
     confirmed_indices = [
         index
         for index, period in enumerate(stats.periods)
         if period.present is not None
     ]
-    if not confirmed_indices:
-        return "\n".join(lines)
-
     periods = stats.periods[confirmed_indices[0] : confirmed_indices[-1] + 1]
-    lines.extend(("", translate("inverter.stats.coverage")))
     omitted = len(periods) - _MAX_DISPLAYED_GRID_PERIODS
     if omitted > 0:
         lines.append(translate("inverter.stats.earlier_periods").format(count=omitted))
     for period in periods[-_MAX_DISPLAYED_GRID_PERIODS:]:
         start = period.start.astimezone(time_zone).strftime("%H:%M")
         end = period.end.astimezone(time_zone).strftime("%H:%M")
-        icon, state = {
-            True: (SUPPLY_PERIOD_ICON, "present"),
-            False: (OUTAGE_PERIOD_ICON, "absent"),
-            None: ("❔", "unknown"),
-        }[period.present]
+        icon = {True: SUPPLY_PERIOD_ICON, False: OUTAGE_PERIOD_ICON, None: "❔"}[
+            period.present
+        ]
+        key = (
+            "inverter.stats.unknown_period"
+            if period.present is None
+            else "inverter.stats.period"
+        )
         lines.append(
-            translate("inverter.stats.period").format(
+            translate(key).format(
                 icon=icon,
                 start=escape(start),
                 end=escape(end),
                 duration=format_duration(period.start, period.end),
-                state=translate("inverter.stats." + state),
             )
         )
     return "\n".join(lines)

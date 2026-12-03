@@ -591,9 +591,9 @@ The `/inverter` reply shows power, voltage, and frequency in that order. Its bat
 
 The `/power_stats` reply has **Сьогодні** and **Вчора** buttons. The date and reading time share the title line when a reading exists. Use the incomplete-total warning when the closing reading is unavailable and an earlier reading is shown.
 
-Example #44 illustrates a timeline of confirmed external grid availability. «Світло» in that block refers to supply from the external grid. The timeline uses the same confirmed signal as the notices: the inverter's frequency observations by default, or a verified physical signal when configured. Show an unknown interval when it falls between observed periods.
+Example #44 shows the confirmed time with and without supply from the external grid. This timeline uses the inverter's frequency observations by default and a verified physical signal when configured. Add elapsed time across the selected day before formatting the totals in hours and minutes. Include earlier confirmed intervals in the totals even when the timeline shows only the 40 most recent rows. Show gaps between confirmed periods with ❔, for example `❔ 19:22–19:35 (13 хв) · Стан невідомий`. Gaps contribute to neither total.
 
-### 40. Today's totals at the latest reading
+### 40. Today's energy counters without confirmed grid coverage
 
 > 📊 **Статистика за 20.11.2026**, станом на 20:48:12\
 > 🏠 Квартира — використання 11,5 кВт·год\
@@ -611,31 +611,37 @@ Example #44 illustrates a timeline of confirmed external grid availability. «С
 
 ### 42. Yesterday's incomplete totals from an earlier reading
 
-> 📊 **Статистика за 19.11.2026**, станом на 21:15:20\
+> 📊 **Статистика за 02.12.2026**, станом на 21:15:00\
 > ⚠️ **Неповний підсумок**\
 > 🏠 Квартира — використання 9,8 кВт·год\
 > ⚡ Електромережа — витрата 8,4 кВт·год\
 > 🔋 Використання на заряджання: 3,9 кВт·год\
 > 🔋 Батареї — витрата 2,4 кВт·год
+>
+> **Наявність електромережі:**\
+> 💡 — 1 год, ▪️ — 0 хв\
+> **По годинам:**\
+> 💡 20:15–21:15 (1 год)
 
 ### 43. The selected date has no readings
 
-> 📊 **Статистика за 19.11.2026**\
+> 📊 **Статистика за 02.12.2026**\
 > За цей день немає вимірювань
 
 ### 44. Today's totals with confirmed grid observation periods
 
-> 📊 **Статистика за 20.11.2026**, станом на 20:48:12\
-> 🏠 Квартира — використання 11,5 кВт·год\
-> ⚡ Електромережа — витрата 10,1 кВт·год\
-> 🔋 Використання на заряджання: 4,6 кВт·год\
-> 🔋 Батареї — витрата 2,9 кВт·год
+> 📊 **Статистика за 02.12.2026**, станом на 15:40:00\
+> 🏠 Квартира — використання 5,8 кВт·год\
+> ⚡ Електромережа — витрата 6,1 кВт·год\
+> 🔋 Використання на заряджання: 1,5 кВт·год\
+> 🔋 Батареї — витрата 1,4 кВт·год
 >
-> **Наявність світла за спостереженнями**\
-> 💡 10:00–14:42 (4 год 42 хв) · Світло було\
-> ▪️ 14:42–19:22 (4 год 40 хв) · Світла не було\
-> ❔ 19:22–19:35 (13 хв) · Стан невідомий\
-> 💡 19:35–20:48 (1 год 13 хв) · Світло було
+> **Наявність електромережі:**\
+> 💡 — 6 год 21 хв, ▪️ — 2 год 19 хв\
+> **По годинам:**\
+> 💡 07:00–13:01 (6 год 1 хв)\
+> ▪️ 13:01–15:20 (2 год 19 хв)\
+> 💡 15:20–15:40 (20 хв)
 
 ## Hikvision recorder alerts
 

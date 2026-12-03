@@ -258,27 +258,69 @@ def test_power_stats_show_confirmed_periods_and_internal_gaps(
     text = format_power_stats(stats, time_zone=kyiv_zone)
     period = translate("inverter.stats.period")
     duration = translate("schedule.hours").format(count=1)
-    unknown = translate("inverter.stats.unknown")
-    assert text.splitlines()[-3:] == [
+    assert text.splitlines()[-6:] == [
+        translate("inverter.stats.coverage"),
+        translate("inverter.stats.grid_totals").format(
+            available_icon="💡",
+            available=duration,
+            unavailable_icon="▪️",
+            unavailable=duration,
+        ),
+        translate("inverter.stats.by_hour"),
         period.format(
             icon="💡",
             start="12:00",
             end="13:00",
             duration=duration,
-            state=translate("inverter.stats.present"),
         ),
-        period.format(
-            icon="❔", start="13:00", end="14:00", duration=duration, state=unknown
+        translate("inverter.stats.unknown_period").format(
+            icon="❔", start="13:00", end="14:00", duration=duration
         ),
         period.format(
             icon="▪️",
             start="14:00",
             end="15:00",
             duration=duration,
-            state=translate("inverter.stats.absent"),
         ),
     ]
-    assert text.count(unknown) == 1
+
+
+def test_power_stats_totals_include_intervals_omitted_from_the_list(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    duration = timedelta(seconds=40)
+    periods = tuple(
+        GridPeriod(
+            _NOW + index * duration, _NOW + (index + 1) * duration, index % 2 == 0
+        )
+        for index in range(43)
+    )
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+    reading = decode_reading(registers, observed_at=periods[-1].end)
+    stats = DailyStatistics(_NOW.date(), reading, False, periods)
+    text = format_power_stats(stats, time_zone=kyiv_zone)
+    lines = text.splitlines()
+    heading = lines.index(translate("inverter.stats.coverage"))
+    minutes = translate("schedule.minutes")
+    assert lines[heading + 1 :] == [
+        translate("inverter.stats.grid_totals").format(
+            available_icon="💡",
+            available=minutes.format(count=14),
+            unavailable_icon="▪️",
+            unavailable=minutes.format(count=14),
+        ),
+        translate("inverter.stats.by_hour"),
+        translate("inverter.stats.earlier_periods").format(count=3),
+        *[
+            translate("inverter.stats.period").format(
+                icon="💡" if period.present else "▪️",
+                start=period.start.astimezone(kyiv_zone).strftime("%H:%M"),
+                end=period.end.astimezone(kyiv_zone).strftime("%H:%M"),
+                duration=minutes.format(count=0),
+            )
+            for period in periods[3:]
+        ],
+    ]
 
 
 def test_closed_relay_does_not_hide_missing_grid_signal(kyiv_zone: ZoneInfo) -> None:

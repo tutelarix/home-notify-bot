@@ -470,10 +470,13 @@ level. Completion can be detected below 100% or with individual levels missing.
 
 Open `/power_stats` in your private chat and use the day buttons. The report shows
 the inverter's daily counters in kWh as of the displayed time, which can include
-energy accumulated before this bot run. The grid timeline appears when the run
-contains confirmed grid observations for the selected date. It identifies gaps
-in those observations and shows up to 40 recent periods. The timeline and the
-grid notices use the same confirmed signal. By default this comes from Deye
+energy accumulated before this bot run. When the run has confirmed grid
+observations for the selected date, the report shows the total observed time
+with supply (💡) and without supply (▪️). It displays up to 40 recent periods
+and includes earlier confirmed periods in the totals. Unknown gaps between
+confirmed periods appear with ❔ and contribute to neither total. Coverage
+ends at the last observation and splits at local midnight. The timeline and
+the grid notices use the same confirmed signal. By default this comes from Deye
 frequency readings. A separately configured physical grid signal takes priority,
 including when its state is unknown.
 

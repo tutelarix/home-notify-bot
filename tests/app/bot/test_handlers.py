@@ -659,6 +659,178 @@ async def test_power_stats_owner_can_switch_local_dates_using_cached_data(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "closing_succeeds", [True, False], ids=["closing-read", "fallback"]
+)
+async def test_power_stats_from_default_deye_through_application(
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    kyiv_zone: ZoneInfo,
+    closing_succeeds: bool,
+) -> None:
+    import asyncio
+    from datetime import time, timedelta
+    from unittest.mock import AsyncMock
+
+    from app.bot.application import build_application
+    from app.bot.deye_monitor import InverterMonitor
+    from app.inverter.deye_client import DeyeClient, DeyeReadError
+    from app.inverter.deye_models import Reading, decode_reading
+
+    _, calls, _ = bot_app
+    day = datetime(2026, 12, 2, tzinfo=kyiv_zone)
+    tomorrow = day + timedelta(days=1)
+    start = day.replace(hour=7) if closing_succeeds else day.replace(hour=20, minute=15)
+    elapsed = 0.0
+    delay = 0.0
+    sleeping: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+    read_count = 0
+
+    def clock() -> datetime:
+        return start + timedelta(seconds=elapsed)
+
+    async def sleep(delay: float) -> None:
+        sleeping.put_nowait(delay)
+        await resume.acquire()
+
+    async def read() -> Reading:
+        nonlocal elapsed, read_count
+        read_count += 1
+        current = clock()
+        registers = dict.fromkeys((70, 71, 76, 79, 84, 169, 178, 183, 184, 190, 194), 0)
+        if (
+            not closing_succeeds
+            and day.replace(hour=21, minute=15) < current < tomorrow
+        ):
+            raise DeyeReadError("Fictional closing read failure.")
+        if current < tomorrow:
+            local_time = current.time()
+            present = not (
+                time(13, 1) <= local_time < time(15, 20) or local_time >= time(23)
+            )
+            registers[79] = 5000 if present else 0
+            registers.update({84: 58, 76: 61, 70: 15, 71: 14})
+            if time(16) <= local_time < time(16, 1):
+                registers[79] = 65535
+            if local_time == time(23, 59):
+                elapsed += 3
+            elif local_time > time(23, 59):
+                registers[84] = 62
+            if not closing_succeeds:
+                registers.update({84: 98, 76: 84, 70: 39, 71: 24})
+        else:
+            registers[79] = 5000 if current.time() >= time(2) else 0
+        return decode_reading(registers, observed_at=clock())
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(
+                config, clock=clock, monotonic=lambda: elapsed, sleep=sleep, **kwargs
+            )
+
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    monkeypatch.setattr(DeyeClient, "read", AsyncMock(side_effect=read))
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            time_zone=kyiv_zone,
+            deye=DeyeConfig("inverter.example.invalid"),
+        )
+    )
+
+    async def advance_to(target: datetime) -> None:
+        nonlocal elapsed, delay
+        while clock() < target:
+            elapsed += delay
+            resume.release()
+            delay = await asyncio.wait_for(sleeping.get(), 1)
+
+    async def select_day(selection: str) -> Any:
+        checked = read_count
+        await app.process_update(
+            _stats_callback(app, selection=f"power_stats:{selection}")
+        )
+        assert read_count == checked
+        assert calls[-1]["message_id"] == 7
+        return calls[-1]
+
+    async with app:
+        await app.start()
+        try:
+            delay = await asyncio.wait_for(sleeping.get(), 1)
+            if closing_succeeds:
+                await advance_to(day.replace(hour=15, minute=40))
+                await app.process_update(make_update(app, "/power_stats"))
+                assert calls[-1]["text"].splitlines() == [
+                    "📊 <b>Статистика за 02.12.2026</b>, станом на 15:40:00",
+                    "🏠 Квартира — використання 5,8 кВт·год",
+                    "⚡ Електромережа — витрата 6,1 кВт·год",
+                    "🔋 Використання на заряджання: 1,5 кВт·год",
+                    "🔋 Батареї — витрата 1,4 кВт·год",
+                    "",
+                    "<b>Наявність електромережі:</b>",
+                    "💡 — 6 год 21 хв, ▪️ — 2 год 19 хв",
+                    "<b>По годинам:</b>",
+                    "💡 07:00–13:01 (6 год 1 хв)",
+                    "▪️ 13:01–15:20 (2 год 19 хв)",
+                    "💡 15:20–15:40 (20 хв)",
+                ]
+                await advance_to(tomorrow.replace(hour=2, second=30))
+                yesterday = await select_day("yesterday")
+                assert yesterday["text"].splitlines()[0].endswith("23:59:03")
+                assert "🏠 Квартира — використання 5,8 кВт·год" in yesterday["text"]
+                assert "Неповний підсумок" not in yesterday["text"]
+                assert "💡 — 13 год 39 хв, ▪️ — 3 год 19 хв" in yesterday["text"]
+                assert "❔ 15:59–16:01 (1 хв) · Стан невідомий" in yesterday["text"]
+                assert "▪️ 23:00–00:00 (1 год)" in yesterday["text"]
+                today = await select_day("today")
+                assert "💡 — 0 хв, ▪️ — 2 год" in today["text"]
+                assert "▪️ 00:00–02:00 (2 год)" in today["text"]
+            else:
+                await advance_to(day.replace(hour=21, minute=15))
+                elapsed = (day.replace(hour=23, minute=59) - start).total_seconds()
+                resume.release()
+                delay = await asyncio.wait_for(sleeping.get(), 1)
+                await advance_to(tomorrow)
+                yesterday = await select_day("yesterday")
+                assert yesterday["text"].splitlines() == [
+                    "📊 <b>Статистика за 02.12.2026</b>, станом на 21:15:00",
+                    "⚠️ <b>Неповний підсумок</b>",
+                    "🏠 Квартира — використання 9,8 кВт·год",
+                    "⚡ Електромережа — витрата 8,4 кВт·год",
+                    "🔋 Використання на заряджання: 3,9 кВт·год",
+                    "🔋 Батареї — витрата 2,4 кВт·год",
+                    "",
+                    "<b>Наявність електромережі:</b>",
+                    "💡 — 1 год, ▪️ — 0 хв",
+                    "<b>По годинам:</b>",
+                    "💡 20:15–21:15 (1 год)",
+                ]
+            buttons = yesterday["reply_markup"]["inline_keyboard"][0]
+            assert [
+                (button["text"], button["callback_data"]) for button in buttons
+            ] == [
+                (translate("inverter.stats.today"), "power_stats:today"),
+                (translate("inverter.stats.yesterday"), "power_stats:yesterday"),
+            ]
+        finally:
+            await app.stop()
+
+        await app.start()
+        try:
+            await asyncio.wait_for(sleeping.get(), 1)
+            yesterday = await select_day("yesterday")
+            assert yesterday["text"].splitlines() == [
+                "📊 <b>Статистика за 02.12.2026</b>",
+                "За цей день немає вимірювань",
+            ]
+        finally:
+            await app.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "case",
     [
         "foreign",

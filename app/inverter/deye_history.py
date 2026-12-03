@@ -102,6 +102,21 @@ class DailyStatistics:
     incomplete: bool
     periods: tuple[GridPeriod, ...]
 
+    @property
+    def grid_durations(self) -> tuple[timedelta, timedelta] | None:
+        """
+        Sum confirmed elapsed coverage for the selected local day.
+
+        :return: Available and unavailable durations, or None without coverage.
+        """
+        available = unavailable = timedelta()
+        for period in self.periods:
+            if period.present is True:
+                available += period.end - period.start
+            elif period.present is False:
+                unavailable += period.end - period.start
+        return (available, unavailable) if available or unavailable else None
+
 
 class DailyHistory:
     """

@@ -139,12 +139,73 @@ def test_premature_daily_snapshot_is_replaced_or_falls_back(
     assert stats.incomplete is not final_succeeds
 
 
+def test_daily_grid_durations_split_at_midnight_and_stop_at_last_observation(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    midnight = datetime(2026, 12, 3, tzinfo=kyiv_zone).astimezone(UTC)
+    outage_start = midnight - timedelta(hours=1)
+    closing_read = midnight - timedelta(minutes=1)
+    last_read = midnight + timedelta(hours=2)
+    history = DailyHistory(time_zone=kyiv_zone)
+    grid = GridHistory(time_zone=kyiv_zone)
+    grid.mark(outage_start, False)
+    grid.mark(closing_read, False)
+    assert history.begin_check(closing_read)
+    assert history.record(
+        _reading(closing_read, 58), started_at=closing_read, final=True
+    )
+
+    today = history.statistics(closing_read, yesterday=False, periods=grid.periods)
+    assert today.grid_durations == (timedelta(), timedelta(minutes=59))
+    yesterday = history.statistics(midnight, yesterday=True, periods=grid.periods)
+    assert yesterday.grid_durations == today.grid_durations
+
+    grid.mark(midnight, False)
+    grid.mark(last_read, False)
+    now = last_read + timedelta(seconds=20)
+    today = history.statistics(now, yesterday=False, periods=grid.periods)
+    yesterday = history.statistics(now, yesterday=True, periods=grid.periods)
+    assert today.grid_durations == (timedelta(), timedelta(hours=2))
+    assert yesterday.grid_durations == (timedelta(), timedelta(hours=1))
+
+
+def test_daily_grid_durations_exclude_unknown_and_add_before_rounding(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    start = datetime(2026, 12, 2, 10, tzinfo=UTC)
+    periods = (
+        GridPeriod(start, start + timedelta(seconds=40), True),
+        GridPeriod(start + timedelta(seconds=40), start + timedelta(minutes=20), None),
+        GridPeriod(
+            start + timedelta(minutes=20),
+            start + timedelta(minutes=20, seconds=35),
+            True,
+        ),
+    )
+    history = DailyHistory(time_zone=kyiv_zone)
+    now = start + timedelta(hours=1)
+    assert history.statistics(now, yesterday=False, periods=periods).grid_durations == (
+        timedelta(seconds=75),
+        timedelta(),
+    )
+    assert (
+        history.statistics(now, yesterday=False, periods=(periods[1],)).grid_durations
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     ("month", "day", "hours", "day_length"),
     [(3, 29, 4, 23), (10, 25, 6, 25)],
 )
-def test_statistics_split_grid_gaps_at_kyiv_midnight_and_preserve_dst_elapsed(
-    kyiv_zone: ZoneInfo, month: int, day: int, hours: int, day_length: int
+@pytest.mark.parametrize("present", [None, False], ids=["unknown", "outage"])
+def test_statistics_clip_grid_periods_at_kyiv_midnight_and_preserve_dst_elapsed(
+    kyiv_zone: ZoneInfo,
+    month: int,
+    day: int,
+    hours: int,
+    day_length: int,
+    present: bool | None,
 ) -> None:
     midnight = datetime(2026, month, day, tzinfo=kyiv_zone)
     actual_end = midnight.replace(hour=5)
@@ -152,7 +213,7 @@ def test_statistics_split_grid_gaps_at_kyiv_midnight_and_preserve_dst_elapsed(
         GridPeriod(
             (midnight - timedelta(hours=1)).astimezone(UTC),
             actual_end.astimezone(UTC),
-            None,
+            present,
         ),
     )
     history = DailyHistory(time_zone=kyiv_zone)
@@ -162,6 +223,9 @@ def test_statistics_split_grid_gaps_at_kyiv_midnight_and_preserve_dst_elapsed(
     )
     stats = history.statistics(actual_end, yesterday=False, periods=periods)
     assert stats.periods == (
-        GridPeriod(midnight.astimezone(UTC), actual_end.astimezone(UTC), None),
+        GridPeriod(midnight.astimezone(UTC), actual_end.astimezone(UTC), present),
     )
-    assert stats.periods[0].end - stats.periods[0].start == timedelta(hours=hours)
+    elapsed = timedelta(hours=hours)
+    assert stats.periods[0].end - stats.periods[0].start == elapsed
+    expected_durations = None if present is None else (timedelta(), elapsed)
+    assert stats.grid_durations == expected_durations
