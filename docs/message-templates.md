@@ -138,6 +138,9 @@ In #9 and #10, the time shows when the bot confirmed the state after data return
 
 #### 15. Charging completed with both battery levels available
 
+The notice shows the power and battery levels from the reading that confirms
+completion. Charge levels below 100% can appear in the notice.
+
 > 🔋 **Батареї зарядились**\
 > Батарея 1 — 95,6%\
 > Батарея 2 — 96,5%\

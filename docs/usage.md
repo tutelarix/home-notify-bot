@@ -456,10 +456,11 @@ Measured grid import, house load, and charging power are presented separately.
 
 The bot sends one notice per confirmed charging cycle while the inverter is
 connected to the grid. Two consecutive readings above 200 W of charging start
-the cycle. Completion requires at least three consecutive readings below 40 W
-spanning at least 60 seconds. Zero charging power qualifies. A return to 40 W
-or higher restarts the minute. Discharge, a disconnected or unknown relay, a
-gap in core measurements, or a bot restart clears the cycle.
+the cycle. Completion requires at least three consecutive readings below 100 W
+spanning at least 60 seconds from the first low reading. Zero charging power
+qualifies. A reading of 100 W or higher restarts low-power confirmation.
+Discharge, a disconnected or unknown relay, a gap in core measurements, or a
+bot restart clears the cycle.
 
 The notice shows the total charging power in watts from the completion reading
 and the charge level of each battery when available. Individual levels have

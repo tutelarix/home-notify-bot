@@ -17,14 +17,14 @@ def _reading(seconds: int, power: int, *, relay: int = 1, soc: int = 956) -> Rea
 
 def test_completion_uses_final_measurement_and_one_notification_per_cycle() -> None:
     planner = BatteryChargePlanner()
-    powers = (-201, -1740, -20, -30, -20, -10, -30, -220, -300, -20, 0, 0)
+    powers = (-201, -1740, -99, -99, -99, -10, -30, -220, -300, -20, 0, 0)
     completions = []
     for index, power in enumerate(powers):
         reading = _reading(index * 30, power, soc=957 if index == 5 else 956)
         if notice := planner.observe(reading, elapsed=index * 30):
             completions.append((index, notice.reading))
 
-    assert completions == [(4, _reading(120, -20)), (11, _reading(330, 0))]
+    assert completions == [(4, _reading(120, -99)), (11, _reading(330, 0))]
     first = completions[0][1]
     assert first.battery_1_soc_percent == Decimal("95.6")
     assert first.battery_2_soc_percent == Decimal("96.5")
@@ -37,15 +37,18 @@ def test_exactly_200_watts_breaks_active_charge_confirmation() -> None:
         assert planner.observe(_reading(seconds, power), elapsed=seconds) is None
 
 
-def test_exactly_40_watts_restarts_only_the_low_power_timer() -> None:
+@pytest.mark.parametrize("charge_watts", [100, 101])
+def test_at_least_100_watts_restarts_only_the_low_power_timer(
+    charge_watts: int,
+) -> None:
     planner = BatteryChargePlanner()
-    for index, power in enumerate((-201, -201, -40, -20, -40, -20, -30)):
+    for index, power in enumerate((-201, -201, -99, -99, -charge_watts, -99, -99)):
         seconds = index * 30
         assert planner.observe(_reading(seconds, power), elapsed=seconds) is None
-    assert planner.observe(_reading(210, -20), elapsed=210) is not None
+    assert planner.observe(_reading(210, -99), elapsed=210) is not None
 
 
-@pytest.mark.parametrize("low_times", [(60, 70, 89, 119, 120), (60, 120, 150)])
+@pytest.mark.parametrize("low_times", [(60, 90, 119, 120), (60, 120, 150)])
 def test_completion_requires_both_full_duration_and_three_readings(
     low_times: tuple[int, ...],
 ) -> None:
@@ -53,9 +56,9 @@ def test_completion_requires_both_full_duration_and_three_readings(
     assert planner.observe(_reading(0, -201), elapsed=0) is None
     assert planner.observe(_reading(30, -201), elapsed=30) is None
     for seconds in low_times[:-1]:
-        assert planner.observe(_reading(seconds, -20), elapsed=seconds) is None
+        assert planner.observe(_reading(seconds, -99), elapsed=seconds) is None
     last = low_times[-1]
-    assert planner.observe(_reading(last, -20), elapsed=last) is not None
+    assert planner.observe(_reading(last, -99), elapsed=last) is not None
 
 
 @pytest.mark.parametrize("power, relay", [(20, 1), (-20, 0), (-20, 2)])

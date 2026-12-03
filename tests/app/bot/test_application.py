@@ -1357,7 +1357,7 @@ async def test_deye_charge_completion_through_application(
     elapsed = 0
     read_delay = 0
     clock_offset = 0
-    power: int | None = -250
+    power: int | None = -20 if scenario == "normal" else -250
     optional_soc = 965
     sleeping: asyncio.Queue[float] = asyncio.Queue()
     resume = asyncio.Semaphore(0)
@@ -1377,7 +1377,7 @@ async def test_deye_charge_completion_through_application(
         registers.update(
             {
                 79: 5000,
-                184: 98,
+                184: 95,
                 190: power % 65536,
                 194: 1,
                 10047: 956,
@@ -1432,12 +1432,37 @@ async def test_deye_charge_completion_through_application(
     def charge_calls() -> list[dict[str, Any]]:
         return [entry for entry in calls if entry["text"].startswith(title)]
 
+    def expected_charge_notice(second_soc: str, charging: int) -> str:
+        return "\n".join(
+            (
+                title,
+                translate("inverter.charge_complete.battery").format(
+                    number=1, soc="95,6%"
+                ),
+                translate("inverter.charge_complete.battery").format(
+                    number=2, soc=second_soc
+                ),
+                translate("inverter.charge_complete.power").format(power=charging),
+            )
+        )
+
+    async def wait_for_charge_notices(cycles: int) -> None:
+        async with asyncio.timeout(1):
+            while len(charge_calls()) < cycles * len(recipients):
+                await _REAL_SLEEP(0)
+
     async with app:
         await app.start()
         try:
             await settled()
+            if scenario == "normal":
+                await advance(-20)
+                await advance(-20)
+                assert charge_calls() == []
+                await advance(-250)
             await advance(-300)
-            await advance(-20)
+            low_watts = 99 if scenario == "normal" else 20
+            await advance(-low_watts)
             interrupted = scenario in ("failed", "restart", "missed")
             if interrupted:
                 if scenario == "failed":
@@ -1463,7 +1488,9 @@ async def test_deye_charge_completion_through_application(
                     for entry in calls
                     if entry["text"].startswith(warning)
                 ) == list(recipients)
-            await advance(-30, seconds=34 if scenario == "optional-delay" else 30)
+            await advance(
+                -low_watts, seconds=34 if scenario == "optional-delay" else 30
+            )
             assert charge_calls() == []
             if scenario == "clock-step":
                 clock_offset = 2
@@ -1476,32 +1503,31 @@ async def test_deye_charge_completion_through_application(
                 second_soc = translate("inverter.charge_complete.soc_unavailable")
                 charging = 0
             else:
-                await advance(-20)
+                await advance(-low_watts)
                 second_soc = "96,5%"
-                charging = 20
+                charging = low_watts
 
-            async with asyncio.timeout(1):
-                while len(charge_calls()) < len(recipients):
-                    await _REAL_SLEEP(0)
-
+            await wait_for_charge_notices(1)
             for _ in range(4):
                 await advance(-10)
 
-            expected = "\n".join(
-                (
-                    title,
-                    translate("inverter.charge_complete.battery").format(
-                        number=1, soc="95,6%"
-                    ),
-                    translate("inverter.charge_complete.battery").format(
-                        number=2, soc=second_soc
-                    ),
-                    translate("inverter.charge_complete.power").format(power=charging),
-                )
-            )
+            expected = [expected_charge_notice(second_soc, charging)]
+            if scenario == "normal":
+                # Exactly 100 W restarts the low-power count in the second cycle.
+                for watts in (-250, -300, -99, -99, -100, -99, -99):
+                    await advance(watts)
+                    assert len(charge_calls()) == len(recipients)
+                await advance(-20)
+                await wait_for_charge_notices(2)
+                expected.append(expected_charge_notice(second_soc, 20))
+
             assert sorted(
                 (int(call["chat_id"]), call["text"], call["parse_mode"])
                 for call in charge_calls()
-            ) == [(recipient, expected, "HTML") for recipient in recipients]
+            ) == sorted(
+                (recipient, message, "HTML")
+                for recipient in recipients
+                for message in expected
+            )
         finally:
             await app.stop()
