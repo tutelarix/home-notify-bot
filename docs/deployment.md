@@ -138,6 +138,14 @@ they exclude exception text, request URLs, tokens, recipient IDs, and tracebacks
 Unknown exception classes are reported using a generic known base type.
 
 Keep the terminal open. Stop with Ctrl+C and allow in-flight work to finish.
+
+If the bot stops responding in a classic Windows PowerShell window and resumes
+after you press Enter, text selection may have paused the console. Right-click
+the window title bar, open **Properties → Options**, and clear **QuickEdit Mode**
+(**Виділення мишею** in the Ukrainian interface) under the edit options. Click
+**OK** to apply the change to the current window while the bot keeps running.
+See [Microsoft's notes on console selection](https://github.com/microsoft/terminal/blob/main/doc/specs/%234993%20-%20Keyboard%20Selection/Keyboard-Selection.md).
+
 Logs are in that version's `logs/`; see [Operational logs](usage.md#operational-logs).
 Check `/status` and `/test` manually after launch. Each recipient must first open
 a private chat with the bot and send `/start`.
