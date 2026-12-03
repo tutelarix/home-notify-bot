@@ -23,6 +23,7 @@ from app.core.config import DeyeConfig
 from app.inverter.deye_charge import BatteryChargePlanner, ChargeCompleteNotice
 from app.inverter.deye_client import DeyeClient, DeyeReadError
 from app.inverter.deye_consumption import ConsumptionNotice, ConsumptionPlanner
+from app.inverter.deye_estimate import BatteryEstimatePlanner
 from app.inverter.deye_history import DailyHistory, DailyStatistics, GridPeriod
 from app.inverter.deye_models import DeyeFailure, InverterSnapshot, Reading
 from app.inverter.deye_planner import InverterNotice, InverterPlanner
@@ -100,6 +101,7 @@ class InverterMonitor:
         )
         self._consumption = ConsumptionPlanner(recipient_ids)
         self._charge = BatteryChargePlanner()
+        self._battery_estimate = BatteryEstimatePlanner()
         self._daily = DailyHistory(time_zone=time_zone)
         self._task: asyncio.Task[None] | None = None
         self._snapshot = InverterSnapshot()
@@ -129,6 +131,7 @@ class InverterMonitor:
             self._snapshot,
             stale=stale,
             grid_present=None if stale else self._snapshot.grid_present,
+            battery_estimate=None if stale else self._snapshot.battery_estimate,
         )
 
     @property
@@ -163,7 +166,8 @@ class InverterMonitor:
                 physical_grid_configured=self._grid_presence is not None,
             )
             self._consumption = ConsumptionPlanner(self._recipient_ids)
-            self._charge.gap()
+            self._charge = BatteryChargePlanner()
+            self._battery_estimate.gap()
             self._daily = DailyHistory(time_zone=self._time_zone)
             self._task = asyncio.create_task(self._run())
 
@@ -369,6 +373,7 @@ class InverterMonitor:
             self._planner.gap(started_at)
             self._consumption.gap()
             self._charge.gap()
+            self._battery_estimate.gap()
 
     async def _poll(self, started: float) -> tuple[_Notice, ...]:
         started_at = self._clock().astimezone(UTC)
@@ -390,12 +395,17 @@ class InverterMonitor:
         )
         consumption_notices = self._consumption.observe(reading, elapsed=sample_at)
         charge_notice = None
+        battery_estimate = None
         if _observation_is_fresh(
             reading, now=checked_at, elapsed_seconds=reading.post_observation_seconds
         ):
             charge_notice = self._charge.observe(reading, elapsed=sample_at)
+            battery_estimate = self._battery_estimate.observe(
+                reading, allow_charge=self._charge.allows_charge_estimate(reading)
+            )
         else:
             self._charge.gap()
+            self._battery_estimate.gap()
         self._last_success = sample_at
         self._snapshot = InverterSnapshot(
             reading,
@@ -403,6 +413,7 @@ class InverterMonitor:
             stale=False,
             grid_present=self._planner.grid_present,
             physical_grid_configured=self._grid_presence is not None,
+            battery_estimate=battery_estimate,
         )
         notices: tuple[_Notice, ...] = (
             *unavailable,
@@ -427,6 +438,7 @@ class InverterMonitor:
                 except Exception as error:  # noqa: BLE001 - isolate acquisition from other integrations
                     self._consumption.gap()
                     self._charge.gap()
+                    self._battery_estimate.gap()
                     checked_at = self._clock()
                     notices = self._planner.failure(
                         checked_at, elapsed=self._monotonic()
@@ -443,6 +455,7 @@ class InverterMonitor:
                         stale=True,
                         grid_present=None,
                         failure=failure,
+                        battery_estimate=None,
                     )
                     logger.warning(
                         "Deye acquisition failed; current measurements are unavailable."

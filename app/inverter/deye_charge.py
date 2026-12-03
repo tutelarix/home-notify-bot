@@ -32,6 +32,7 @@ class BatteryChargePlanner:
         Start without evidence of active charging.
         """
         self._active_samples = 0
+        self._completed = False
         self._low_started_at: float | None = None
         self._low_samples = 0
 
@@ -42,6 +43,19 @@ class BatteryChargePlanner:
         self._active_samples = 0
         self._low_started_at = None
         self._low_samples = 0
+
+    def allows_charge_estimate(self, reading: Reading) -> bool:
+        """
+        Check if the current charging cycle supports a time estimate.
+
+        :param reading: The latest observation after cycle confirmation.
+        :return: Whether charging has enough evidence and has not completed.
+        """
+        charge_watts = -reading.battery_power_w
+        return not self._completed and (
+            self._active_samples >= _ACTIVE_CHARGE_SAMPLES
+            or charge_watts >= _LOW_CHARGE_WATTS
+        )
 
     def observe(
         self, reading: Reading, *, elapsed: float
@@ -56,11 +70,15 @@ class BatteryChargePlanner:
         charge_watts = -reading.battery_power_w
         if reading.grid_relay_connected is not True or charge_watts < 0:
             self.gap()
+            if reading.battery_charging is False:
+                self._completed = False
             return None
 
         if self._active_samples < _ACTIVE_CHARGE_SAMPLES:
             if charge_watts > _ACTIVE_CHARGE_WATTS:
                 self._active_samples += 1
+                if self._active_samples == _ACTIVE_CHARGE_SAMPLES:
+                    self._completed = False
             else:
                 self._active_samples = 0
             return None
@@ -78,4 +96,5 @@ class BatteryChargePlanner:
             return None
 
         self.gap()
+        self._completed = True
         return ChargeCompleteNotice(reading)

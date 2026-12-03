@@ -155,6 +155,8 @@
   "inverter.battery": "🔋 Батареї: заряд {soc}%{detail}",
   "inverter.battery.charge": " · використання на заряджання {power} кВт",
   "inverter.battery.discharge": " · витрата {power} кВт",
+  "inverter.battery.estimate.charge": " · <b>{duration}</b> до повної зарядки",
+  "inverter.battery.estimate.discharge": " · <b>{duration}</b> до повного розряду",
   "inverter.checked": "🔄 Перевірено: {time}",
   "inverter.last_measurement": "🔄 Останній успішний вимір: {time}",
   "inverter.not_configured": "Deye не налаштований.",

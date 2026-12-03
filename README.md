@@ -9,7 +9,7 @@ A personal Telegram bot project for home notifications.
 The application runs a private long-polling Telegram bot:
 
 - `/start` explains available commands. `/status` summarizes configured sources.
-- `/power_schedule` shows the detailed YASNO schedule. `/inverter` shows cached Deye measurements.
+- `/power_schedule` shows the detailed YASNO schedule. `/inverter` shows cached Deye measurements and battery time estimates when available.
 - `/power_stats` shows Deye energy counters and observed time with and without grid supply for today or yesterday.
 - Deye alerts report when the inverter detects or loses grid frequency, when its
   relay connects or disconnects the home, extended read failures, sustained

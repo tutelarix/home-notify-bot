@@ -540,17 +540,27 @@ A normal combined `/status` starts with Deye grid availability, apartment connec
 
 ## Inverter readings
 
-The `/inverter` reply shows power, voltage, and frequency in that order. Its battery row shows the reported charge level and power direction. A failed check shows the time of the latest attempt and a short reason when available, such as a connection failure, timeout, or invalid response. Use a generic read-failure message when the error category is unknown. Showing specific reasons requires preserving the failure category with the check time.
+The `/inverter` reply shows power, voltage, and frequency in that order. Its battery row shows the reported charge level and power direction. When a battery time estimate is available, append it to that row and bold only the duration. A failed check shows the time of the latest attempt and a short reason when available, such as a connection failure, timeout, or invalid response. Use a generic read-failure message when the error category is unknown. Showing specific reasons requires preserving the failure category with the check time.
 
 ### 35. The grid is available, the apartment is connected, and batteries are charging
 
 > **Інвертор Deye**\
 > ⚡ Електромережа доступна\
 > 🏠 Квартира підключена до електромережі\
-> ⚡ Електромережа — витрата 1,74 кВт · 231,2 В · 50,00 Гц\
+> ⚡ Електромережа — витрата 1,85 кВт · 231,2 В · 50,00 Гц\
 > 🏠 Квартира — використання 0,43 кВт · 231,2 В · 50,00 Гц\
-> 🔋 Батареї: заряд 74% · використання на заряджання 1,28 кВт\
-> 🔄 Перевірено: 20.11.2026 о 20:48
+> 🔋 Батареї: заряд 70% · використання на заряджання 1,37 кВт · **2 год 17 хв** до повної зарядки\
+> 🔄 Перевірено: 03.12.2026 о 12:00
+
+#### After charging completion or at startup with only residual charging
+
+> **Інвертор Deye**\
+> ⚡ Електромережа доступна\
+> 🏠 Квартира підключена до електромережі\
+> ⚡ Електромережа — витрата 0,50 кВт · 231,2 В · 50,00 Гц\
+> 🏠 Квартира — використання 0,43 кВт · 231,2 В · 50,00 Гц\
+> 🔋 Батареї: заряд 95% · використання на заряджання 0,02 кВт\
+> 🔄 Перевірено: 03.12.2026 о 14:15
 
 ### 36. The grid is available while the relay is open
 
@@ -568,9 +578,9 @@ The `/inverter` reply shows power, voltage, and frequency in that order. Its bat
 > ⚡ Електромережа недоступна\
 > 🏠 Квартира відключена від електромережі\
 > ⚡ Електромережа — витрата 0,00 кВт · 0,0 В · 0,00 Гц\
-> 🏠 Квартира — використання 0,43 кВт · 232,6 В · 50,00 Гц\
-> 🔋 Батареї: заряд 80% · витрата 0,47 кВт\
-> 🔄 Перевірено: 20.11.2026 о 17:31
+> 🏠 Квартира — використання 0,94 кВт · 231,2 В · 50,00 Гц\
+> 🔋 Батареї: заряд 72% · витрата 1,00 кВт · **6 год 15 хв** до повного розряду\
+> 🔄 Перевірено: 03.12.2026 о 10:00
 
 ### 38. The latest attempt failed to connect
 

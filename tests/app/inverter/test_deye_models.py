@@ -16,8 +16,11 @@ def test_reading_decodes_signed_powers_and_counter_scales() -> None:
             183: 5408,
             184: 85,
             190: 62970,
+            191: 62936,
             192: 4997,
             194: 1,
+            204: 200,
+            217: 12,
             10047: 956,
             10085: 965,
             70: 20,
@@ -36,6 +39,9 @@ def test_reading_decodes_signed_powers_and_counter_scales() -> None:
     )
     assert reading.battery_voltage_v == Decimal("54.08")
     assert reading.battery_soc_percent == 85
+    assert reading.battery_current_a == Decimal("-26.00")
+    assert reading.battery_capacity_ah == 200
+    assert reading.battery_shutdown_percent == 12
     assert reading.battery_1_soc_percent == Decimal("95.6")
     assert reading.battery_2_soc_percent == Decimal("96.5")
     assert reading.grid_relay_connected is True
@@ -57,6 +63,17 @@ def test_reading_accepts_soc_bounds_and_zero_power(soc: int) -> None:
     assert reading.grid_power_w == 0
     assert reading.grid_relay_connected is False
     assert reading.grid_frequency_visible is None
+
+
+def test_invalid_estimate_registers_do_not_discard_core_readings() -> None:
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190), 0)
+    registers.update({184: 72, 190: 1000, 191: 65536, 194: 0, 204: 2001, 217: 101})
+    reading = decode_reading(registers, observed_at=_NOW)
+    assert reading.battery_power_w == 1000
+    assert reading.battery_soc_percent == 72
+    assert reading.battery_current_a is None
+    assert reading.battery_capacity_ah is None
+    assert reading.battery_shutdown_percent is None
 
 
 @pytest.mark.parametrize("unavailable", [None, 1001, 65535])

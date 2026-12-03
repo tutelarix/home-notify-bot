@@ -4,7 +4,7 @@ Decode validated local Deye register evidence without inferring grid presence.
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 
@@ -12,6 +12,9 @@ BATTERY_SOC_REGISTERS = (10047, 10085)
 _GRID_VOLTAGE_REGISTER = 150
 _LOAD_VOLTAGE_REGISTER = 157
 AC_VOLTAGE_REGISTERS = (_GRID_VOLTAGE_REGISTER, _LOAD_VOLTAGE_REGISTER)
+_BATTERY_CAPACITY_REGISTER = 204
+_BATTERY_SHUTDOWN_REGISTER = 217
+BATTERY_ESTIMATE_REGISTERS = (_BATTERY_CAPACITY_REGISTER, _BATTERY_SHUTDOWN_REGISTER)
 
 _REGISTER_MAX = 65535
 _SIGN_BIT = 32768
@@ -23,6 +26,7 @@ _LOAD_POWER_REGISTER = 178
 _BATTERY_VOLTAGE_REGISTER = 183
 _BATTERY_SOC_REGISTER = 184
 _BATTERY_POWER_REGISTER = 190
+_BATTERY_CURRENT_REGISTER = 191
 _LOAD_FREQUENCY_REGISTER = 192
 _GRID_RELAY_REGISTER = 194
 _DAILY_CHARGE_REGISTER = 70
@@ -31,6 +35,8 @@ _DAILY_IMPORT_REGISTER = 76
 _GRID_FREQUENCY_REGISTER = 79
 _DAILY_LOAD_REGISTER = 84
 _BATTERY_VOLTAGE_SCALE = Decimal("0.01")
+_BATTERY_CURRENT_SCALE = Decimal("0.01")
+_MAX_BATTERY_CAPACITY_AH = 2000
 _AC_VOLTAGE_SCALE = Decimal("0.1")
 _ENERGY_SCALE = Decimal("0.1")
 _FREQUENCY_SCALE = Decimal("0.01")
@@ -38,6 +44,10 @@ _MAX_PLAUSIBLE_AC_VOLTAGE_V = 500
 _MAX_PLAUSIBLE_AC_FREQUENCY_HZ = 100
 _MIN_VISIBLE_GRID_FREQUENCY_HZ = 45
 _MAX_VISIBLE_GRID_FREQUENCY_HZ = 55
+
+
+def _signed_register(value: int) -> int:
+    return value - _REGISTER_MODULUS if value >= _SIGN_BIT else value
 
 
 class DeyeMeasurementError(ValueError):
@@ -101,6 +111,23 @@ class Reading:
     grid_voltage_v: Decimal | None = None
     load_voltage_v: Decimal | None = None
     load_frequency_hz: Decimal | None = None
+    battery_current_a: Decimal | None = None
+    battery_capacity_ah: int | None = None
+    battery_shutdown_percent: int | None = None
+
+    @property
+    def battery_charging(self) -> bool | None:
+        """
+        Determine the direction from power and check any nonzero current.
+
+        :return: True for charging, False for discharging, or None if uncertain.
+        """
+        power = self.battery_power_w
+        current = self.battery_current_a
+        charging = power < 0
+        if power == 0 or (current and (current < 0) != charging):
+            return None
+        return charging
 
     @property
     def grid_input(self) -> ACMeasurement:
@@ -172,8 +199,7 @@ def decode_reading(
         return value
 
     def _signed(address: int) -> int:
-        value = _raw(address)
-        return value - _REGISTER_MODULUS if value >= _SIGN_BIT else value
+        return _signed_register(_raw(address))
 
     def _scaled_ac(address: int, scale: Decimal, maximum: int) -> Decimal | None:
         value = _unsigned(address)
@@ -191,6 +217,9 @@ def decode_reading(
 
     soc = _raw(_BATTERY_SOC_REGISTER)
     relay = _unsigned(_GRID_RELAY_REGISTER)
+    current = _unsigned(_BATTERY_CURRENT_REGISTER)
+    capacity = _unsigned(_BATTERY_CAPACITY_REGISTER)
+    shutdown = _unsigned(_BATTERY_SHUTDOWN_REGISTER)
     battery_1_soc, battery_2_soc = map(_battery_soc, BATTERY_SOC_REGISTERS)
     if soc > _SOC_MAX_PERCENT:
         raise DeyeMeasurementError("Invalid Deye SOC evidence.")
@@ -223,6 +252,19 @@ def decode_reading(
         load_frequency_hz=_scaled_ac(
             _LOAD_FREQUENCY_REGISTER, _FREQUENCY_SCALE, _MAX_PLAUSIBLE_AC_FREQUENCY_HZ
         ),
+        battery_current_a=(
+            _signed_register(current) * _BATTERY_CURRENT_SCALE
+            if current is not None
+            else None
+        ),
+        battery_capacity_ah=(
+            capacity
+            if capacity is not None and 0 < capacity <= _MAX_BATTERY_CAPACITY_AH
+            else None
+        ),
+        battery_shutdown_percent=(
+            shutdown if shutdown is not None and shutdown <= _SOC_MAX_PERCENT else None
+        ),
     )
 
 
@@ -249,6 +291,7 @@ class InverterSnapshot:
     grid_present: bool | None = None
     failure: DeyeFailure | None = None
     physical_grid_configured: bool = False
+    battery_estimate: timedelta | None = None
 
     @property
     def grid_available(self) -> bool | None:

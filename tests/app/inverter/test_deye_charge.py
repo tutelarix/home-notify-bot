@@ -86,3 +86,42 @@ def test_low_charge_after_grid_return_does_not_complete_an_unobserved_cycle() ->
         seconds = index * 30
         assert planner.observe(_reading(seconds, power), elapsed=seconds) is None
     assert planner.observe(_reading(2610, -20), elapsed=2610) is not None
+
+
+def test_charge_estimate_resumes_after_a_new_confirmed_cycle() -> None:
+    planner = BatteryChargePlanner()
+
+    def observe(seconds: int, watts: int) -> bool:
+        reading = _reading(seconds, -watts)
+        planner.observe(reading, elapsed=seconds)
+        return planner.allows_charge_estimate(reading)
+
+    assert not observe(0, 99)
+    assert observe(30, 100)
+    assert observe(60, 210)
+    assert observe(90, 210)
+    assert observe(120, 20)
+    assert observe(150, 20)
+    assert not observe(180, 20)
+    planner.gap()
+    assert not observe(240, 120)
+    assert not observe(270, 210)
+    assert observe(300, 210)
+
+
+def test_discharge_releases_completion_for_the_estimate_only() -> None:
+    planner = BatteryChargePlanner()
+    for index, watts in enumerate((-300, -300, -20, -20, -20)):
+        seconds = index * 30
+        completion = planner.observe(_reading(seconds, watts), elapsed=seconds)
+        assert (completion is not None) == (index == 4)
+
+    assert not planner.allows_charge_estimate(_reading(150, -150))
+    assert planner.observe(_reading(150, 500, relay=0), elapsed=150) is None
+    resumed = _reading(180, -150)
+    assert planner.observe(resumed, elapsed=180) is None
+    assert planner.allows_charge_estimate(resumed)
+    for seconds in (210, 240, 270):
+        residual = _reading(seconds, -20)
+        assert planner.observe(residual, elapsed=seconds) is None
+        assert not planner.allows_charge_estimate(residual)

@@ -15,6 +15,7 @@ from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
 
 from app.inverter.deye_models import (
     AC_VOLTAGE_REGISTERS,
+    BATTERY_ESTIMATE_REGISTERS,
     BATTERY_SOC_REGISTERS,
     DeyeFailure,
     DeyeMeasurementError,
@@ -30,7 +31,9 @@ _EXCEPTION_FUNCTION_FLAG = 0x80
 _REGISTER_BYTES = 2
 _REGISTER_MAX = 65535
 _READ_BLOCKS = ((70, 15), (169, 26))
-_OPTIONAL_REGISTERS = BATTERY_SOC_REGISTERS + AC_VOLTAGE_REGISTERS
+_OPTIONAL_REGISTERS = (
+    BATTERY_SOC_REGISTERS + AC_VOLTAGE_REGISTERS + BATTERY_ESTIMATE_REGISTERS
+)
 
 
 class DeyeReadError(Exception):

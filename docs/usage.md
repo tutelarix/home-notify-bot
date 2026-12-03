@@ -417,6 +417,20 @@ If readings are stale or a check fails, `/inverter` shows the status and time
 of the latest attempt. It includes a short failure reason when available and
 uses the general read-failure message for a valid Modbus refusal.
 
+When the measurements support it, `/inverter` adds a rough time estimate to the
+battery row. It uses the locally configured bank capacity and the average
+magnitude of up to three valid current readings in the same direction. The
+discharge estimate ends at the inverter's configured shutdown SOC. The
+charging estimate uses 100% SOC as its calculation target. Changing load or
+tapering charge current can change the estimate.
+
+The charging estimate disappears when the bot confirms the end of a cycle,
+even if reported SOC remains below 100%. It can return after a new confirmed
+charging cycle or when charging at 100 W or more resumes after discharge.
+At startup, residual charging below 100 W has no estimate until active
+charging is confirmed. Estimates under one minute or with unavailable inputs
+are omitted from the battery row.
+
 Automatic notices require two matching readings per signal. The first confirmed
 state sets the baseline. Later notices list grid availability and apartment
 connection in the same order as the commands. They highlight confirmed changes

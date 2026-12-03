@@ -289,6 +289,10 @@ def format_inverter(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
             detail = translate(f"inverter.battery.{direction}").format(
                 power=_power(abs(reading.battery_power_w))
             )
+            if snapshot.battery_estimate is not None:
+                detail += translate(f"inverter.battery.estimate.{direction}").format(
+                    duration=format_elapsed_duration(snapshot.battery_estimate)
+                )
         lines.append(
             translate("inverter.battery").format(
                 soc=escape(str(reading.battery_soc_percent)), detail=detail

@@ -886,6 +886,199 @@ _DEYE_UNAVAILABLE = (translate("inverter.notice.unavailable"), _CHECK_OBSERVED)
 _DEYE_RECOVERED = translate("inverter.notice.recovered")
 
 
+@pytest.mark.asyncio
+async def test_inverter_battery_estimates_through_application(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.core.config import DeyeConfig
+    from app.inverter.deye_client import DeyeClient
+    from app.inverter.deye_models import Reading, decode_reading
+
+    _, calls, _ = bot_app
+    start = datetime(2026, 12, 3, 8, tzinfo=UTC)
+    elapsed = 0
+    sleeping: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+    registers = dict.fromkeys((70, 71, 76, 79, 84, 150, 169, 183, 194), 0)
+    registers.update(
+        {
+            157: 2312,
+            178: 940,
+            184: 72,
+            190: 1000,
+            191: 1920,
+            192: 5000,
+            204: 200,
+            217: 12,
+            10047: 956,
+            10085: 965,
+        }
+    )
+
+    def clock() -> datetime:
+        return start + timedelta(seconds=elapsed)
+
+    async def sleep(delay: float) -> None:
+        sleeping.put_nowait(delay)
+        await resume.acquire()
+
+    async def read() -> Reading:
+        return decode_reading(registers, observed_at=clock())
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(
+                config, clock=clock, monotonic=lambda: elapsed, sleep=sleep, **kwargs
+            )
+
+    reader = AsyncMock(side_effect=read)
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    monkeypatch.setattr(DeyeClient, "read", reader)
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            deye=DeyeConfig("inverter.example.invalid"),
+        )
+    )
+
+    async def poll(*, seconds: int = 30) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+        resume.release()
+        assert await asyncio.wait_for(sleeping.get(), 1) == 30
+
+    async def inverter() -> list[str]:
+        requests = reader.await_count
+        await app.process_update(make_update(app, "/inverter"))
+        assert reader.await_count == requests
+        return str(calls[-1]["text"]).splitlines()
+
+    def battery_row(lines: list[str]) -> str:
+        return lines[-2]
+
+    completion_title = translate("inverter.charge_complete.title")
+    async with app:
+        await app.start()
+        try:
+            assert await asyncio.wait_for(sleeping.get(), 1) == 30
+            assert await inverter() == [
+                "<b>Інвертор Deye</b>",
+                "⚡ Електромережа недоступна",
+                "🏠 Квартира відключена від електромережі",
+                "⚡ Електромережа — витрата 0,00 кВт · 0,0 В · 0,00 Гц",
+                "🏠 Квартира — використання 0,94 кВт · 231,2 В · 50,00 Гц",
+                "🔋 Батареї: заряд 72% · витрата 1,00 кВт · <b>6 год 15 хв</b> до повного розряду",
+                "🔄 Перевірено: 03.12.2026 о 10:00",
+            ]
+            registers.update({190: 0, 191: 0})
+            await poll()
+            assert battery_row(await inverter()) == "🔋 Батареї: заряд 72%"
+            registers.update({190: 1000, 191: 2880})
+            await poll()
+            assert "<b>5 год</b> до повного розряду" in battery_row(await inverter())
+            elapsed += 36
+            assert translate("inverter.stale") in await inverter()
+            await poll(seconds=0)
+            assert "<b>4 год 10 хв</b> до повного розряду" in battery_row(
+                await inverter()
+            )
+
+            registers.update({190: -150 % 65536, 191: 0})
+            await poll()
+            assert "до повної зарядки" not in battery_row(await inverter())
+            registers.update({190: 1000, 191: 1000})
+            await poll()
+            assert "<b>12 год</b> до повного розряду" in battery_row(await inverter())
+
+            registers.update(
+                {
+                    79: 5000,
+                    150: 2312,
+                    169: 1850,
+                    178: 430,
+                    184: 70,
+                    190: -1370 % 65536,
+                    191: -2620 % 65536,
+                    194: 1,
+                }
+            )
+            await poll(seconds=7200 - elapsed)
+            assert await inverter() == [
+                "<b>Інвертор Deye</b>",
+                "⚡ Електромережа доступна",
+                "🏠 Квартира підключена до електромережі",
+                "⚡ Електромережа — витрата 1,85 кВт · 231,2 В · 50,00 Гц",
+                "🏠 Квартира — використання 0,43 кВт · 231,2 В · 50,00 Гц",
+                "🔋 Батареї: заряд 70% · використання на заряджання 1,37 кВт · <b>2 год 17 хв</b> до повної зарядки",
+                "🔄 Перевірено: 03.12.2026 о 12:00",
+            ]
+            registers[184] = 100
+            await poll()
+            assert battery_row(await inverter()) == (
+                "🔋 Батареї: заряд 100% · використання на заряджання 1,37 кВт"
+            )
+            assert not any(
+                entry["text"].startswith(completion_title) for entry in calls
+            )
+
+            await poll(seconds=15180 - elapsed)  # 14:13 local time.
+            await poll()
+            registers.update({169: 500, 184: 95, 190: -20 % 65536, 191: -40 % 65536})
+            await poll()
+            await poll()
+            assert "до повної зарядки" in battery_row(await inverter())
+            await poll()
+            async with asyncio.timeout(1):
+                while not any(
+                    entry["text"].startswith(completion_title) for entry in calls
+                ):
+                    await _REAL_SLEEP(0)
+            completed = await inverter()
+            assert completed == [
+                "<b>Інвертор Deye</b>",
+                "⚡ Електромережа доступна",
+                "🏠 Квартира підключена до електромережі",
+                "⚡ Електромережа — витрата 0,50 кВт · 231,2 В · 50,00 Гц",
+                "🏠 Квартира — використання 0,43 кВт · 231,2 В · 50,00 Гц",
+                "🔋 Батареї: заряд 95% · використання на заряджання 0,02 кВт",
+                "🔄 Перевірено: 03.12.2026 о 14:15",
+            ]
+            for _ in range(3):
+                await poll()
+            assert (
+                sum(entry["text"].startswith(completion_title) for entry in calls) == 1
+            )
+
+            registers.update({184: 94, 190: 500, 191: 1000})
+            await poll()
+            registers.update({190: -150 % 65536, 191: -300 % 65536})
+            await poll()
+            assert battery_row(await inverter()) == (
+                "🔋 Батареї: заряд 94% · використання на заряджання 0,15 кВт"
+                " · <b>4 год</b> до повної зарядки"
+            )
+            registers.update({184: 95, 190: -20 % 65536, 191: -40 % 65536})
+            for _ in range(3):
+                await poll()
+            assert battery_row(await inverter()) == battery_row(completed)
+            assert (
+                sum(entry["text"].startswith(completion_title) for entry in calls) == 1
+            )
+        finally:
+            await app.stop()
+
+        await app.start()
+        try:
+            assert await asyncio.wait_for(sleeping.get(), 1) == 30
+            assert battery_row(await inverter()) == battery_row(completed)
+        finally:
+            await app.stop()
+
+
 def _observed_grid_period(
     present: bool, start: str, end: str, duration: str, *, overnight: bool = False
 ) -> str:
