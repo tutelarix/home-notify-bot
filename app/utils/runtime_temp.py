@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -306,23 +307,23 @@ def _locked_marker(
 def _pinned_directory(
     path: Path, identity: _DirectoryIdentity, *, parent_fd: int | None = None
 ) -> Iterator[int | None]:
-    if os.name == "nt":
+    if sys.platform == "win32":
         with _windows_directory_handle(path):
             if _directory_identity(path) != identity:
                 raise OSError("The release temporary directory has changed.")
             yield None
-        return
-    name = path.name if parent_fd is not None else path
-    descriptor = os.open(
-        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-    )
-    try:
-        status = os.fstat(descriptor)
-        if (status.st_dev, status.st_ino) != identity:
-            raise OSError("The release temporary directory has changed.")
-        yield descriptor
-    finally:
-        os.close(descriptor)
+    else:
+        name = path.name if parent_fd is not None else path
+        descriptor = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+        )
+        try:
+            status = os.fstat(descriptor)
+            if (status.st_dev, status.st_ino) != identity:
+                raise OSError("The release temporary directory has changed.")
+            yield descriptor
+        finally:
+            os.close(descriptor)
 
 
 @contextmanager
