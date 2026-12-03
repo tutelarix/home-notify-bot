@@ -1408,6 +1408,61 @@ async def test_deye_grid_and_relay_notifications_through_application(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "frequency",
+        "initial_relay",
+        "first_fault_word",
+        "confirmed_fault_word",
+        "display_codes",
+    ),
+    [
+        pytest.param(5000, 1, 0x0200, 0x4000, "F47", id="relay-disconnection"),
+        pytest.param(0, 0, 0, 0x4000, "F47", id="grid-disconnection-with-open-relay"),
+        pytest.param(0, 1, 0, 0x4200, "F42, F47", id="combined-disconnection"),
+        pytest.param(0, 1, 0, 0, "", id="no-active-fault"),
+        pytest.param(0, 1, 0x4000, None, "", id="fault-read-failed"),
+        pytest.param(0, 1, 0x4200, 0, "", id="fault-cleared-before-confirmation"),
+    ],
+)
+async def test_deye_disconnection_uses_faults_from_confirmation_poll(
+    kyiv_zone: ZoneInfo,
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    frequency: int,
+    initial_relay: int,
+    first_fault_word: int,
+    confirmed_fault_word: int | None,
+    display_codes: str,
+) -> None:
+    lines = [
+        _GRID_AVAILABLE if frequency else _GRID_LOST,
+        _APARTMENT_DISCONNECTED_EVENT if initial_relay else _APARTMENT_DISCONNECTED,
+    ]
+    if display_codes:
+        lines.append(
+            translate("inverter.notice.fault_codes").format(codes=display_codes)
+        )
+    if not frequency:
+        lines.append(_observed_grid_period(True, "12:59", "13:00", "1 хв"))
+    lines.append(_FIRST_OBSERVED)
+    await _assert_grid_notifications(
+        kyiv_zone,
+        bot_app,
+        monkeypatch,
+        ((5000, initial_relay), (5000, initial_relay), (frequency, 0), (frequency, 0)),
+        {3: tuple(lines)},
+        start=datetime(2026, 12, 3, 10, 59, 30, tzinfo=UTC),
+        fault_words={
+            0: 0x4200,
+            1: 0x4200,
+            2: first_fault_word,
+            3: confirmed_fault_word,
+        },
+    )
+
+
+@pytest.mark.asyncio
 async def test_deye_groups_simultaneous_transitions_during_the_repeated_hour(
     kyiv_zone: ZoneInfo, bot_app: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1436,13 +1491,17 @@ async def _assert_grid_notifications(
     notices: dict[int, tuple[str, ...]],
     *,
     start: datetime,
+    fault_words: dict[int, int | None] | None = None,
 ) -> None:
     from datetime import timedelta
 
+    from pymodbus.client import AsyncModbusTcpClient
+    from pymodbus.pdu import ExceptionResponse, ModbusPDU
+    from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
+
     from app.bot.deye_monitor import InverterMonitor
     from app.core.config import DeyeConfig
-    from app.inverter.deye_client import DeyeClient, DeyeReadError
-    from app.inverter.deye_models import Reading, decode_reading
+    from app.inverter.deye_client import DeyeClient
 
     _, calls, _ = bot_app
     recipients = (123, 456)
@@ -1458,24 +1517,49 @@ async def _assert_grid_notifications(
         sleeping.put_nowait(delay)
         await resume.acquire()
 
-    async def read() -> Reading:
+    async def read(address: int, *, count: int, device_id: int) -> ModbusPDU:
         sample = samples[sample_index]
         if sample is None:
-            raise DeyeReadError("Fictional read failure.")
-        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190), 0)
-        registers[79], registers[194] = sample[0], sample[1]
+            return ExceptionResponse(3, 6, device_id, 1)
+        registers = {79: sample[0], 194: sample[1]}
         if len(sample) == 4:
             registers[169], registers[190] = sample[2], sample[3]
-        return decode_reading(registers, observed_at=clock())
+        if address == 103 and fault_words is not None:
+            fault_word = fault_words.get(sample_index, 0)
+            if fault_word is None:
+                return ExceptionResponse(3, 2, device_id, 1)
+            registers[105] = fault_word
+        return ReadHoldingRegistersResponse(
+            dev_id=device_id,
+            transaction_id=1,
+            registers=[
+                registers.get(reg, 0) for reg in range(address, address + count)
+            ],
+        )
+
+    transport = Mock(spec=AsyncModbusTcpClient, connected=True)
+    transport.read_holding_registers = AsyncMock(side_effect=read)
 
     class _ControlledMonitor(InverterMonitor):
         def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            client = DeyeClient(
+                config.host,
+                port=config.port,
+                unit_id=config.unit_id,
+                client=transport,
+                clock=clock,
+                monotonic=lambda: elapsed,
+            )
             super().__init__(
-                config, clock=clock, monotonic=lambda: elapsed, sleep=sleep, **kwargs
+                config,
+                client=client,
+                clock=clock,
+                monotonic=lambda: elapsed,
+                sleep=sleep,
+                **kwargs,
             )
 
     monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
-    monkeypatch.setattr(DeyeClient, "read", AsyncMock(side_effect=read))
     app = build_application(
         Config(
             "123456:FICTIONAL_TOKEN",

@@ -190,6 +190,9 @@ def format_inverter_notice(notice: InverterNotice, *, time_zone: ZoneInfo) -> st
                 relay_changed=notice.relay_changed,
             )
         )
+        if notice.active_fault_codes:
+            codes = ", ".join(f"F{code:02d}" for code in notice.active_fault_codes)
+            lines.append(translate("inverter.notice.fault_codes").format(codes=codes))
         if notice.previous_grid_period is not None:
             lines.append(_previous_grid_period(notice.previous_grid_period, time_zone))
         grid_at, relay_at = notice.grid_observed_at, notice.relay_observed_at

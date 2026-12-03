@@ -17,6 +17,7 @@ from app.inverter.deye_models import (
     AC_VOLTAGE_REGISTERS,
     BATTERY_ESTIMATE_REGISTERS,
     BATTERY_SOC_REGISTERS,
+    FAULT_WORD_REGISTERS,
     DeyeFailure,
     DeyeMeasurementError,
     Reading,
@@ -31,8 +32,14 @@ _EXCEPTION_FUNCTION_FLAG = 0x80
 _REGISTER_BYTES = 2
 _REGISTER_MAX = 65535
 _READ_BLOCKS = ((70, 15), (169, 26))
-_OPTIONAL_REGISTERS = (
-    BATTERY_SOC_REGISTERS + AC_VOLTAGE_REGISTERS + BATTERY_ESTIMATE_REGISTERS
+_OPTIONAL_READ_BLOCKS = (
+    *(
+        (address, 1)
+        for address in (
+            BATTERY_SOC_REGISTERS + AC_VOLTAGE_REGISTERS + BATTERY_ESTIMATE_REGISTERS
+        )
+    ),
+    (FAULT_WORD_REGISTERS[0], len(FAULT_WORD_REGISTERS)),
 )
 
 
@@ -151,7 +158,7 @@ class DeyeClient:
                         registers.update(enumerate(block, start=address))
                     observed_at = self._clock()
                     core_received_at = self._monotonic()
-                    for address in _OPTIONAL_REGISTERS:
+                    for address, count in _OPTIONAL_READ_BLOCKS:
                         now = loop.time()
                         optional_deadline = min(
                             now + _OPTIONAL_READ_TIMEOUT_SECONDS,
@@ -161,12 +168,11 @@ class DeyeClient:
                             break
                         try:
                             async with asyncio.timeout_at(optional_deadline):
-                                (registers[address],) = await self._read_block(
-                                    client, address, 1
-                                )
+                                block = await self._read_block(client, address, count)
                         except DeyeReadError, ModbusException, OSError, ValueError:
-                            # Each auxiliary value is best effort. Keep the core sample.
+                            # Keep the core sample if any optional block fails.
                             continue
+                        registers.update(enumerate(block, start=address))
                     post_observation_seconds = self._monotonic() - core_received_at
                     try:
                         return decode_reading(

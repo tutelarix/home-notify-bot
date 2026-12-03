@@ -20,7 +20,7 @@ _NOW = datetime(2026, 11, 17, 10, tzinfo=UTC)
 _HOST = "inverter.example.invalid"
 _PORT = 1502
 _UNIT_ID = 7
-_READ_ADDRESSES = (70, 169, 10047, 10085, 150, 157, 204, 217)
+_READ_ADDRESSES = (70, 169, 10047, 10085, 150, 157, 204, 217, 103)
 
 
 def _transport() -> Mock:
@@ -65,6 +65,9 @@ def _transport() -> Mock:
             ReadHoldingRegistersResponse(
                 dev_id=_UNIT_ID, transaction_id=8, registers=[12]
             ),
+            ReadHoldingRegistersResponse(
+                dev_id=_UNIT_ID, transaction_id=9, registers=[0, 0, 0x4200, 0]
+            ),
         ]
     )
     return transport
@@ -82,6 +85,7 @@ async def test_read_uses_holding_registers_for_core_and_optional_values() -> Non
     assert reading.battery_current_a == Decimal("-26.00")
     assert reading.battery_capacity_ah == 200
     assert reading.battery_shutdown_percent == 12
+    assert reading.active_fault_codes == (42, 47)
     assert reading.grid_frequency_visible is True
     assert reading.grid_relay_connected is True
     assert reading.battery_1_soc_percent == Decimal("95.6")
@@ -98,6 +102,7 @@ async def test_read_uses_holding_registers_for_core_and_optional_values() -> Non
             call(157, count=1, device_id=_UNIT_ID),
             call(204, count=1, device_id=_UNIT_ID),
             call(217, count=1, device_id=_UNIT_ID),
+            call(103, count=4, device_id=_UNIT_ID),
         ]
     )
     await reader.close()
@@ -111,7 +116,7 @@ async def test_read_uses_holding_registers_for_core_and_optional_values() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["exception", "timeout"])
-@pytest.mark.parametrize("failed_register", [10047, 204, 217])
+@pytest.mark.parametrize("failed_register", [10047, 204, 217, 103])
 async def test_optional_read_failure_keeps_valid_core_and_other_values(
     failure: str,
     failed_register: int,
@@ -156,6 +161,7 @@ async def test_optional_read_failure_keeps_valid_core_and_other_values(
     assert reading.battery_2_soc_percent == Decimal("96.5")
     assert reading.battery_capacity_ah == (None if failed_register == 204 else 200)
     assert reading.battery_shutdown_percent == (None if failed_register == 217 else 12)
+    assert reading.active_fault_codes == (None if failed_register == 103 else (42, 47))
     assert transport.read_holding_registers.await_count == len(_READ_ADDRESSES)
 
 

@@ -15,7 +15,9 @@ AC_VOLTAGE_REGISTERS = (_GRID_VOLTAGE_REGISTER, _LOAD_VOLTAGE_REGISTER)
 _BATTERY_CAPACITY_REGISTER = 204
 _BATTERY_SHUTDOWN_REGISTER = 217
 BATTERY_ESTIMATE_REGISTERS = (_BATTERY_CAPACITY_REGISTER, _BATTERY_SHUTDOWN_REGISTER)
+FAULT_WORD_REGISTERS = (103, 104, 105, 106)
 
+_REGISTER_BITS = 16
 _REGISTER_MAX = 65535
 _SIGN_BIT = 32768
 _REGISTER_MODULUS = 65536
@@ -114,6 +116,7 @@ class Reading:
     battery_current_a: Decimal | None = None
     battery_capacity_ah: int | None = None
     battery_shutdown_percent: int | None = None
+    active_fault_codes: tuple[int, ...] | None = None
 
     @property
     def battery_charging(self) -> bool | None:
@@ -215,6 +218,20 @@ def decode_reading(
         percent = raw * _BATTERY_SOC_SCALE
         return percent if percent <= _SOC_MAX_PERCENT else None
 
+    def _fault_codes() -> tuple[int, ...] | None:
+        codes: list[int] = []
+        # The single-phase hybrid profile starts at F01 in the low bit of 103.
+        for index, address in enumerate(FAULT_WORD_REGISTERS):
+            word = _unsigned(address)
+            if word is None:
+                return None
+            codes.extend(
+                index * _REGISTER_BITS + bit + 1
+                for bit in range(_REGISTER_BITS)
+                if word & (1 << bit)
+            )
+        return tuple(codes)
+
     soc = _raw(_BATTERY_SOC_REGISTER)
     relay = _unsigned(_GRID_RELAY_REGISTER)
     current = _unsigned(_BATTERY_CURRENT_REGISTER)
@@ -265,6 +282,7 @@ def decode_reading(
         battery_shutdown_percent=(
             shutdown if shutdown is not None and shutdown <= _SOC_MAX_PERCENT else None
         ),
+        active_fault_codes=_fault_codes(),
     )
 
 

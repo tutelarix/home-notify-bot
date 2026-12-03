@@ -65,6 +65,26 @@ def test_reading_accepts_soc_bounds_and_zero_power(soc: int) -> None:
     assert reading.grid_frequency_visible is None
 
 
+@pytest.mark.parametrize(
+    ("fault_words", "expected"),
+    [
+        ({103: 0, 104: 0, 105: 0x4000, 106: 0}, (47,)),
+        ({103: 0, 104: 0, 105: 0x4200, 106: 0}, (42, 47)),
+        ({103: 0x40, 104: 1, 105: 0, 106: 0x8000}, (7, 17, 64)),
+        ({103: 0, 104: 0, 105: 0, 106: 0}, ()),
+        ({103: 0, 104: 0, 105: 0x4000}, None),
+        ({103: 0, 104: 0, 105: -1, 106: 0}, None),
+    ],
+)
+def test_reading_decodes_only_complete_active_fault_words(
+    fault_words: dict[int, int], expected: tuple[int, ...] | None
+) -> None:
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190), 0)
+    registers.update({79: 5151, 101: 0x4000, 102: 0x0200, **fault_words})
+    reading = decode_reading(registers, observed_at=_NOW)
+    assert reading.active_fault_codes == expected
+
+
 def test_invalid_estimate_registers_do_not_discard_core_readings() -> None:
     registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190), 0)
     registers.update({184: 72, 190: 1000, 191: 65536, 194: 0, 204: 2001, 217: 101})

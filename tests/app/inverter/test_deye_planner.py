@@ -84,6 +84,42 @@ def test_baseline_and_transition_require_two_consecutive_observations(
     )
 
 
+@pytest.mark.parametrize("frequency_visible", [None, False, True])
+def test_faults_are_omitted_for_relay_disconnection_without_continuous_grid(
+    kyiv_zone: ZoneInfo, frequency_visible: bool | None
+) -> None:
+    planner = InverterPlanner(time_zone=kyiv_zone)
+    for seconds in (0, 30):
+        assert (
+            planner.reading(
+                _at(seconds),
+                grid_present=None,
+                relay_connected=True,
+                frequency_visible=False,
+            )
+            == ()
+        )
+    assert (
+        planner.reading(
+            _at(60),
+            grid_present=None,
+            relay_connected=False,
+            frequency_visible=frequency_visible,
+        )
+        == ()
+    )
+    (notice,) = planner.reading(
+        _at(90),
+        grid_present=None,
+        relay_connected=False,
+        frequency_visible=frequency_visible,
+        active_fault_codes=(47,),
+    )
+    assert notice.relay_changed
+    assert notice.grid_changed is (frequency_visible is True)
+    assert notice.active_fault_codes is None
+
+
 @pytest.mark.parametrize("disputed", [False, None])
 def test_physical_grid_source_does_not_switch_to_frequency_when_unconfirmed(
     kyiv_zone: ZoneInfo, disputed: bool | None

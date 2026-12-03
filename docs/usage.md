@@ -443,6 +443,13 @@ and ▪️ marks preceding unavailability. The interval starts with the first
 supported observation in that run or period. An interval that crosses midnight
 shows both dates on one line. A change of apartment connection alone does not
 include an interval.
+
+When the grid goes away or the apartment disconnects while the grid is still
+available, the notice includes any active Deye fault codes from the poll that
+confirmed the change. The code row is omitted when the optional read fails or
+returns no active faults. The codes report what the inverter recorded at
+confirmation. The event time still comes from the first matching observation.
+
 Changes confirmed in the same poll share one message. Changes confirmed in
 later polls arrive separately. A transition confirmed in the same poll as Deye recovery
 shares the recovery message for recipients of the unavailability warning.

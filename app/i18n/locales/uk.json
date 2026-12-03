@@ -131,6 +131,7 @@
   "inverter.notice.recovered": "✅ <b>Дані Deye знову доступні</b>",
   "inverter.notice.time_unknown": "Час переходу невідомий через перерву в спостереженнях.",
   "inverter.notice.observed": "Зафіксовано: {time}",
+  "inverter.notice.fault_codes": "⚠️ Код Deye: <b>{codes}</b>",
   "inverter.notice.grid_period": "{icon} {start}–{end} ({duration})",
   "inverter.notice.grid_period_overnight": "{icon} {start} – {end} ({duration})",
   "inverter.failed": "⚠️ Не вдалося отримати свіжі дані з інвертора",

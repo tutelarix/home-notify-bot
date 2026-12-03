@@ -32,6 +32,7 @@ class InverterNotice:
     relay_observed_at: datetime | None = None
     confirmed_at: datetime | None = None
     previous_grid_period: GridPeriod | None = None
+    active_fault_codes: tuple[int, ...] | None = None
 
     @property
     def has_transition(self) -> bool:
@@ -198,6 +199,7 @@ class InverterPlanner:
         grid_present: bool | None,
         relay_connected: bool | None = None,
         frequency_visible: bool | None = None,
+        active_fault_codes: tuple[int, ...] | None = None,
     ) -> tuple[InverterNotice, ...]:
         """
         Record one valid read and decide which source or state events to announce.
@@ -206,6 +208,7 @@ class InverterPlanner:
         :param grid_present: Verified physical presence only, or None if unavailable.
         :param relay_connected: Observed inverter relay connection, if available.
         :param frequency_visible: Whether the inverter sees grid frequency, if known.
+        :param active_fault_codes: Codes in this sample, or None if unavailable.
         :return: Transition notices or one combined recovery notice.
         """
         self._failure_since = None
@@ -228,6 +231,13 @@ class InverterPlanner:
             self._last_alert = None
         if relay_event is None and grid_event is None:
             return (InverterNotice("recovered", confirmed_at=at),) if recovering else ()
+        grid_state = self._grid_state if self._candidate is None else None
+        relay_state = self._relay.supported_state
+        disconnected = (
+            grid_state is False
+            if grid_event is not None
+            else relay_state is False and grid_state is True
+        )
         return (
             InverterNotice(
                 kind=(
@@ -237,14 +247,15 @@ class InverterPlanner:
                     if grid_event is not None
                     else "relay"
                 ),
-                grid_available=self._grid_state if self._candidate is None else None,
-                relay_connected=self._relay.supported_state,
+                grid_available=grid_state,
+                relay_connected=relay_state,
                 grid_changed=grid_event is not None,
                 relay_changed=relay_event is not None,
                 grid_observed_at=grid_event.observed_at if grid_event else None,
                 relay_observed_at=relay_event[1] if relay_event is not None else None,
                 confirmed_at=at if recovering else None,
                 previous_grid_period=grid_event.previous_period if grid_event else None,
+                active_fault_codes=active_fault_codes if disconnected else None,
             ),
         )
 

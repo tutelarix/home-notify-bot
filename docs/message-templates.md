@@ -48,6 +48,13 @@ When grid availability changes during continuous observation, show the preceding
 > 🏠 **Квартира відключена від електромережі**\
 > Зафіксовано: 02.12.2026 о 13:00
 
+##### Variant with an active fault code
+
+> ⚡ Електромережа доступна\
+> 🏠 **Квартира відключена від електромережі**\
+> ⚠️ Код Deye: **F47**\
+> Зафіксовано: 03.12.2026 о 13:00
+
 #### 4. Apartment connected after the external grid signal returned
 
 > ⚡ Електромережа доступна\
@@ -60,6 +67,14 @@ When grid availability changes during continuous observation, show the preceding
 > 🏠 **Квартира відключена від електромережі**\
 > 💡 15:20–23:00 (7 год 40 хв)\
 > Зафіксовано: 02.12.2026 о 23:00
+
+##### Variant with multiple active fault codes
+
+> ⚡ **Електромережа недоступна**\
+> 🏠 **Квартира відключена від електромережі**\
+> ⚠️ Код Deye: **F42, F47**\
+> 💡 07:00–13:00 (6 год)\
+> Зафіксовано: 03.12.2026 о 13:00
 
 #### 6. External grid signal returned and the apartment connected in the same poll
 

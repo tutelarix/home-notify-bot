@@ -392,6 +392,7 @@ class InverterMonitor:
             grid_present=grid_present,
             relay_connected=reading.grid_relay_connected,
             frequency_visible=reading.grid_frequency_visible,
+            active_fault_codes=reading.active_fault_codes,
         )
         consumption_notices = self._consumption.observe(reading, elapsed=sample_at)
         charge_notice = None
