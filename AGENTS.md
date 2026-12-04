@@ -62,25 +62,26 @@ for BotFather and recipient setup. Normal shutdown returns exit code 0.
   approval before changing an agreed requirement or adding a new one, including
   when an independent review proposes the change.
 
-- After each implementation step, have a separate agent review the uncommitted
-  task changes, including staged, unstaged, and relevant untracked changes.
-  Run at least two independent review passes per step.
-- Verify the findings. After fixing confirmed issues within the agreed scope,
-  check the fixes and run another independent review of the updated changes.
-- Assess each finding against the supported use cases, expected scale, and
-  project complexity. For a rare scenario, explain what must happen for it to
-  occur, the user-visible impact, and the effort and regression risk of a fix.
-  Recommend fixing or deferring it and wait for the user's explicit decision
-  before implementing the fix or treating the scenario as an accepted limitation.
-- Check the agreed requirements and the relevant known limitations in the
-  project documentation before classifying a finding. Behavior covered by a
-  user-approved limitation is acceptable within that scope. If the finding
-  also affects a supported use case, assess that impact separately.
-- Before handing off, have a separate agent review the entire uncommitted
-  working tree, including staged, unstaged, and relevant untracked changes.
-  Match the scope of `/review` with **Review uncommitted changes**. Review how
-  the changes interact with existing code and exercise relevant failure paths.
-  Repeat this full review after any fixes.
+- After each implementation step, have separate agents run at least two
+  independent review passes with the full scope below.
+- Verify each finding with a reproduction or concrete evidence. Check the
+  agreed requirements and documented limitations before assessing the impact
+  for supported use cases, expected scale, and project complexity. If a
+  finding covered by an approved limitation also affects a supported scenario,
+  assess that scenario separately.
+- Fix confirmed important defects within the agreed scope. Verify each fix
+  through the affected entry point and check the result the user would see.
+- Gather rare findings from both review passes and present them together. For
+  each case, explain the conditions, the user-visible impact, and the effort
+  and regression risk of a fix. Recommend fixing or deferring it. Wait for
+  the user's explicit decision before applying the fix or treating the case as
+  an accepted limitation. Continue independent work while waiting.
+- Use `/review` with **Review uncommitted changes** for each pass. Review the
+  entire uncommitted working tree, including staged, unstaged, and relevant
+  untracked changes. Check interactions across all changes and with existing
+  code, including relevant failure paths. Run a full independent review before
+  handing off and repeat it after every round of fixes, even when the targeted
+  checks pass.
 - Handoff is ready when the final full review finds no unresolved confirmed
   issues other than exceptions the user explicitly agreed to leave open. If
   resolving a finding would change the agreed scope, get the user's decision.
