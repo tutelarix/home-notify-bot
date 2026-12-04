@@ -707,6 +707,22 @@ The live player uses the following approved states.
 - Термін дії посилання минув
 - Одночасно можна переглядати до двох камер. Спробуйте відкрити цю камеру ще раз, коли один з ефірів завершиться.
 
+### Camera obstruction
+
+The bot sends this opening alert.
+
+> 📹 **Камера Майстерня — зафіксована подія**\
+> ⚠️ 17:50:22 · Огляд камери закрито
+
+The bot updates the original alert once the journal confirms recovery.
+
+> 📹 **Камера Майстерня — зафіксована подія**\
+> ⚠️ 17:50:22 · Огляд камери закрито\
+> ✅ 17:50:28 · Огляд відновлено (6 с)
+
+If the message has a collage, place the recovery above the frame times in its
+caption. Keep any existing viewer buttons when adding the recovery.
+
 ## Hikvision live camera list
 
 The `/cameras` reply uses one protected inline URL button per named online

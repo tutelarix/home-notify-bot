@@ -26,6 +26,7 @@ from telegram.constants import MessageLimit
 
 from app.bot.delivery import DeliveryPolicy, DeliveryResult, DeliveryStatus, deliver
 from app.bot.hikvision_formatting import camera_message_length, format_camera_message
+from app.bot.hikvision_obstruction import HikvisionObstructions
 from app.core.config import HikvisionConfig
 from app.hikvision.hikvision_archive import (
     ArchiveCollage,
@@ -39,7 +40,7 @@ from app.hikvision.hikvision_client import (
     RecorderAuth,
     RecorderTransport,
 )
-from app.hikvision.hikvision_models import CameraEvent
+from app.hikvision.hikvision_models import CameraEvent, EventKind, ObstructionRecovery
 from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
@@ -107,6 +108,9 @@ class _Window:
     revision: int = 1
     archive_started: bool = False
     collage: ArchiveCollage | None = None
+    collage_expires_at: float | None = None
+    collage_expiry: asyncio.Task[None] | None = field(default=None, repr=False)
+    frame_times: tuple[datetime, ...] | None = None
     collage_timing: _CollageTiming | None = None
     slow_collage_logged: bool = False
     named_at: datetime | None = None
@@ -117,6 +121,7 @@ class _Window:
     live_lookup: asyncio.Task[None] | None = field(default=None, repr=False)
     live_lookup_refreshes: bool = False
     live_lookup_retry_requested: bool = False
+    recovery: ObstructionRecovery | None = None
 
     @property
     def viewer_keyboard(self) -> InlineKeyboardMarkup | None:
@@ -143,8 +148,10 @@ class _Window:
         )
 
     def includes(self, event: CameraEvent) -> bool:
+        if EventKind.OBSTRUCTION in (event.kind, self.events[0].kind):
+            return False
         if (
-            (self.named_at is not None or self.collage is not None)
+            (self.named_at is not None or self.frame_times is not None)
             and event.channel_name is not None
             and event.channel_name.casefold() != self.camera_label.casefold()
         ):
@@ -260,18 +267,31 @@ class HikvisionMonitor:
                 names = asyncio.create_task(
                     self._refresh_names(client, archive, names_requested)
                 )
+                obstructions = HikvisionObstructions(
+                    client, partial(self._open_obstruction, archive, names_requested)
+                )
+                journal = asyncio.create_task(obstructions.run())
+                self._track(journal)
                 try:
                     async with aclosing(
-                        client.watch(on_failure=stream_failed)
+                        client.watch(
+                            on_failure=stream_failed, include_obstructions=True
+                        )
                     ) as events:
                         async for event in events:
                             if reconnecting:
                                 reconnecting = False
                                 names_requested.set()
-                            self._observe(event, archive, names_requested)
+                            if event.kind is EventKind.OBSTRUCTION:
+                                self._learn_obstruction_name(event, archive)
+                                self._retry_obstruction_live(event)
+                                obstructions.observe(event)
+                            else:
+                                self._observe(event, archive, names_requested)
                 finally:
                     names.cancel()
-                    await asyncio.gather(names, return_exceptions=True)
+                    journal.cancel()
+                    await asyncio.gather(names, journal, return_exceptions=True)
         except Exception:  # noqa: BLE001 - keep recorder failures independent and sanitized
             _LOGGER.error(
                 "Hikvision monitoring stopped. Other bot functions remain available."
@@ -378,7 +398,7 @@ class HikvisionMonitor:
         event: CameraEvent,
         archive: HikvisionArchive | None,
         names_requested: asyncio.Event,
-    ) -> None:
+    ) -> _Window:
         observed = monotonic()
         self._expire_windows(observed)
         event_time = event.occurred_at.astimezone(UTC)
@@ -513,7 +533,7 @@ class HikvisionMonitor:
         else:
             window.events.append(event)
             if (
-                window.collage is None
+                window.frame_times is None
                 and event.channel_name is not None
                 and (window.named_at is None or event_time >= window.named_at)
             ):
@@ -525,6 +545,73 @@ class HikvisionMonitor:
         self._schedule_collage(window, archive)
         if not previous_stream and channel not in self._names:
             names_requested.set()
+        return window
+
+    def _open_obstruction(
+        self,
+        archive: HikvisionArchive | None,
+        names_requested: asyncio.Event,
+        event: CameraEvent,
+    ) -> Callable[[ObstructionRecovery | None], None]:
+        window = self._observe(event, archive, names_requested)
+
+        def recover(recovery: ObstructionRecovery | None) -> None:
+            window.recovery = recovery
+            window.revision += 1
+            self._schedule_deliveries(window)
+
+        return recover
+
+    def _learn_obstruction_name(
+        self, event: CameraEvent, archive: HikvisionArchive | None
+    ) -> None:
+        channel = event.channel_id
+        if event.channel_name is None or channel in self._names:
+            return
+        self._expire_windows(monotonic())
+        if any(
+            window.name is None
+            and window.stream_generation == self._stream_generation
+            and window.events[0].kind is EventKind.OBSTRUCTION
+            and window.events[0].occurred_at.astimezone(UTC)
+            <= event.occurred_at.astimezone(UTC)
+            for window in self._windows.get(channel, ())
+        ):
+            self._explicitly_named_channels.add(channel)
+            self._apply_name(channel, event.channel_name, archive)
+
+    def _retry_obstruction_live(self, event: CameraEvent) -> None:
+        if self._register_live is None and self._wait_for_live is None:
+            return
+        self._expire_windows(monotonic())
+        event_time = event.occurred_at.astimezone(UTC)
+        recent = self._windows.get(event.channel_id, ())
+        # A journal search can open an earlier episode after a stream warning.
+        window = max(
+            (
+                entry
+                for entry in reversed(recent)
+                if entry.events[0].kind is EventKind.OBSTRUCTION
+                and entry.stream_generation == self._stream_generation
+                and entry.events[0].occurred_at.astimezone(UTC) <= event_time
+            ),
+            key=lambda entry: entry.events[0].occurred_at.astimezone(UTC),
+            default=None,
+        )
+        if (
+            window is None
+            or window.live_url is not None
+            or (
+                window.name is not None
+                and event.channel_name is not None
+                and window.name.casefold() != event.channel_name.casefold()
+            )
+        ):
+            return
+        self._schedule_live_lookup(window)
+        if window.live_url is not None:
+            window.revision += 1
+            self._schedule_deliveries(window)
 
     def _schedule_collage(
         self, window: _Window, archive: HikvisionArchive | None
@@ -589,11 +676,32 @@ class HikvisionMonitor:
             self._archive_failed(event, result, len(timings))
             return
         window.collage = result
+        window.frame_times = result.times
         window.collage_timing = _CollageTiming(
             tuple(timings), started_at, monotonic(), retry_wait_seconds
         )
+        if event.kind is EventKind.OBSTRUCTION:
+            deadline = asyncio.get_running_loop().time() + _WINDOW_RETENTION_SECONDS
+            window.collage_expires_at = deadline
+            window.collage_expiry = asyncio.create_task(
+                self._expire_collage(window, deadline)
+            )
+            self._track(window.collage_expiry)
         window.revision += 1
         self._schedule_deliveries(window)
+
+    @staticmethod
+    async def _expire_collage(window: _Window, deadline: float) -> None:
+        await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
+        window.collage = None
+        window.collage_expiry = None
+
+    @staticmethod
+    def _can_upload_collage(window: _Window) -> bool:
+        return window.collage is not None and (
+            window.collage_expires_at is None
+            or asyncio.get_running_loop().time() < window.collage_expires_at
+        )
 
     @staticmethod
     def _log_slow_collage(
@@ -741,7 +849,9 @@ class HikvisionMonitor:
         if recipient.message_id is None:
             revision = (
                 window.revision
-                if len(window.events) == 1 and window.collage is None
+                if len(window.events) == 1
+                and window.frame_times is None
+                and window.recovery is None
                 else 0
             )
             text = format_camera_message(
@@ -753,6 +863,7 @@ class HikvisionMonitor:
             )
             if sent is None or sent.message_id <= 0:
                 recipient.finished = True
+                self._release_delivered_collage(window)
                 return
             recipient.message_id = sent.message_id
             recipient.revision = revision
@@ -770,23 +881,37 @@ class HikvisionMonitor:
                 self._log_slow_collage(
                     window, monotonic(), recipient.photo_edit_seconds
                 )
+        self._release_delivered_collage(window)
+
+    @staticmethod
+    def _release_delivered_collage(window: _Window) -> None:
+        if window.collage is not None and all(
+            recipient.finished
+            or recipient.photo_status
+            in (DeliveryStatus.CONFIRMED, DeliveryStatus.REJECTED)
+            for recipient in window.recipients.values()
+        ):
+            window.collage = None
+            if window.collage_expiry is not None:
+                window.collage_expiry.cancel()
+                window.collage_expiry = None
 
     async def _edit(
         self, window: _Window, chat_id: int, recipient: _Recipient, message_id: int
     ) -> None:
         context = _log_context(window.events[0])
         keyboard = window.viewer_keyboard
-        collage = window.collage
         caption = None
         if (
-            collage is not None
+            window.frame_times is not None
             and recipient.photo_status is not DeliveryStatus.REJECTED
         ):
             caption = format_camera_message(
                 window.camera_label,
                 window.events,
                 time_zone=self._time_zone,
-                frame_times=collage.times,
+                frame_times=window.frame_times,
+                recovery=window.recovery,
             )
             if camera_message_length(caption) > MessageLimit.CAPTION_LENGTH:
                 _LOGGER.warning(
@@ -799,12 +924,34 @@ class HikvisionMonitor:
                 ):
                     return
                 caption = None
-            elif await self._edit_photo(
-                chat_id, message_id, recipient, collage, caption, context, keyboard
+            elif recipient.photo_status is DeliveryStatus.CONFIRMED:
+                await self._edit_caption(
+                    chat_id, message_id, caption, context, keyboard
+                )
+                return
+            elif self._can_upload_collage(window) and await self._edit_photo(
+                chat_id, message_id, recipient, window, caption, context, keyboard
             ):
                 return
+            if (
+                caption is not None
+                and not self._can_upload_collage(window)
+                and recipient.photo_status is DeliveryStatus.UNCONFIRMED
+            ):
+                # The upload may have reached Telegram before its reply timed out.
+                result = await self._edit_caption(
+                    chat_id, message_id, caption, context, keyboard
+                )
+                if result.status is DeliveryStatus.CONFIRMED:
+                    recipient.photo_status = DeliveryStatus.CONFIRMED
+                if result.category != "rejected":
+                    return
+                caption = None
         text = format_camera_message(
-            window.camera_label, window.events, time_zone=self._time_zone
+            window.camera_label,
+            window.events,
+            time_zone=self._time_zone,
+            recovery=window.recovery,
         )
         if (
             text == recipient.last_text and keyboard == recipient.last_keyboard
@@ -825,6 +972,9 @@ class HikvisionMonitor:
         if result.status is DeliveryStatus.CONFIRMED:
             recipient.last_text = text
             recipient.last_keyboard = keyboard
+        elif result.status is DeliveryStatus.UNCONFIRMED:
+            # A newer revision may need to restore the last confirmed text.
+            recipient.last_text = None
         # The previous media request could have changed the original message to a photo.
         elif (
             result.category == "rejected"
@@ -842,16 +992,14 @@ class HikvisionMonitor:
         chat_id: int,
         message_id: int,
         recipient: _Recipient,
-        collage: ArchiveCollage,
+        window: _Window,
         caption: str,
         context: str,
         keyboard: InlineKeyboardMarkup | None,
     ) -> bool:
-        if recipient.photo_status is DeliveryStatus.CONFIRMED:
-            await self._edit_caption(chat_id, message_id, caption, context, keyboard)
-            return True
-
         async def attempt() -> None:
+            collage = window.collage
+            assert collage is not None  # Checked before each attempt by deliver().
             with recipient.measure_photo_request():
                 await self._bot.edit_message_media(
                     chat_id=chat_id,
@@ -866,18 +1014,22 @@ class HikvisionMonitor:
                     read_timeout=_TELEGRAM_RESPONSE_TIMEOUT_SECONDS,
                 )
 
-        result = await deliver(attempt, policy=_delivery_policy("photo edit", context))
+        result = await deliver(
+            attempt,
+            policy=_delivery_policy("photo edit", context),
+            can_attempt=lambda: self._can_upload_collage(window),
+        )
         if result.status is DeliveryStatus.CONFIRMED:
             recipient.photo_status = result.status
             return True
-        if result.status is DeliveryStatus.UNCONFIRMED:
+        if result.status is DeliveryStatus.UNCONFIRMED and result.attempts:
             recipient.photo_status = result.status
             return False
         if result.category == "rejected" and recipient.photo_status is None:
             recipient.photo_status = DeliveryStatus.REJECTED
         # A rate limit applies to other requests in this chat too. A future
         # revision can still attach the photo when the limit is lifted.
-        return result.category == "rate_limit"
+        return self._can_upload_collage(window) and result.category == "rate_limit"
 
     async def _edit_caption(
         self,

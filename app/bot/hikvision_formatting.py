@@ -4,19 +4,23 @@ Render recorder events as localized Telegram HTML.
 
 from collections import Counter
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from html import escape, unescape
 from zoneinfo import ZoneInfo
 
 from telegram.constants import MessageLimit
 
-from app.hikvision.hikvision_models import CameraEvent, EventKind
+from app.hikvision.hikvision_models import CameraEvent, EventKind, ObstructionRecovery
 from app.i18n.messages import translate
+from app.utils.duration import format_elapsed_duration
 
 _EVENT_KEYS = {
     EventKind.INTRUSION: "hikvision.intrusion",
     EventKind.LINE_CROSSING: "hikvision.line_crossing",
+    EventKind.OBSTRUCTION: "hikvision.obstruction",
 }
+_ONE_MINUTE = timedelta(minutes=1)
+_ONE_SECOND = timedelta(seconds=1)
 
 
 def format_camera_message(
@@ -25,6 +29,7 @@ def format_camera_message(
     *,
     time_zone: ZoneInfo,
     frame_times: Sequence[datetime] = (),
+    recovery: ObstructionRecovery | None = None,
 ) -> str:
     """
     Render a camera heading and the events in one notification window.
@@ -33,6 +38,7 @@ def format_camera_message(
     :param events: Events in the notification window.
     :param time_zone: Display time zone.
     :param frame_times: Times of the attached archive frames, in display order.
+    :param recovery: Confirmed recovery for an obstruction episode, if available.
     :return: Escaped Telegram HTML.
     """
     counts = Counter(
@@ -41,9 +47,26 @@ def format_camera_message(
     )
     lines = []
     for (second, kind), count in counts.items():
+        if kind is EventKind.OBSTRUCTION and recovery is not None:
+            second = recovery.started_at
         clock_time = second.astimezone(time_zone).strftime("%H:%M:%S")
         row = translate(_EVENT_KEYS[kind]).format(time=clock_time)
         lines.append(f"{row} ×{count}" if count > 1 else row)
+    if recovery is not None:
+        elapsed = recovery.stopped_at.astimezone(UTC) - recovery.started_at.astimezone(
+            UTC
+        )
+        minutes, remainder = divmod(elapsed, _ONE_MINUTE)
+        seconds = remainder // _ONE_SECOND
+        parts = [format_elapsed_duration(elapsed)] if minutes else []
+        if seconds or not parts:
+            parts.append(translate("hikvision.seconds").format(count=seconds))
+        lines.append(
+            translate("hikvision.obstruction_recovered").format(
+                time=recovery.stopped_at.astimezone(time_zone).strftime("%H:%M:%S"),
+                duration=" ".join(parts),
+            )
+        )
     if frame_times:
         lines.append(
             translate("hikvision.frames").format(

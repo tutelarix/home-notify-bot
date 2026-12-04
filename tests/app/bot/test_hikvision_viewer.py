@@ -16,6 +16,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Self
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -48,7 +49,13 @@ from app.hikvision.hikvision_client import (
     RecorderTransport,
 )
 from app.hikvision.hikvision_live import LiveCamera, LiveStatus
-from app.hikvision.hikvision_models import CameraEvent, EventKind
+from app.hikvision.hikvision_models import (
+    CameraEvent,
+    EventKind,
+    ObstructionBoundary,
+    ObstructionJournal,
+    ObstructionRecord,
+)
 from app.hikvision.hikvision_turn import CloudflareTurn, TurnCredentials
 from app.hikvision.hikvision_webrtc import HikvisionWebRTC, WebRTCSession
 from app.i18n.messages import translate
@@ -433,6 +440,268 @@ async def test_alert_keeps_collage_and_playable_recording_without_webrtc(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bot_app", [_recording_config], indirect=True)
+async def test_recording_link_for_journal_discovered_obstruction_keeps_recorder_offset(
+    bot_app: _BotApp,
+    agent: _Agent,
+    camera_events: asyncio.Queue[CameraEvent],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, calls, _ = bot_app
+    recorder_zone = ZoneInfo("Europe/Kyiv")
+    opening: datetime
+    discovered_at: datetime
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    elapsed = 0.0
+    mp4 = b"fixture-mp4"
+
+    async def sources(self: HikvisionClient) -> dict[int, CameraSource]:
+        return {2: CameraSource("fixture-camera", 1, "Entry")}
+
+    async def journal(
+        self: HikvisionClient, start: datetime, end: datetime, *, zone: tzinfo
+    ) -> ObstructionJournal:
+        assert zone == recorder_zone
+        return ObstructionJournal(
+            tuple(
+                ObstructionRecord(2, stamp.astimezone(UTC), boundary)
+                for stamp, boundary in (
+                    (opening, ObstructionBoundary.START),
+                    (opening + timedelta(seconds=4), ObstructionBoundary.STOP),
+                    (discovered_at, ObstructionBoundary.START),
+                    (discovered_at + timedelta(seconds=4), ObstructionBoundary.STOP),
+                )
+                if start <= stamp <= end
+            )
+        )
+
+    async def recording(
+        self: HikvisionArchive, opened_at: datetime, **kwargs: Any
+    ) -> ArchiveVideo | ArchiveFailure:
+        assert opened_at == discovered_at
+        if opened_at.utcoffset() != discovered_at.utcoffset():
+            return ArchiveFailure(
+                "prepare", "event offset disagrees with archive clock", retryable=False
+            )
+        return ArchiveVideo(mp4)
+
+    monkeypatch.setattr(HikvisionClient, "camera_sources", sources)
+    monkeypatch.setattr(HikvisionClient, "obstruction_journal", journal)
+    monkeypatch.setattr(HikvisionArchive, "recording", recording)
+    monkeypatch.setattr(
+        "app.bot.hikvision_recording.recording_end_at", lambda _: datetime.now(UTC)
+    )
+    await app.start()
+    try:
+        await _wait_for_origin(app.bot_data["hikvision_viewer"])
+        opening = datetime.now(recorder_zone).replace(microsecond=0) + timedelta(
+            seconds=1
+        )
+        discovered_at = opening + timedelta(seconds=9)
+        monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
+        camera_events.put_nowait(
+            CameraEvent(2, opening, EventKind.OBSTRUCTION, "Entry")
+        )
+        async with asyncio.timeout(3):
+            while len(calls) < 2:
+                await _SLEEP(0.005)
+        elapsed = 16
+        warning = translate("hikvision.obstruction").format(
+            time=discovered_at.astimezone(_BOT_CONFIG.time_zone).strftime("%H:%M:%S")
+        )
+        async with asyncio.timeout(3):
+            while True:
+                notice = next(
+                    (
+                        call
+                        for call in calls
+                        if "message_id" not in call and warning in call["text"]
+                    ),
+                    None,
+                )
+                if notice is not None:
+                    break
+                await _SLEEP(0.005)
+        (buttons,) = notice["reply_markup"]["inline_keyboard"]
+        (button,) = buttons
+        assert button["text"] == translate("hikvision.viewer.recording")
+        path = button["url"].removeprefix(_ORIGIN) + "/video.mp4"
+        async with httpx.AsyncClient(
+            base_url=agent.local_origin, trust_env=False
+        ) as client:
+            headers = agent.forwarded_headers(_VIEWERS[0])
+            async with asyncio.timeout(3):
+                while (
+                    response := await client.get(path, headers=headers)
+                ).status_code == 202:
+                    await _SLEEP(0.005)
+        assert response.status_code == 200
+        assert response.content == mp4
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bot_app", [partial(_recording_config, turn=_TURN_CONFIG)], indirect=True
+)
+@pytest.mark.parametrize("recover_before_photo", [False, True])
+async def test_obstruction_recovery_and_collage_preserve_both_viewer_links(
+    bot_app: _BotApp,
+    agent: _Agent,
+    camera_events: asyncio.Queue[CameraEvent],
+    monkeypatch: pytest.MonkeyPatch,
+    recover_before_photo: bool,
+) -> None:
+    app, calls, _ = bot_app
+    opening: datetime
+    started_at: datetime
+    stopped_at: datetime
+    frame_times: tuple[datetime, ...]
+    show_photo = asyncio.Event()
+    telegram = HTTPXRequest.do_request
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    elapsed = 0.0
+
+    async def sources(self: HikvisionClient) -> dict[int, CameraSource]:
+        return {3: CameraSource("fixture-camera", 1, "Hall")}
+
+    async def collage(
+        self: HikvisionArchive, occurred_at: datetime, **kwargs: Any
+    ) -> ArchiveCollage:
+        assert occurred_at == opening
+        await show_photo.wait()
+        return ArchiveCollage(b"fixture-jpeg", frame_times)
+
+    async def journal(
+        self: HikvisionClient, start: datetime, end: datetime, *, zone: tzinfo
+    ) -> ObstructionJournal:
+        return ObstructionJournal(
+            tuple(
+                ObstructionRecord(3, stamp, boundary)
+                for stamp, boundary in (
+                    (started_at, ObstructionBoundary.START),
+                    (stopped_at, ObstructionBoundary.STOP),
+                )
+                if start <= stamp <= end
+            )
+        )
+
+    async def request(
+        self: HTTPXRequest,
+        url: str,
+        method: str,
+        request_data: Any = None,
+        **kwargs: Any,
+    ) -> tuple[int, bytes]:
+        operation = url.rsplit("/", 1)[-1]
+        if operation not in {"editMessageMedia", "editMessageCaption"}:
+            return await telegram(self, url, method, request_data, **kwargs)
+        params = request_data.parameters
+        calls.append({**params, "operation": operation})
+        result = {
+            "message_id": params["message_id"],
+            "date": 1,
+            "chat": {"id": int(params["chat_id"]), "type": "private"},
+        }
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    async def wait_for_calls(count: int) -> None:
+        async with asyncio.timeout(3):
+            while len(calls) < count:
+                await _SLEEP(0.005)
+        assert len(calls) == count
+
+    def local_time(stamp: datetime) -> str:
+        return stamp.astimezone(_BOT_CONFIG.time_zone).strftime("%H:%M:%S")
+
+    monkeypatch.setattr(asyncio, "sleep", _SLEEP)
+    monkeypatch.setattr(HikvisionClient, "camera_sources", sources)
+    monkeypatch.setattr(HikvisionClient, "obstruction_journal", journal)
+    monkeypatch.setattr(HikvisionArchive, "collage", collage)
+    monkeypatch.setattr("app.bot.hikvision_monitor.which", lambda _: _FFMPEG)
+    monkeypatch.setattr(
+        "app.hikvision.hikvision_webrtc.which", lambda _: "fictional-go2rtc"
+    )
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+    await app.start()
+    try:
+        viewer = app.bot_data["hikvision_viewer"]
+        await _wait_for_origin(viewer)
+        opening = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=1)
+        started_at = opening - timedelta(seconds=3)
+        stopped_at = opening + timedelta(seconds=12)
+        frame_times = tuple(
+            opening + timedelta(seconds=offset) for offset in (-1, 1, 6)
+        )
+        event = CameraEvent(3, opening, EventKind.OBSTRUCTION, "Hall")
+        heading = translate("hikvision.heading").format(camera=event.channel_name)
+        warning = translate("hikvision.obstruction").format(time=local_time(opening))
+        recovery = translate("hikvision.obstruction_recovered").format(
+            time=local_time(stopped_at),
+            duration=translate("hikvision.seconds").format(count=15),
+        )
+        frames = translate("hikvision.frames").format(
+            times=" · ".join(local_time(stamp) for stamp in frame_times)
+        )
+        opening_text = f"{heading}\n{warning}"
+        confirmed_warning = translate("hikvision.obstruction").format(
+            time=local_time(started_at)
+        )
+        confirmed_text = f"{heading}\n{confirmed_warning}\n{recovery}"
+        async with asyncio.timeout(3):
+            assert await viewer.wait_for_live(event) is not None
+        monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
+        camera_events.put_nowait(event)
+        await wait_for_calls(2)
+        original_ids = {call["chat_id"]: index for index, call in enumerate(calls, 1)}
+        assert set(original_ids) == {123, 456}
+        (buttons,) = calls[0]["reply_markup"]["inline_keyboard"]
+        assert [button["text"] for button in buttons] == [
+            translate("hikvision.viewer.recording"),
+            translate("hikvision.viewer.live"),
+        ]
+        assert buttons[0]["url"].startswith(_ORIGIN + "/event/")
+        assert buttons[1]["url"].startswith(_ORIGIN + "/live/")
+        assert all(call["text"] == opening_text for call in calls)
+
+        if recover_before_photo:
+            elapsed = 14
+            await wait_for_calls(4)
+            assert all(call["text"] == confirmed_text for call in calls[2:4])
+            show_photo.set()
+        else:
+            show_photo.set()
+            await wait_for_calls(4)
+            assert all(
+                call["media"]["caption"] == f"{opening_text}\n{frames}"
+                for call in calls[2:4]
+            )
+            elapsed = 14
+        await wait_for_calls(6)
+
+        assert all(
+            call["reply_markup"]["inline_keyboard"] == [buttons] for call in calls
+        )
+        for edits in (calls[2:4], calls[4:6]):
+            assert {
+                call["chat_id"]: call["message_id"] for call in edits
+            } == original_ids
+        final_caption = f"{confirmed_text}\n{frames}"
+        for call in calls[4:]:
+            if recover_before_photo:
+                assert call["operation"] == "editMessageMedia"
+                assert call["media"]["caption"] == final_caption
+            else:
+                assert call["operation"] == "editMessageCaption"
+                assert call["caption"] == final_caption
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bot_app", [_LIVE_BOT_CONFIG], indirect=True)
 @pytest.mark.parametrize("update", ["second-event", "same-label"])
 async def test_alert_can_add_live_button_after_the_catalog_is_ready(
@@ -505,6 +774,114 @@ async def test_alert_can_add_live_button_after_the_catalog_is_ready(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bot_app", [_LIVE_BOT_CONFIG], indirect=True)
+async def test_obstruction_repeat_updates_newer_alert_when_older_opened_later(
+    bot_app: _BotApp,
+    camera_events: asyncio.Queue[CameraEvent],
+    agent: _Agent,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, calls, _ = bot_app
+    catalog_ready = False
+    near_signal_read = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    elapsed = 0
+    opening = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=1)
+
+    def at(seconds: int) -> datetime:
+        return opening + timedelta(seconds=seconds)
+
+    def active(seconds: int) -> CameraEvent:
+        return CameraEvent(2, at(seconds), EventKind.OBSTRUCTION, "Entry")
+
+    rows = [
+        ObstructionRecord(2, at(0), ObstructionBoundary.START),
+        ObstructionRecord(2, at(7), ObstructionBoundary.STOP),
+    ]
+
+    async def journal(
+        self: HikvisionClient, start: datetime, end: datetime, *, zone: tzinfo
+    ) -> ObstructionJournal:
+        if end >= at(11):
+            near_signal_read.set()
+        return ObstructionJournal(
+            tuple(
+                row
+                for row in rows
+                if row.occurred_at and start <= row.occurred_at <= end
+            )
+        )
+
+    async def start(self: HikvisionWebRTC) -> None:
+        pass
+
+    def camera_for(self: HikvisionWebRTC, event: CameraEvent) -> LiveCamera | None:
+        if catalog_ready:
+            return LiveCamera(2, CameraSource("fixture-camera", 1, "Entry"))
+        return None
+
+    async def wait_for_camera(
+        self: HikvisionWebRTC, event: CameraEvent
+    ) -> LiveCamera | None:
+        return camera_for(self, event)
+
+    async def wait_calls(count: int) -> None:
+        async with asyncio.timeout(3):
+            while len(calls) < count:
+                await _SLEEP(0.005)
+        assert len(calls) == count
+
+    monkeypatch.setattr(asyncio, "sleep", _SLEEP)
+    monkeypatch.setattr(HikvisionClient, "obstruction_journal", journal)
+    monkeypatch.setattr(HikvisionWebRTC, "start", start)
+    monkeypatch.setattr(HikvisionWebRTC, "camera_for", camera_for)
+    monkeypatch.setattr(HikvisionWebRTC, "wait_for_camera", wait_for_camera)
+    await app.start()
+    try:
+        await _wait_for_origin(app.bot_data["hikvision_viewer"])
+        monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
+        camera_events.put_nowait(active(0))
+        await wait_calls(2)
+        elapsed = 8
+        await wait_calls(4)
+
+        elapsed = 11
+        camera_events.put_nowait(active(11))
+        async with asyncio.timeout(3):
+            await near_signal_read.wait()
+        elapsed = 13
+        camera_events.put_nowait(active(13))
+        await wait_calls(6)
+        current_ids = {
+            call["chat_id"]: index for index, call in enumerate(calls[4:6], 5)
+        }
+
+        rows.extend(
+            (
+                ObstructionRecord(2, at(10), ObstructionBoundary.START),
+                ObstructionRecord(2, at(12), ObstructionBoundary.STOP),
+            )
+        )
+        elapsed = 17
+        await wait_calls(10)
+        assert all("reply_markup" not in call for call in calls)
+
+        catalog_ready = True
+        camera_events.put_nowait(active(17))
+        await wait_calls(12)
+        assert {
+            call["chat_id"]: call["message_id"] for call in calls[10:]
+        } == current_ids
+        for call in calls[10:]:
+            [[button]] = call["reply_markup"]["inline_keyboard"]
+            assert button["text"] == translate("hikvision.viewer.live")
+            assert button["url"].startswith(_ORIGIN + "/live/")
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_app", [_LIVE_BOT_CONFIG], indirect=True)
 @pytest.mark.parametrize(
     ("event_name", "source_name", "interrupted", "has_live"),
     (
@@ -542,7 +919,10 @@ async def test_catalog_completion_uses_only_confirmed_camera_for_opening_event(
     wait_for_camera = HikvisionWebRTC.wait_for_camera
 
     async def watch(
-        self: HikvisionClient, *, on_failure: Callable[[HikvisionError], None]
+        self: HikvisionClient,
+        *,
+        on_failure: Callable[[HikvisionError], None],
+        include_obstructions: bool = False,
     ) -> AsyncGenerator[CameraEvent]:
         fail_stream.set_result(on_failure)
         while True:
@@ -617,6 +997,7 @@ async def test_catalog_completion_uses_only_confirmed_camera_for_opening_event(
         "confirmed-on-named-event",
         "confirmed-while-pending",
         "confirmed-from-cache",
+        "confirmed-obstruction",
         "failed",
         "failed-while-pending",
         "different-camera",
@@ -641,6 +1022,7 @@ async def test_catalog_retry_updates_existing_alert_and_preserves_archive(
     recording_checked = asyncio.Event()
     release_name = asyncio.Event()
     confirmed_from_cache = catalog_result == "confirmed-from-cache"
+    obstruction = catalog_result == "confirmed-obstruction"
     second_while_pending = confirmed_from_cache or catalog_result.endswith(
         "-while-pending"
     )
@@ -706,6 +1088,20 @@ async def test_catalog_retry_updates_existing_alert_and_preserves_archive(
         await release_collage.wait()
         return ArchiveCollage(b"fixture-jpeg", (occurred_at,))
 
+    async def journal(
+        self: HikvisionClient, start: datetime, end: datetime, *, zone: tzinfo
+    ) -> ObstructionJournal:
+        return ObstructionJournal(
+            tuple(
+                ObstructionRecord(3, stamp, boundary)
+                for stamp, boundary in (
+                    (opening, ObstructionBoundary.START),
+                    (stopped_at, ObstructionBoundary.STOP),
+                )
+                if start <= stamp <= end
+            )
+        )
+
     async def request(
         self: HTTPXRequest,
         url: str,
@@ -744,12 +1140,26 @@ async def test_catalog_retry_updates_existing_alert_and_preserves_archive(
     monkeypatch.setattr("app.bot.hikvision_monitor.which", lambda _: _FFMPEG)
     monkeypatch.setattr(HikvisionArchive, "collage", collage)
     monkeypatch.setattr(HTTPXRequest, "do_request", request)
+    if obstruction:
+        monkeypatch.setattr(asyncio, "sleep", _SLEEP)
+        monkeypatch.setattr(HikvisionClient, "obstruction_journal", journal)
     await app.start()
     try:
         await _wait_for_origin(app.bot_data["hikvision_viewer"])
         opening = datetime.now(UTC) + timedelta(seconds=1)
+        stopped_at = opening + timedelta(seconds=1)
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        elapsed = 0.0
+        if obstruction:
+            monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
         camera_events.put_nowait(
-            CameraEvent(3, opening, EventKind.INTRUSION, event_name)
+            CameraEvent(
+                3,
+                opening,
+                EventKind.OBSTRUCTION if obstruction else EventKind.INTRUSION,
+                event_name,
+            )
         )
         await asyncio.wait_for(first_lookup.wait(), timeout=3)
         await wait_calls(2)
@@ -769,10 +1179,12 @@ async def test_catalog_retry_updates_existing_alert_and_preserves_archive(
             CameraEvent(
                 3,
                 second,
-                EventKind.LINE_CROSSING,
+                EventKind.OBSTRUCTION if obstruction else EventKind.LINE_CROSSING,
                 "Hall" if name_from_event else event_name,
             )
         )
+        if obstruction:
+            elapsed = 3
         await wait_calls(4)
         if second_while_pending:
             assert not retry_started.is_set()
@@ -790,7 +1202,11 @@ async def test_catalog_retry_updates_existing_alert_and_preserves_archive(
 
         release_retry.set()
         await asyncio.wait_for(retry_finished.wait(), timeout=3)
-        if catalog_result in ("confirmed", "confirmed-on-named-event"):
+        if catalog_result in (
+            "confirmed",
+            "confirmed-on-named-event",
+            "confirmed-obstruction",
+        ):
             await wait_calls(6)
             assert {call["chat_id"]: call["text"] for call in calls[4:6]} == {
                 call["chat_id"]: call["text"] for call in calls[2:4]
@@ -800,6 +1216,14 @@ async def test_catalog_retry_updates_existing_alert_and_preserves_archive(
             assert live_button["url"].startswith(_ORIGIN + "/live/")
             expected_buttons = [recording_button, live_button]
             assert all(buttons(call) == expected_buttons for call in calls[4:6])
+            if obstruction:
+                recovery = translate("hikvision.obstruction_recovered").format(
+                    time=stopped_at.astimezone(_BOT_CONFIG.time_zone).strftime(
+                        "%H:%M:%S"
+                    ),
+                    duration=translate("hikvision.seconds").format(count=1),
+                )
+                assert all(call["text"].endswith(recovery) for call in calls[4:6])
         else:
             expected_buttons = [recording_button]
             third = opening + timedelta(seconds=4)

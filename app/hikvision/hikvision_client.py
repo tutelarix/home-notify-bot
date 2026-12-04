@@ -12,22 +12,38 @@ from collections.abc import (
     Generator,
 )
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta, tzinfo
 from email.message import Message
 from functools import partial
-from xml.etree.ElementTree import Element
+from hashlib import sha256
+from uuid import UUID, uuid4
+from xml.etree.ElementTree import (
+    Element,
+    ParseError,
+    SubElement,
+    canonicalize,
+    tostring,
+)
 
 import httpx
 
 from app.hikvision.hikvision_models import (
     CameraEvent,
+    ObstructionJournal,
+    ObstructionJournalCursor,
     decode_camera_name,
     decode_channel_id,
     decode_event,
+    decode_obstruction_record,
+    decode_recorder_text,
     decode_xml,
 )
 
 _EVENT_PATH = "/ISAPI/Event/notification/alertStream"
+_ALARM_JOURNAL_PATH = "/ISAPI/ContentMgmt/logSearch"
+_ALARM_JOURNAL_PAGE_SIZE = 50
+_ALARM_JOURNAL_PAGES_PER_READ = 4
 _CHANNELS_PATH = "/ISAPI/ContentMgmt/InputProxy/channels"
 _CHANNEL_STATUS_PATH = f"{_CHANNELS_PATH}/status"
 _ONLINE_VALUES = {"true": True, "1": True, "false": False, "0": False}
@@ -312,6 +328,71 @@ def _check_response(response: httpx.Response) -> None:
         )
 
 
+def _alarm_search_request(search: ObstructionJournalCursor) -> bytes:
+    root = Element("CMSearchDescription")
+    SubElement(root, "searchID").text = search.search_id
+    span = SubElement(SubElement(root, "timeSpanList"), "timeSpan")
+    end = search.end
+    if end.microsecond:
+        end = end.replace(microsecond=0) + timedelta(seconds=1)
+    SubElement(span, "startTime").text = search.start.astimezone(search.zone).isoformat(
+        timespec="seconds"
+    )
+    SubElement(span, "endTime").text = end.astimezone(search.zone).isoformat(
+        timespec="seconds"
+    )
+    SubElement(root, "maxResults").text = str(_ALARM_JOURNAL_PAGE_SIZE)
+    SubElement(root, "searchResultPostion").text = str(search.position)
+    SubElement(root, "metaId").text = "log.hikvision.com/Alarm"
+    return tostring(root)
+
+
+def _alarm_page_items(
+    page: Element, cursor: ObstructionJournalCursor
+) -> tuple[list[Element], bool]:
+    try:
+        status = decode_recorder_text(page, "responseStatusStrg")
+        success = decode_recorder_text(page, "responseStatus")
+        reported_count = decode_recorder_text(page, "numOfMatches")
+        echoed_id = decode_recorder_text(page, "searchID")
+        match_lists = page.findall("matchList")
+        if len(match_lists) > 1:
+            raise ValueError("Multiple alarm result lists.")
+        items = list(match_lists[0]) if match_lists else []
+        if any(item.tag != "searchMatchItem" for item in items):
+            raise ValueError("Invalid alarm result item.")
+        if echoed_id is not None and UUID(echoed_id) != UUID(cursor.search_id):
+            raise ValueError("Mismatched search ID.")
+        if reported_count is not None and int(reported_count) != len(items):
+            raise ValueError("Mismatched match count.")
+    except ValueError:
+        raise HikvisionError("Inconsistent recorder alarm journal page.") from None
+    if (
+        status == "NO MATCHES"
+        and cursor.position == 0
+        and not items
+        and success in {"true", "false"}
+    ):
+        return [], False
+    if (
+        success != "true"
+        or status not in {"OK", "MORE"}
+        or not items
+        or len(items) > _ALARM_JOURNAL_PAGE_SIZE
+    ):
+        raise HikvisionError("Invalid recorder alarm journal page.")
+    return items, status == "MORE"
+
+
+def _alarm_row_digests(items: list[Element]) -> set[bytes]:
+    digests = set()
+    for item in items:
+        item.tail = None
+        row = canonicalize(tostring(item, encoding="unicode"), strip_text=True)
+        digests.add(sha256(row.encode()).digest())
+    return digests
+
+
 @dataclass(frozen=True, slots=True)
 class CameraSource:
     """
@@ -372,6 +453,7 @@ class HikvisionClient:
 
     def __init__(self, http: httpx.AsyncClient) -> None:
         self._http = http
+        self._journal_owner = object()
 
     async def camera_names(self) -> dict[int, str]:
         """
@@ -434,7 +516,7 @@ class HikvisionClient:
             if number is None or number in names:
                 raise HikvisionError("Invalid recorder channel ID in channel list.")
             names[number] = decode_camera_name(channel.findtext("name", ""))
-        status_root = await self._read_channel_xml(
+        status_root = await self._read_xml(
             _CHANNEL_STATUS_PATH, "InputProxyChannelStatusList", "channel status list"
         )
         statuses: dict[int | None, bool | None] = {}
@@ -468,14 +550,21 @@ class HikvisionClient:
         return availability
 
     async def _channels(self) -> Element:
-        return await self._read_channel_xml(
+        return await self._read_xml(
             _CHANNELS_PATH, "InputProxyChannelList", "channel list"
         )
 
-    async def _read_channel_xml(self, path: str, root_tag: str, label: str) -> Element:
+    async def _read_xml(
+        self, path: str, root_tag: str, label: str, *, body: bytes | None = None
+    ) -> Element:
         try:
             async with asyncio.timeout(_REQUEST_TIMEOUT_SECONDS):
-                async with self._http.stream("GET", path) as response:
+                async with self._http.stream(
+                    "GET" if body is None else "POST",
+                    path,
+                    content=body,
+                    headers={"Content-Type": "application/xml"} if body else None,
+                ) as response:
                     _check_response(response)
                     data = bytearray()
                     async for chunk in response.aiter_bytes(_STREAM_CHUNK_BYTES):
@@ -491,10 +580,91 @@ class HikvisionClient:
             raise HikvisionError(f"Invalid recorder {label}.")
         return root
 
-    async def read_events(self) -> AsyncGenerator[CameraEvent]:
+    async def obstruction_journal(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        zone: tzinfo,
+        previous: ObstructionJournal | None = None,
+    ) -> ObstructionJournal:
+        """
+        Read a bounded batch of obstruction records from the recorder journal.
+
+        :param start: Aware lower bound of the recorder search, inclusive.
+        :param end: Aware upper bound of the recorder search, inclusive.
+        :param zone: Recorder zone used in the request and for local journal records.
+        :param previous: Incomplete result from this client with the same search bounds.
+        :return: Accumulated records and a cursor if more pages must be read.
+        :raises ValueError: If the requested interval or continuation is invalid.
+        :raises HikvisionError: If the recorder journal is unavailable or unusable.
+        """
+        if start.utcoffset() is None or end.utcoffset() is None:
+            raise ValueError("Recorder alarm search requires aware times.")
+        start, end = start.astimezone(UTC), end.astimezone(UTC)
+        if start > end:
+            raise ValueError("Recorder alarm search interval is reversed.")
+        if previous is None:
+            cursor = ObstructionJournalCursor(
+                str(uuid4()), 0, start, end, zone, self._journal_owner
+            )
+            records = []
+        else:
+            continuation = previous.next_cursor
+            if (
+                continuation is None
+                or continuation.owner is not self._journal_owner
+                or (continuation.start, continuation.end, continuation.zone)
+                != (start, end, zone)
+            ):
+                raise ValueError("Recorder alarm search continuation does not match.")
+            cursor = continuation
+            records = list(previous.records)
+
+        seen_rows = set(cursor.row_digests)
+        for _ in range(_ALARM_JOURNAL_PAGES_PER_READ):
+            page = await self._read_xml(
+                _ALARM_JOURNAL_PATH,
+                "CMSearchResult",
+                "alarm journal",
+                body=_alarm_search_request(cursor),
+            )
+            items, more = _alarm_page_items(page, cursor)
+            try:
+                rows = _alarm_row_digests(items)
+            except ParseError, RecursionError:
+                raise HikvisionError("Invalid recorder alarm journal page.") from None
+            if not seen_rows.isdisjoint(rows):
+                raise HikvisionError(
+                    "Repeated records across recorder alarm journal pages."
+                )
+            seen_rows.update(rows)
+            try:
+                for item in items:
+                    descriptors = item.findall("logDescriptor")
+                    if len(descriptors) != 1:
+                        raise ValueError("Missing or ambiguous alarm descriptor.")
+                    record = decode_obstruction_record(descriptors[0], zone)
+                    if record is not None and (
+                        record.occurred_at is None or start <= record.occurred_at <= end
+                    ):
+                        records.append(record)
+            except ValueError:
+                raise HikvisionError("Invalid recorder alarm journal record.") from None
+            if not more:
+                return ObstructionJournal(tuple(records))
+            cursor = replace(cursor, position=cursor.position + len(items))
+        return ObstructionJournal(
+            tuple(records), replace(cursor, row_digests=frozenset(seen_rows))
+        )
+
+    async def read_events(
+        self, *, include_obstructions: bool = False
+    ) -> AsyncGenerator[CameraEvent]:
         """
         Read events from one connection, closing it on exit or cancellation.
 
+        :param include_obstructions: Deliver active camera obstruction events as well.
         :yields: Decoded active events in recorder stream order.
         :raises HikvisionError: If the connection or stream framing fails.
         """
@@ -508,7 +678,10 @@ class HikvisionClient:
                 _check_response(response)
                 parts = _Parts(response.aiter_bytes())
                 async for data in parts.xml_parts(*_boundary(response)):
-                    if (event := decode_event(data)) is not None:
+                    event = decode_event(
+                        data, include_obstructions=include_obstructions
+                    )
+                    if event is not None:
                         yield event
         except NotImplementedError, RecorderAuthenticationError:
             raise HikvisionError(
@@ -524,18 +697,22 @@ class HikvisionClient:
         *,
         on_failure: Callable[[HikvisionError], None],
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        include_obstructions: bool = False,
     ) -> AsyncGenerator[CameraEvent]:
         """
         Reopen the event stream with a bounded wait after disconnects.
 
         :param on_failure: Report sanitized recorder failures.
         :param sleep: Cancellable delay implementation.
+        :param include_obstructions: Deliver active camera obstruction events as well.
         :yields: Active events until the caller stops reading.
         """
         delay = _INITIAL_RECONNECT_DELAY_SECONDS
         while True:
             try:
-                async with aclosing(self.read_events()) as events:
+                async with aclosing(
+                    self.read_events(include_obstructions=include_obstructions)
+                ) as events:
                     async for event in events:
                         delay = _INITIAL_RECONNECT_DELAY_SECONDS
                         yield event

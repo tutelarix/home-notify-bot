@@ -86,13 +86,17 @@ def _transport_failure(error: NetworkError | TimeoutError) -> tuple[str, bool]:
 
 
 async def deliver(
-    send: Callable[[], Awaitable[object]], *, policy: DeliveryPolicy = _STANDARD_POLICY
+    send: Callable[[], Awaitable[object]],
+    *,
+    policy: DeliveryPolicy = _STANDARD_POLICY,
+    can_attempt: Callable[[], bool] | None = None,
 ) -> DeliveryResult:
     """
     Attempt one logical message within a finite delivery budget.
 
     :param send: Factory that performs a fresh send request on every invocation.
     :param policy: Attempt budget and rules for retrying unconfirmed requests.
+    :param can_attempt: Optional guard for starting each request.
     :return: API confirmation or a conservative failure result.
     :raises asyncio.CancelledError: If the caller cancels delivery.
     """
@@ -108,6 +112,8 @@ async def deliver(
             for attempt in range(MAX_DELIVERY_ATTEMPTS):
                 if loop.time() >= deadline:
                     category = "deadline"
+                    break
+                if can_attempt is not None and not can_attempt():
                     break
                 attempts += 1
                 attempt_started = loop.time()

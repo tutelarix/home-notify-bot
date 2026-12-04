@@ -5,8 +5,34 @@ from zoneinfo import ZoneInfo
 from telegram.constants import MessageLimit
 
 from app.bot.hikvision_formatting import format_camera_message
-from app.hikvision.hikvision_models import CameraEvent, EventKind
+from app.hikvision.hikvision_models import CameraEvent, EventKind, ObstructionRecovery
 from app.i18n.messages import translate
+
+
+def test_obstruction_caption_keeps_recovery_before_frame_times() -> None:
+    start = datetime(2026, 11, 22, 17, 50, 22, tzinfo=UTC)
+    stop = start + timedelta(seconds=66)
+    text = format_camera_message(
+        "Workshop",
+        [CameraEvent(2, start, EventKind.OBSTRUCTION)],
+        time_zone=ZoneInfo("UTC"),
+        frame_times=(start, start + timedelta(seconds=1)),
+        recovery=ObstructionRecovery(start, stop),
+    )
+    duration = " ".join(
+        (
+            translate("schedule.minutes").format(count=1),
+            translate("hikvision.seconds").format(count=6),
+        )
+    )
+    assert text.splitlines() == [
+        translate("hikvision.heading").format(camera="Workshop"),
+        translate("hikvision.obstruction").format(time="17:50:22"),
+        translate("hikvision.obstruction_recovered").format(
+            time="17:51:28", duration=duration
+        ),
+        translate("hikvision.frames").format(times="17:50:22 · 17:50:23"),
+    ]
 
 
 def test_dense_window_fits_photo_caption_with_counts_and_escaped_name() -> None:
@@ -20,7 +46,7 @@ def test_dense_window_fits_photo_caption_with_counts_and_escaped_name() -> None:
     events = [
         CameraEvent(3, instant, kind)
         for instant in instants
-        for kind in EventKind
+        for kind in (EventKind.INTRUSION, EventKind.LINE_CROSSING)
         for _ in range(151)
     ]
     text = format_camera_message(

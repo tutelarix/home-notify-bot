@@ -531,8 +531,8 @@ history, so yesterday becomes unavailable. A read crossing midnight is discarded
 
 ## Hikvision recorder alerts
 
-Hikvision sends active zone intrusion and line crossing events from the local
-recorder. The first event starts a 10-second window for that camera and sends a
+For zone intrusion and line crossing events from the local Hikvision recorder,
+the first event starts a 10-second window for that camera and sends a
 text alert to each configured recipient. An event before the end of the window
 updates the same message. An event at or after the end starts a new message.
 The bot remembers each window for five minutes after first receiving its opening
@@ -547,6 +547,18 @@ bot updates the new alert when the name becomes available and keeps the names
 on earlier alerts.
 The caption groups repeats of the same event type in the same second using
 `×N` and fits the Telegram photo caption limit of 1024 characters.
+
+When the recorder detects an obstructed view, the bot sends an opening alert
+using the signal time. Once the camera has no unresolved obstruction, an active
+signal timestamped more than five seconds after the latest confirmed recovery
+opens a new alert even if the journal is unavailable. Within five seconds,
+the journal must identify a separate episode before the bot sends a new alert.
+Repeated active signals for an unresolved obstruction share the same check.
+When the journal confirms recovery, the bot uses its start and stop times and
+shows the elapsed duration in the original message or photo caption. Attached
+frames retain their own times. If the journal cannot confirm recovery, the
+opening alert stays in place. See the
+[obstruction message examples](message-templates.md#camera-obstruction).
 
 The archive collage requires channel D3, archive track 301, and a recorder
 camera name matching `Hall` regardless of letter case. With FFmpeg available,
@@ -655,6 +667,116 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
 
 ### Known Hikvision limitations
 
+- **Manual recorder clock rollback.** If the recorder's clock is moved backward
+  while the bot is running, the bot can miss obstruction alerts in the repeated
+  interval. New events normally resume once the recorder time has passed the
+  latest event time the bot remembers. Restart the bot after changing the clock
+  to reset its search boundary immediately. The journal records inspected on
+  the recorder had no per-record identifier to distinguish old and new entries
+  with the same timestamp, even after a restart. Automatic handling is deferred
+  because manual clock changes are rare. See
+  [obstruction tracking](../app/bot/hikvision_obstruction.py).
+- **Obstruction entries published after the journal check ends.** Repeated
+  active signals share one journal check per camera. If the recorder adds a new
+  obstruction start only after the check has ended and sends no further active
+  signal, the bot may miss the new episode. This trade-off was accepted so the
+  bot can stop checking once the known episodes are resolved.
+  See [obstruction tracking](../app/bot/hikvision_obstruction.py).
+- **Shared obstruction journal reader.** A slow journal request for one camera
+  can delay the recovery edit for another camera. Initial alerts are independent
+  of journal reads. A burst of active signals can trigger intermediate reads
+  before the final check. Keeping those reads can reveal a new episode sooner,
+  while a shared reader limits concurrent recorder requests. See
+  [obstruction tracking](../app/bot/hikvision_obstruction.py).
+- **Continuous series of distinct obstruction episodes.** If the same camera
+  keeps reporting separate obstructions without a five-second gap between
+  active signals, the bot can retain and recheck an increasingly long history,
+  even when the journal confirms every recovery. This can slow later recovery
+  edits. After the check settles, the next active signal advances the search
+  and releases old alerts outside it. An earlier cutoff is deferred by agreement
+  because it would limit how far back the bot can correct a reported recovery.
+  See [obstruction lookup and retention](../app/bot/hikvision_obstruction.py#L163).
+- **Late obstruction signals.** The five-second limit prioritizes prompt
+  warnings during a journal outage. A delayed repeat timestamped beyond that
+  limit can open a warning that stays unresolved. A signal within the limit
+  needs journal confirmation of a separate episode, which can delay the alert
+  during an outage. Late signals and starts outside the next journal search
+  can also prevent the bot from confirming the right episode. See
+  [obstruction tracking](../app/bot/hikvision_obstruction.py).
+- **First obstruction signal timestamped after the recorded stop.** If the
+  first active signal for a channel after bot startup is a repeat with an event
+  time later than that episode's recorded stop, the bot can send a warning that
+  stays open and keep reading the journal. This was reproduced offline.
+  Automatically attaching the earlier stop is deferred by agreement because a
+  signal with this timing could belong to a new obstruction. See
+  [initial alert matching](../app/bot/hikvision_obstruction.py#L432).
+- **Intermediate episode revealed by a journal correction.** If the journal
+  first reports one interval and later reveals several shorter episodes inside
+  it, moving the original alert to a later episode can leave an intermediate
+  episode without a separate alert. This was reproduced offline. Replaying
+  earlier episodes in this case is deferred by agreement until the bot can
+  distinguish them from unrelated historical records. See
+  [journal reconciliation](../app/bot/hikvision_obstruction.py).
+- **Obstruction boundaries with the same timestamp.** A stop and a new start
+  with the same recorder timestamp on one camera may leave the first alert open
+  and suppress the second. This limitation was accepted because the journal
+  does not establish the order of the two boundaries. See
+  [obstruction matching](../app/hikvision/hikvision_models.py).
+- **Two fractional obstruction starts after a whole-second signal.** If the
+  first journal response contains two starts within the signal's second and
+  the first stop is missing, the bot can leave the original alert open and omit
+  a separate alert for the second start. The signal alone cannot identify which
+  start belongs to it. This combination was reproduced with simulated records
+  and has not been observed on the tested recorder. Handling it is deferred.
+  See [obstruction tracking](../app/bot/hikvision_obstruction.py).
+- **Two complete obstruction episodes start in the same second.** If the first
+  active signal has whole-second precision and the first journal response
+  already contains two distinct start and stop pairs with both starts in that
+  second, the bot can leave the original alert open and miss the second alert.
+  This was reproduced with simulated records and deferred by agreement because
+  it requires two separate obstructions within one second. See
+  [obstruction tracking](../app/bot/hikvision_obstruction.py).
+- **Missing obstruction stop.** If the recorder permanently omits a stop, the
+  warning can stay open. Repeated searches start at the same old boundary and
+  cover a growing range. This limitation was accepted to keep looking for recorder
+  confirmation without adding an expiry rule for open warnings. See
+  [obstruction tracking](../app/bot/hikvision_obstruction.py).
+- **Obstruction stop omitted from a later search.** If one journal response
+  includes two stops for one start and the next response temporarily omits the
+  earlier stop, the bot can report recovery at the later time. This was
+  reproduced with simulated journal responses. Retaining disputed stops across
+  searches is deferred by agreement. See
+  [obstruction tracking](../app/bot/hikvision_obstruction.py).
+- **Unmatched stop disappears after a new warning.** A journal response can
+  show the previous episode's stop by itself, at the same time as an earlier
+  active signal or in a search that ends before the new signal. If the next
+  response omits that stop and the new episode's start, the bot can attach the
+  previous start to the new warning and report a wrong duration. Retaining
+  unmatched boundaries across these overlapping searches is deferred by
+  agreement. See [journal reconciliation](../app/bot/hikvision_obstruction.py).
+- **Obstruction records in the repeated autumn hour.** When a journal timestamp
+  can represent either occurrence of a local time, the bot can miss a separate
+  episode between those two possible moments. If an ambiguous start appears
+  after a recovery was reported and both possible times fall inside the reported
+  interval, the earlier message may retain an incorrect recovery time and
+  duration. Separate episodes after both possible times can still be confirmed.
+  Checking both timestamp interpretations and revising previously reported
+  recoveries in this case are deferred by agreement. See
+  [obstruction matching](../app/hikvision/hikvision_models.py) and
+  [obstruction tracking](../app/bot/hikvision_obstruction.py).
+- **Obstruction journal format variants.** Repeated journal records can pass
+  the duplicate check if the recorder changes the order of fields within a
+  record or rewrites literal `Z` timestamps with an equivalent explicit offset.
+  The client can then treat an incomplete search as complete. A damaged alarm
+  `metaId` prefix can also hide a start from the matcher, and an explicit `.000`
+  loses its precision marker when parsed. These cases can leave a valid pair
+  unconfirmed or return a pair without sufficient evidence. Handling them is
+  deferred by agreement because the recorder samples used for this feature
+  have whole-second event times and a consistent journal format.
+  Identical records on separate pages cause the search to be rejected because
+  their contents cannot establish whether they are distinct journal entries.
+  See [journal pagination](../app/hikvision/hikvision_client.py) and
+  [obstruction matching](../app/hikvision/hikvision_models.py).
 - **Malformed camera status records.** The recorder should supply one channel
   ID per status record. A record with two distinct IDs may be attributed to the
   first. Two explicitly offline records without IDs may make a camera
@@ -687,6 +809,13 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
   Recovery for the original alert is deferred by agreement because it would
   require retaining the pending lookup across this rare combination of failures.
   See [live link lookup](../app/bot/hikvision_viewer.py#L157).
+- **Live button on an obstruction alert after a recorder reconnect.** If the
+  catalog lookup fails and the recorder event stream reconnects before the next
+  active signal, the existing alert can remain without a **Live** button.
+  Recovery edits and the existing event recording link can still work. Retrying
+  the lookup for an alert from the earlier connection is deferred by agreement
+  to keep the existing camera checks after a reconnect. See
+  [obstruction live lookup](../app/bot/hikvision_monitor.py#L583).
 - **Reopening a camera during idle cleanup.** If a viewer opens the same
   camera while its shared process is shutting down after 30 seconds without
   viewers, the first connection attempt can fail. The player makes one
@@ -800,6 +929,21 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
   pass the link's time check if the recorder clock is ahead of the bot host.
   Both cases were reproduced with simulated events and archive data. See
   [camera link registration](../app/bot/hikvision_recording.py).
+- **Obstruction repeat with a name that differs from the cache.** If an unnamed
+  obstruction uses a cached camera name, a later active signal with a different
+  name can leave the cache unchanged. Subsequent unnamed alerts on that channel
+  can keep the cached name. Resolving conflicting names from a repeat is
+  deferred by agreement because the name alone does not establish when the
+  channel changed. Restart the bot after a camera rename or reassignment. See
+  [obstruction name handling](../app/bot/hikvision_monitor.py#L565).
+- **Obstruction name first reported after the alert window expires.** If the
+  catalog still has no camera name and the first named repeat arrives more than
+  five minutes after the unnamed opening alert, the repeat may not supply the
+  name for subsequent unnamed alerts. Those alerts use the channel number until
+  the bot learns the name from the catalog or another event. Extending name
+  lookup beyond the alert window is deferred by agreement because the channel
+  number identifies the camera in this case. See
+  [obstruction name handling](../app/bot/hikvision_monitor.py#L565).
 - **Archive clock shifts.** The clock visible in the recording can shift
   by about half a second while video timestamps advance normally. In the
   [55-episode replay](hikvision-performance.md#implementation-replay), one
@@ -911,6 +1055,9 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
    photo is still pending. Check that the second event opens its own message
    and the late photo updates the first message. If the archive responds
    before the second event, use the offline regression test to cover this order.
+5. Briefly obstruct the view of a test camera and verify that both recipients
+   receive the opening alert. Clear the view and compare the recovery time and
+   duration in each original message with the recorder journal.
 
 Run this check on the deployment platform. The offline tests use fictional
 events and mocked network transport.
