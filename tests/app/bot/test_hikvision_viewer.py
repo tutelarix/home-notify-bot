@@ -1245,6 +1245,261 @@ async def test_viewer_stop_cancels_turn_issuance_before_http_shutdown(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bot_app", [_LIVE_BOT_CONFIG], indirect=True)
+async def test_cameras_command_lists_fresh_protected_links_before_any_alert(
+    bot_app: _BotApp,
+    agent: _Agent,
+    camera_events: asyncio.Queue[CameraEvent],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.hikvision.hikvision_live import LiveCameraSelection
+
+    app, calls, _ = bot_app
+    agent.ready = False
+    status_reads = 0
+    statuses = {2: "true", 3: "true", 4: "false"}
+    opened: list[LiveCameraSelection] = []
+    bridge_launches: list[str] = []
+    original_spawn = asyncio.create_subprocess_exec
+    real_open = HikvisionWebRTC.open
+
+    async def spawn(executable: str, *args: str, **kwargs: Any) -> Any:
+        if Path(executable).name == "fixture-go2rtc":
+            bridge_launches.append(executable)
+            raise AssertionError("A disconnected camera must not start a bridge.")
+        return await original_spawn(executable, *args, **kwargs)
+
+    async def recorder(
+        self: RecorderTransport, request: httpx.Request
+    ) -> httpx.Response:
+        nonlocal status_reads
+        if request.url.path.endswith("/status"):
+            status_reads += 1
+            rows = "".join(
+                f"<InputProxyChannelStatus><id>{number}</id><online>{online}</online>"
+                "</InputProxyChannelStatus>"
+                for number, online in statuses.items()
+            )
+            return httpx.Response(
+                200,
+                text=f"<InputProxyChannelStatusList>{rows}</InputProxyChannelStatusList>",
+            )
+        assert request.url.path == "/ISAPI/ContentMgmt/InputProxy/channels"
+        return httpx.Response(
+            200,
+            text=(
+                "<InputProxyChannelList>"
+                "<InputProxyChannel><id>2</id><name>Майстерня</name></InputProxyChannel>"
+                "<InputProxyChannel><id>3</id><name>Сад</name></InputProxyChannel>"
+                "<InputProxyChannel><id>4</id><name>Ґанок</name></InputProxyChannel>"
+                "</InputProxyChannelList>"
+            ),
+        )
+
+    async def open_selection(
+        self: HikvisionWebRTC,
+        camera: LiveCameraSelection,
+        scope: tuple[str, str],
+        expires: tuple[float, float],
+    ) -> WebRTCSession:
+        opened.append(camera)
+        return WebRTCSession(
+            "fictional-peer", TurnCredentials("ephemeral", "fixture-secret")
+        )
+
+    async def wait_for_replies(count: int) -> None:
+        async with asyncio.timeout(2):
+            while len(calls) < count:
+                await _SLEEP(0.005)
+
+    monkeypatch.setattr(RecorderTransport, "handle_async_request", recorder)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(
+        "app.hikvision.hikvision_webrtc.which", lambda _: "fixture-go2rtc"
+    )
+    monkeypatch.setattr(HikvisionWebRTC, "open", open_selection)
+    await app.start()
+    try:
+        await app.process_update(make_update(app, "/cameras", 456))
+        await asyncio.wait_for(agent.started.wait(), timeout=2)
+        await app.process_update(make_update(app, "/start", 123))
+        assert [(int(call["chat_id"]), call["text"]) for call in calls] == [
+            (
+                123,
+                translate("commands.start")
+                + "\n"
+                + translate("commands.start.cameras"),
+            )
+        ]
+        assert status_reads == 0 and camera_events.empty()
+        agent.announce_ready()
+        await wait_for_replies(2)
+        listing = calls[-1]
+        assert int(listing["chat_id"]) == 456
+        assert listing["text"] == translate("hikvision.cameras.title")
+        assert listing["parse_mode"] == "HTML" and listing["protect_content"] is True
+        first, second = listing["reply_markup"]["inline_keyboard"]
+        button = translate("hikvision.cameras.button")
+        assert [first[0]["text"], second[0]["text"]] == [
+            button.format(camera="Майстерня"),
+            button.format(camera="Сад"),
+        ]
+        assert all(len(row) == 1 for row in (first, second))
+        assert first[0]["url"].startswith(_ORIGIN + "/live/")
+        assert second[0]["url"].startswith(_ORIGIN + "/live/")
+        assert not opened and status_reads == 1
+
+        path = second[0]["url"].removeprefix(_ORIGIN)
+        headers = {
+            **agent.forwarded_headers(_VIEWERS[0]),
+            "X-Home-Notify-Playback": "1",
+        }
+        async with httpx.AsyncClient(
+            base_url=agent.local_origin, trust_env=False
+        ) as client:
+            assert (
+                await client.post(path + "/session", headers=headers)
+            ).status_code == 200
+        assert opened == [LiveCameraSelection(3, "Сад")]
+
+        statuses.update({2: "false", 3: "unknown", 4: "true"})
+        await app.process_update(make_update(app, "/cameras", 123))
+        await wait_for_replies(3)
+        assert int(calls[-1]["chat_id"]) == 123
+        (only_online,) = calls[-1]["reply_markup"]["inline_keyboard"]
+        assert [item["text"] for item in only_online] == [button.format(camera="Ґанок")]
+        assert status_reads == 2
+
+        statuses[3] = "false"
+        with monkeypatch.context() as playback:
+            playback.setattr(HikvisionWebRTC, "open", real_open)
+            async with httpx.AsyncClient(
+                base_url=agent.local_origin, trust_env=False
+            ) as client:
+                assert (
+                    await client.post(path + "/session", headers=headers)
+                ).status_code == 503
+        assert status_reads == 3 and not bridge_launches
+
+        await app.process_update(make_update(app, "/cameras", 123, "group"))
+        assert len(calls) == 3
+        await app.process_update(make_update(app, "/cameras", 789))
+        denied = calls[3:]
+        assert {int(call["chat_id"]) for call in denied} == {123, 456}
+        assert all(
+            call["text"] == translate("access.rejected").format(user_id=789)
+            for call in denied
+        )
+        assert all("reply_markup" not in call for call in denied)
+        assert status_reads == 3
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bot_app", [_LIVE_BOT_CONFIG], indirect=True)
+@pytest.mark.parametrize(
+    ("online", "text_key"),
+    [
+        ("false", "hikvision.cameras.empty"),
+        ("unknown", "hikvision.cameras.list_unavailable"),
+        (None, "hikvision.cameras.list_unavailable"),
+    ],
+    ids=["offline", "unknown", "recorder-error"],
+)
+async def test_cameras_command_distinguishes_offline_from_failed_listing(
+    bot_app: _BotApp,
+    agent: _Agent,
+    camera_events: asyncio.Queue[CameraEvent],
+    monkeypatch: pytest.MonkeyPatch,
+    online: str | None,
+    text_key: str,
+) -> None:
+    app, calls, _ = bot_app
+
+    async def recorder(
+        self: RecorderTransport, request: httpx.Request
+    ) -> httpx.Response:
+        if request.url.path.endswith("/status"):
+            if online is None:
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                text=(
+                    "<InputProxyChannelStatusList><InputProxyChannelStatus>"
+                    f"<id>2</id><online>{online}</online></InputProxyChannelStatus>"
+                    "</InputProxyChannelStatusList>"
+                ),
+            )
+        assert request.url.path == "/ISAPI/ContentMgmt/InputProxy/channels"
+        return httpx.Response(
+            200,
+            text=(
+                "<InputProxyChannelList><InputProxyChannel><id>2</id>"
+                "<name>Майстерня</name></InputProxyChannel></InputProxyChannelList>"
+            ),
+        )
+
+    monkeypatch.setattr(RecorderTransport, "handle_async_request", recorder)
+    monkeypatch.setattr(
+        "app.hikvision.hikvision_webrtc.which", lambda _: "fixture-go2rtc"
+    )
+    await app.start()
+    try:
+        await app.process_update(make_update(app, "/cameras"))
+        async with asyncio.timeout(2):
+            while not calls:
+                await _SLEEP(0.005)
+        (reply,) = calls
+        assert int(reply["chat_id"]) == 123 and reply["text"] == translate(text_key)
+        assert "reply_markup" not in reply and camera_events.empty()
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bot_app", "text_key", "help_includes_cameras"),
+    [
+        (
+            replace(_LIVE_BOT_CONFIG, hikvision=None),
+            "hikvision.cameras.not_configured",
+            False,
+        ),
+        (_BOT_CONFIG, "hikvision.viewer.live_unavailable", False),
+        (_LIVE_BOT_CONFIG, "hikvision.viewer.live_unavailable", True),
+    ],
+    ids=["disabled", "no-turn", "bridge-unavailable"],
+    indirect=["bot_app"],
+)
+async def test_cameras_command_handles_unconfigured_or_unavailable_viewer(
+    bot_app: _BotApp,
+    agent: _Agent,
+    camera_events: asyncio.Queue[CameraEvent],
+    monkeypatch: pytest.MonkeyPatch,
+    text_key: str,
+    help_includes_cameras: bool,
+) -> None:
+    app, calls, _ = bot_app
+    monkeypatch.setattr("app.hikvision.hikvision_webrtc.which", lambda _: None)
+    await app.start()
+    try:
+        await app.process_update(make_update(app, "/cameras"))
+        async with asyncio.timeout(2):
+            while not calls:
+                await _SLEEP(0.005)
+        (reply,) = calls
+        assert int(reply["chat_id"]) == 123 and reply["text"] == translate(text_key)
+        assert "reply_markup" not in reply and camera_events.empty()
+        await app.process_update(make_update(app, "/start"))
+        assert (
+            translate("commands.start.cameras") in calls[-1]["text"]
+        ) is help_includes_cameras
+    finally:
+        await app.stop()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("second_name", "expires"),
     [("Workshop", False), ("Garden", True)],

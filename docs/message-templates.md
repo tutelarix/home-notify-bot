@@ -706,3 +706,23 @@ The live player uses the following approved states.
 - Прямий ефір недоступний
 - Термін дії посилання минув
 - Одночасно можна переглядати до двох камер. Спробуйте відкрити цю камеру ще раз, коли один з ефірів завершиться.
+
+## Hikvision live camera list
+
+The `/cameras` reply uses one protected inline URL button per named online
+camera. Each bracketed row below represents a button with a fictional name.
+
+> 📹 **Камери наживо**
+>
+> [▶ Майстерня]\
+> [▶ Сад]
+
+The following replies have no buttons.
+
+- All configured channels are offline, or the recorder has no configured channels — `Зараз немає доступних камер`
+- The list or status cannot be read, or incomplete data does not establish an available camera — `Не вдалося отримати список камер`
+- Protected live viewing is unavailable — `Прямий ефір недоступний`
+- Hikvision is disabled — `Hikvision не налаштовано.`
+
+When Hikvision live viewing is configured, `/start` includes the line
+`/cameras — камери наживо.`

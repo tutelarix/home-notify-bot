@@ -219,6 +219,7 @@ def build_application(
 
     for command in ("start", "status", "test", "inverter", "power_stats"):
         application.add_handler(CommandHandler(command, getattr(handlers, command)))
+    application.add_handler(CommandHandler("cameras", handlers.cameras, block=False))
     application.add_handler(
         CommandHandler(
             "power_schedule",

@@ -16,9 +16,11 @@ from app.bot.deye_formatting import (
     format_power_stats,
 )
 from app.bot.deye_monitor import InverterMonitor
+from app.bot.hikvision_viewer import HikvisionViewer
 from app.bot.yasno_monitor import Monitor
 from app.bot.yasno_status import format_schedule_overview
 from app.core.config import Config
+from app.hikvision.hikvision_client import HikvisionError
 from app.i18n.messages import translate
 
 _STATS_TODAY = "power_stats:today"
@@ -59,6 +61,11 @@ class CommandHandlers:
         self._source_zone = source_zone
         self._schedule_enabled = config.yasno is not None
         self._inverter_enabled = config.deye is not None
+        hikvision = config.hikvision
+        self._hikvision_enabled = hikvision is not None
+        self._live_viewing_configured = bool(
+            hikvision and hikvision.viewer_emails and hikvision.turn is not None
+        )
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """
@@ -74,7 +81,58 @@ class CommandHandlers:
             if self._inverter_enabled:
                 text += "\n" + translate("commands.start.inverter")
                 text += "\n" + translate("commands.start.power_stats")
+            if self._live_viewing_configured:
+                text += "\n" + translate("commands.start.cameras")
             await deliver(partial(update.message.reply_text, text))
+
+    async def cameras(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """
+        Send protected direct links to the caller's currently online cameras.
+
+        :param update: Authorized private message.
+        :param context: Telegram callback context.
+        """
+        if update.message is None:
+            return
+        viewer = context.application.bot_data.get("hikvision_viewer")
+        markup = None
+        text_key = "hikvision.viewer.live_unavailable"
+        if not self._hikvision_enabled:
+            text_key = "hikvision.cameras.not_configured"
+        elif isinstance(viewer, HikvisionViewer):
+            try:
+                result = await viewer.camera_links()
+            except HikvisionError:
+                text_key = "hikvision.cameras.list_unavailable"
+            else:
+                if result is not None and result.links:
+                    text_key = "hikvision.cameras.title"
+                    label = translate("hikvision.cameras.button")
+                    markup = InlineKeyboardMarkup(
+                        [
+                            [
+                                InlineKeyboardButton(
+                                    label.format(camera=link.name), url=link.url
+                                )
+                            ]
+                            for link in result.links
+                        ]
+                    )
+                elif result is not None:
+                    text_key = (
+                        "hikvision.cameras.empty"
+                        if result.all_offline
+                        else "hikvision.cameras.list_unavailable"
+                    )
+        await deliver(
+            partial(
+                update.message.reply_text,
+                translate(text_key),
+                parse_mode="HTML",
+                reply_markup=markup,
+                protect_content=True,
+            )
+        )
 
     async def status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """

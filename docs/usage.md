@@ -92,6 +92,7 @@ updates, and inline callbacks are rejected.
 - `/inverter`: cached Deye measurements, including grid input and LOAD output
   voltage and frequency, with the timestamp and freshness.
 - `/power_stats`: Deye counters and grid observations for the selected local date.
+- `/cameras`: the online Hikvision cameras with a protected live link for each.
 - `/test`: a test notification per configured recipient, including the caller, followed by API-confirmed and unconfirmed/error counts. Arguments cannot add recipients.
 
 ### Delivery and failures
@@ -623,8 +624,21 @@ can still include a collage and the **Event recording** button when available.
 The bot can add the button to an existing alert once the protected route and
 camera lookup are ready. It keeps the same link through later updates and the
 collage. A live link is valid for 24 hours from issuance or until the bot stops.
-After a restart, open **Live** from a new alert. If you replaced a camera, use an
-alert for an event that occurred after the restart.
+After a restart, request `/cameras` for fresh links. When opening a replaced
+camera from an alert, use an event that occurred after the restart.
+
+Open `/cameras` in your private chat to get a fresh list of named cameras the
+recorder confirms are online. Each camera has its own button. The bot sends the
+list only to the caller and enables Telegram's forwarding protection. Type the
+command directly or add it to the optional BotFather menu. Opening a button uses
+the same protected WebRTC viewer as an alert. It checks the selected channel,
+name, and online status again before playback.
+
+If the recorder confirms all channels are offline, the bot reports that no
+cameras are available. If it cannot read the list or confirm any named online
+camera from incomplete status data, it reports that it could not get the list.
+If protected live viewing is unavailable, the bot reports that live viewing
+is unavailable. Each of these replies has no camera buttons.
 
 The first authorized viewer starts the camera's substream. Other viewers of the
 same camera share that stream. Up to two distinct cameras can stream at once.
@@ -883,7 +897,9 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
 ### Manual Hikvision acceptance
 
 1. Start one bot instance with two allowed recipients. Confirm that both have
-   opened their private chats with the bot.
+   opened their private chats with the bot. Before any camera event, type
+   `/cameras` in an authorized private chat and open each listed camera. Verify
+   that the list matches the recorder's online cameras.
 2. Walk through Hall to trigger a zone entry and a line crossing in the same
    10-second window. Check that the phone receives the initial text alert
    immediately, before the photo is attached. Verify the recorder camera

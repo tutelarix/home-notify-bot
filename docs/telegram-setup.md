@@ -116,9 +116,11 @@ power_schedule - Графік YASNO
 test - Тестове сповіщення
 inverter - Стан інвертора
 power_stats - Статистика за сьогодні й учора
+cameras - Камери наживо
 ```
 
-Include `power_schedule` when YASNO is configured and `inverter` and `power_stats` when Deye is configured.
+Include `power_schedule` when YASNO is configured, `inverter` and `power_stats`
+when Deye is configured, and `cameras` when Hikvision live viewing is configured.
 These Ukrainian descriptions are bot-facing text. Configuring the command menu
 is optional: commands work when typed manually. The menu does not grant access. To check it, open your bot and type `/` or use
 the menu button.
@@ -142,6 +144,7 @@ Pending updates are discarded at each startup.
 | `/power_schedule` | Detailed cached YASNO schedule for today and tomorrow. |
 | `/inverter` | Cached Deye measurements, their timestamp, and freshness. |
 | `/power_stats` | Current-run daily Deye counters and grid coverage, with a private day selector. |
+| `/cameras` | Fresh online camera list with protected live links, sent only to the caller. |
 | `/test` | A test notification per configured recipient, then API-confirmed and unconfirmed/error counts to the caller. |
 
 With one reachable recipient, a successful `/test` produces a test notification
