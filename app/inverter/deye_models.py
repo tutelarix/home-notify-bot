@@ -22,7 +22,35 @@ _REGISTER_MAX = 65535
 _SIGN_BIT = 32768
 _REGISTER_MODULUS = 65536
 _SOC_MAX_PERCENT = 100
-_BATTERY_SOC_SCALE = Decimal("0.1")
+_PACK_PERCENT_SCALE = Decimal("0.1")
+_PACK_PERCENT_MAX_RAW = int(_SOC_MAX_PERCENT / _PACK_PERCENT_SCALE)
+_PACK_TEMPERATURE_OFFSET = 1000
+_PACK_TEMPERATURE_SCALE = Decimal("0.1")
+# Broad plausibility limits leave room for measurements beyond BMS protection thresholds.
+_PACK_MIN_PLAUSIBLE_TEMPERATURE_C = -60
+_PACK_MAX_PLAUSIBLE_TEMPERATURE_C = 150
+_PACK_MAX_PLAUSIBLE_CELL_VOLTAGE_MV = 5000
+_PACK_SOH_REGISTER_OFFSET = 6
+_PACK_CELL_MAX_REGISTER_OFFSET = 12
+_PACK_CELL_MIN_REGISTER_OFFSET = 13
+_PACK_CYCLES_REGISTER_OFFSET = 14
+BATTERY_DETAIL_BLOCKS = (
+    (10042, _PACK_CYCLES_REGISTER_OFFSET + 1),
+    (10080, _PACK_CYCLES_REGISTER_OFFSET + 1),
+)
+BATTERY_DETAIL_FALLBACK_REGISTERS = {
+    block: tuple(
+        block[0] + offset
+        for offset in (
+            0,
+            _PACK_SOH_REGISTER_OFFSET,
+            _PACK_CYCLES_REGISTER_OFFSET,
+            _PACK_CELL_MAX_REGISTER_OFFSET,
+            _PACK_CELL_MIN_REGISTER_OFFSET,
+        )
+    )
+    for block in BATTERY_DETAIL_BLOCKS
+}
 _GRID_POWER_REGISTER = 169
 _LOAD_POWER_REGISTER = 178
 _BATTERY_VOLTAGE_REGISTER = 183
@@ -93,6 +121,19 @@ def _consistent_ac_measurement(
 
 
 @dataclass(frozen=True, slots=True)
+class BatteryDetails:
+    """
+    Hold optional measurements for the on-demand view of one physical pack.
+    """
+
+    soc_percent: Decimal | None = None
+    soh_percent: Decimal | None = None
+    cycle_count: int | None = None
+    average_temperature_c: Decimal | None = None
+    cell_voltage_spread_mv: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Reading:
     """
     Retain decoded evidence; relay connection is not verified utility presence.
@@ -117,6 +158,9 @@ class Reading:
     battery_capacity_ah: int | None = None
     battery_shutdown_percent: int | None = None
     active_fault_codes: tuple[int, ...] | None = None
+    battery_1_details: BatteryDetails = BatteryDetails()
+    battery_2_details: BatteryDetails = BatteryDetails()
+    battery_observed_at: datetime | None = None
 
     @property
     def battery_charging(self) -> bool | None:
@@ -175,6 +219,9 @@ def decode_reading(
     *,
     observed_at: datetime,
     post_observation_seconds: float = 0.0,
+    battery_registers: Mapping[int, int] | None = None,
+    battery_received_at: Mapping[int, datetime] | None = None,
+    soc_received_at: Mapping[int, datetime] | None = None,
 ) -> Reading:
     """
     Decode required and optional holding registers using the exact-model map.
@@ -182,6 +229,9 @@ def decode_reading(
     :param registers: Zero-based register addresses and unsigned 16-bit values.
     :param observed_at: Aware time when the required blocks were received.
     :param post_observation_seconds: Seconds from the required reads to the end of acquisition.
+    :param battery_registers: Separate optional pack responses for the same poll.
+    :param battery_received_at: Receipt times of pack registers if read separately.
+    :param soc_received_at: Receipt times of independent SOC reads if read separately.
     :return: Immutable decoded measurement evidence.
     :raises DeyeMeasurementError: If required register data is absent or invalid.
     :raises ValueError: If the observation time is not timezone-aware.
@@ -189,8 +239,10 @@ def decode_reading(
     if observed_at.utcoffset() is None:
         raise ValueError("An aware observation time is required.")
 
-    def _unsigned(address: int) -> int | None:
-        value = registers.get(address)
+    pack_fields = registers if battery_registers is None else battery_registers
+
+    def _unsigned(address: int, values: Mapping[int, int] = registers) -> int | None:
+        value = values.get(address)
         if type(value) is not int or not 0 <= value <= _REGISTER_MAX:
             return None
         return value
@@ -211,12 +263,76 @@ def decode_reading(
         measurement = value * scale
         return measurement if measurement <= maximum else None
 
-    def _battery_soc(address: int) -> Decimal | None:
-        raw = _unsigned(address)
-        if raw is None:
-            return None
-        percent = raw * _BATTERY_SOC_SCALE
-        return percent if percent <= _SOC_MAX_PERCENT else None
+    def _pack_percent(raw: int | None) -> Decimal | None:
+        return (
+            raw * _PACK_PERCENT_SCALE
+            if raw is not None and raw <= _PACK_PERCENT_MAX_RAW
+            else None
+        )
+
+    def _battery_details(
+        start: int, soc_address: int, soc: Decimal | None
+    ) -> tuple[BatteryDetails, datetime | None]:
+        soh_address = start + _PACK_SOH_REGISTER_OFFSET
+        cycle_address = start + _PACK_CYCLES_REGISTER_OFFSET
+        max_address = start + _PACK_CELL_MAX_REGISTER_OFFSET
+        min_address = start + _PACK_CELL_MIN_REGISTER_OFFSET
+        raw_temperature = _unsigned(start, pack_fields)
+        temperature = (
+            None
+            if raw_temperature is None
+            else (raw_temperature - _PACK_TEMPERATURE_OFFSET) * _PACK_TEMPERATURE_SCALE
+        )
+        highest = _unsigned(max_address, pack_fields)
+        lowest = _unsigned(min_address, pack_fields)
+        block_soc = (
+            _pack_percent(_unsigned(soc_address, pack_fields))
+            if battery_registers is not None
+            else None
+        )
+        details = BatteryDetails(
+            # The manual view prefers the later pack read.
+            soc_percent=block_soc if block_soc is not None else soc,
+            soh_percent=_pack_percent(_unsigned(soh_address, pack_fields)),
+            cycle_count=_unsigned(cycle_address, pack_fields),
+            average_temperature_c=(
+                temperature
+                if temperature is not None
+                and _PACK_MIN_PLAUSIBLE_TEMPERATURE_C
+                <= temperature
+                <= _PACK_MAX_PLAUSIBLE_TEMPERATURE_C
+                else None
+            ),
+            cell_voltage_spread_mv=(
+                highest - lowest
+                if highest is not None
+                and lowest is not None
+                and 0 < lowest <= highest <= _PACK_MAX_PLAUSIBLE_CELL_VOLTAGE_MV
+                else None
+            ),
+        )
+        fields = (
+            (details.soh_percent, soh_address, battery_received_at),
+            (details.cycle_count, cycle_address, battery_received_at),
+            (details.average_temperature_c, start, battery_received_at),
+            (details.cell_voltage_spread_mv, max_address, battery_received_at),
+            (details.cell_voltage_spread_mv, min_address, battery_received_at),
+            (
+                details.soc_percent,
+                soc_address,
+                battery_received_at if block_soc is not None else soc_received_at,
+            ),
+        )
+        stamps = (
+            stamps_by_address.get(address)
+            if stamps_by_address is not None
+            else observed_at
+            for value, address, stamps_by_address in fields
+            if value is not None
+        )
+        return details, max(
+            (stamp for stamp in stamps if stamp is not None), default=None
+        )
 
     def _fault_codes() -> tuple[int, ...] | None:
         codes: list[int] = []
@@ -237,9 +353,17 @@ def decode_reading(
     current = _unsigned(_BATTERY_CURRENT_REGISTER)
     capacity = _unsigned(_BATTERY_CAPACITY_REGISTER)
     shutdown = _unsigned(_BATTERY_SHUTDOWN_REGISTER)
-    battery_1_soc, battery_2_soc = map(_battery_soc, BATTERY_SOC_REGISTERS)
+    battery_1_soc, battery_2_soc = (
+        _pack_percent(_unsigned(address)) for address in BATTERY_SOC_REGISTERS
+    )
     if soc > _SOC_MAX_PERCENT:
         raise DeyeMeasurementError("Invalid Deye SOC evidence.")
+    battery_1, battery_1_time = _battery_details(
+        BATTERY_DETAIL_BLOCKS[0][0], BATTERY_SOC_REGISTERS[0], battery_1_soc
+    )
+    battery_2, battery_2_time = _battery_details(
+        BATTERY_DETAIL_BLOCKS[1][0], BATTERY_SOC_REGISTERS[1], battery_2_soc
+    )
     return Reading(
         observed_at=observed_at,
         grid_power_w=_signed(_GRID_POWER_REGISTER),
@@ -283,6 +407,12 @@ def decode_reading(
             shutdown if shutdown is not None and shutdown <= _SOC_MAX_PERCENT else None
         ),
         active_fault_codes=_fault_codes(),
+        battery_1_details=battery_1,
+        battery_2_details=battery_2,
+        battery_observed_at=max(
+            (stamp for stamp in (battery_1_time, battery_2_time) if stamp is not None),
+            default=None,
+        ),
     )
 
 

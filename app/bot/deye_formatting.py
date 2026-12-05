@@ -12,7 +12,12 @@ from app.i18n.messages import translate
 from app.inverter.deye_charge import ChargeCompleteNotice
 from app.inverter.deye_consumption import Channel
 from app.inverter.deye_history import DailyStatistics, GridPeriod
-from app.inverter.deye_models import ACMeasurement, InverterSnapshot, Reading
+from app.inverter.deye_models import (
+    ACMeasurement,
+    BatteryDetails,
+    InverterSnapshot,
+    Reading,
+)
 from app.inverter.deye_planner import InverterNotice
 from app.utils.duration import format_duration, format_elapsed_duration
 
@@ -306,6 +311,74 @@ def format_inverter(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
     )
     lines.append(_checked_at(stamp, time_zone))
     return "\n".join(lines)
+
+
+def _battery_value(value: Decimal | int | None, unit: str) -> str:
+    if value is None:
+        return translate("inverter.measurement.unavailable")
+    number = format(value, "f") if isinstance(value, Decimal) else str(value)
+    if "." in number:
+        number = number.rstrip("0").rstrip(".")
+    return translate(f"inverter.batteries.{unit}").format(
+        value=escape(number.replace(".", ","))
+    )
+
+
+def _battery_block(number: int, details: BatteryDetails) -> str:
+    return "\n".join(
+        (
+            translate("inverter.batteries.title").format(number=number),
+            translate("inverter.batteries.percentages").format(
+                soc=_battery_value(details.soc_percent, "percent"),
+                soh=_battery_value(details.soh_percent, "percent"),
+            ),
+            translate("inverter.batteries.health").format(
+                cycles=_battery_value(details.cycle_count, "cycles"),
+                temp=_battery_value(details.average_temperature_c, "celsius"),
+            ),
+            translate("inverter.batteries.spread").format(
+                spread=_battery_value(details.cell_voltage_spread_mv, "millivolts")
+            ),
+        )
+    )
+
+
+def format_battery_details(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
+    """
+    Render both local battery packs from one observation.
+
+    :param snapshot: Immutable cached view of the local reader.
+    :param time_zone: Zone used for the last observation timestamp.
+    :return: Escaped Ukrainian Telegram HTML.
+    """
+    reading = snapshot.reading
+    if reading is None:
+        return (
+            _failure_notice(snapshot)
+            if snapshot.failed
+            else translate("inverter.waiting")
+        )
+    observed = (
+        _checked_at(
+            reading.battery_observed_at, time_zone, key="inverter.batteries.observed"
+        )
+        if reading.battery_observed_at is not None
+        else None
+    )
+    if snapshot.failed or snapshot.stale:
+        status = (
+            _failure_notice(snapshot)
+            if snapshot.failed
+            else translate("inverter.stale")
+        )
+        return f"{status}\n{observed}" if observed is not None else status
+    blocks = [
+        _battery_block(1, reading.battery_1_details),
+        _battery_block(2, reading.battery_2_details),
+    ]
+    if observed is not None:
+        blocks.append(observed)
+    return "\n\n".join(blocks)
 
 
 _MAX_DISPLAYED_GRID_PERIODS = 40

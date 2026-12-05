@@ -543,8 +543,12 @@ async def test_start_lists_both_configured_source_commands(bot_app: Any) -> None
     assert translate("commands.start.inverter") in calls[0]["text"]
 
 
-def _stats_callback(
-    app: Any, *, selection: str = "power_stats:yesterday", case: str = "valid"
+def _button_callback(
+    app: Any,
+    *,
+    selection: str,
+    case: str = "valid",
+    message_id: int = 7,
 ) -> Update:
     query: dict[str, Any] = {
         "id": "fictional-selection",
@@ -552,11 +556,11 @@ def _stats_callback(
         "chat_instance": "fictional-chat",
         "data": selection,
         "message": {
-            "message_id": 7,
+            "message_id": message_id,
             "date": 1,
             "chat": {"id": 123, "type": "private"},
             "from": {"id": 999, "is_bot": True, "first_name": "Test"},
-            "text": "Cached statistics",
+            "text": "Cached bot reply",
         },
     }
     if case == "foreign":
@@ -579,6 +583,223 @@ def _stats_callback(
     elif case == "unknown":
         query["data"] += ":extra"
     return Update.de_json({"update_id": 2, "callback_query": query}, app.bot)
+
+
+@pytest.mark.asyncio
+async def test_inverter_battery_button_uses_latest_poll(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from datetime import UTC, timedelta
+    from unittest.mock import AsyncMock
+
+    from app.bot.application import build_application
+    from app.bot.deye_monitor import InverterMonitor
+    from app.inverter.deye_client import DeyeClient, DeyeReadError
+    from app.inverter.deye_models import DeyeFailure, Reading, decode_reading
+
+    _, calls, _ = bot_app
+    start = datetime(2026, 12, 5, 23, 42, 58, tzinfo=UTC)
+    time_zone = ZoneInfo("Asia/Kolkata")
+    elapsed = 0.0
+    sleeping: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+
+    def clock() -> datetime:
+        return start + timedelta(seconds=elapsed)
+
+    async def sleep(delay: float) -> None:
+        sleeping.put_nowait(delay)
+        await resume.acquire()
+
+    async def read() -> Reading:
+        nonlocal elapsed
+        if 60 <= elapsed < 90:
+            raise DeyeReadError("Fictional timeout.", reason=DeyeFailure.TIMEOUT)
+        observed = clock()
+        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190), 0)
+        if elapsed >= 90:
+            return decode_reading(registers, observed_at=observed)
+        registers[10047] = 956
+        pack_registers = {10042: 1245, 10047: 975, 10048: 1000, 10054: 3548, 10056: 0}
+        if elapsed == 0:
+            registers[10085] = 990
+            pack_registers.update(
+                {
+                    10055: 3486,
+                    10080: 1235,
+                    10085: 990,
+                    10086: 988,
+                    10092: 3496,
+                    10093: 3368,
+                    10094: 21,
+                }
+            )
+        else:
+            pack_registers[10047] = 0
+        elapsed += 3
+        return decode_reading(
+            registers,
+            observed_at=observed,
+            post_observation_seconds=3,
+            battery_registers=pack_registers,
+            battery_received_at=dict.fromkeys(pack_registers, clock()),
+            soc_received_at=dict.fromkeys(registers, observed),
+        )
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(
+                config, clock=clock, monotonic=lambda: elapsed, sleep=sleep, **kwargs
+            )
+
+    reader = AsyncMock(side_effect=read)
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    monkeypatch.setattr(DeyeClient, "read", reader)
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            time_zone=time_zone,
+            deye=DeyeConfig("inverter.example.invalid"),
+        )
+    )
+
+    def measurement(value: str, unit: str = "cycles") -> str:
+        return translate(f"inverter.batteries.{unit}").format(value=value)
+
+    def pack(
+        number: int, soc: str, soh: str, cycles: str, temp: str, spread: str
+    ) -> str:
+        return "\n".join(
+            [
+                translate("inverter.batteries.title").format(number=number),
+                translate("inverter.batteries.percentages").format(soc=soc, soh=soh),
+                translate("inverter.batteries.health").format(cycles=cycles, temp=temp),
+                translate("inverter.batteries.spread").format(spread=spread),
+            ]
+        )
+
+    async with app:
+        await app.process_update(make_update(app, "/inverter"))
+        [button] = calls[0]["reply_markup"]["inline_keyboard"][0]
+        assert button["text"] == translate("inverter.batteries.button")
+        assert calls[0]["text"].splitlines() == [
+            translate("inverter.title"),
+            translate("inverter.waiting"),
+            translate("inverter.checked").format(
+                time=translate("inverter.measurement.unavailable")
+            ),
+        ]
+
+        async def tap() -> str:
+            before, reads = len(calls), reader.await_count
+            await app.process_update(
+                _button_callback(app, selection=button["callback_data"], message_id=1)
+            )
+            ack, message = calls[before:]
+            assert ack["callback_query_id"] == "fictional-selection"
+            assert int(message["chat_id"]) == 123
+            assert "message_id" not in message  # A separate send, not an edit.
+            assert message["parse_mode"] == "HTML"
+            assert reader.await_count == reads
+            return str(message["text"])
+
+        assert await tap() == translate("inverter.waiting")
+        await app.start()
+        try:
+            assert await asyncio.wait_for(sleeping.get(), 1) == 27
+            elapsed = 20  # The callback time differs from the observation time.
+            first_stamp = translate("inverter.batteries.observed").format(
+                time="06.12.2026 о 05:13"
+            )
+            percent, temp, mv = "percent", "celsius", "millivolts"
+            assert await tap() == "\n\n".join(
+                [
+                    pack(
+                        1,
+                        measurement("97,5", percent),
+                        measurement("100", percent),
+                        measurement("0"),
+                        measurement("24,5", temp),
+                        measurement("62", mv),
+                    ),
+                    pack(
+                        2,
+                        measurement("99", percent),
+                        measurement("98,8", percent),
+                        measurement("21"),
+                        measurement("23,5", temp),
+                        measurement("128", mv),
+                    ),
+                    first_stamp,
+                ]
+            )
+
+            elapsed = 30
+            resume.release()
+            assert await asyncio.wait_for(sleeping.get(), 1) == 27
+            unavailable = translate("inverter.measurement.unavailable")
+            elapsed = 45
+            stamp = translate("inverter.batteries.observed").format(
+                time="06.12.2026 о 05:13"
+            )
+            assert await tap() == "\n\n".join(
+                [
+                    pack(
+                        1,
+                        measurement("0", percent),
+                        measurement("100", percent),
+                        measurement("0"),
+                        measurement("24,5", temp),
+                        unavailable,
+                    ),
+                    pack(
+                        2,
+                        unavailable,
+                        unavailable,
+                        unavailable,
+                        unavailable,
+                        unavailable,
+                    ),
+                    stamp,
+                ]
+            )
+
+            elapsed = 65
+            assert await tap() == "\n".join([translate("inverter.stale"), stamp])
+            resume.release()
+            await asyncio.wait_for(sleeping.get(), 1)
+            assert await tap() == "\n".join(
+                [translate("inverter.failure.timeout"), stamp]
+            )
+            elapsed = 95
+            resume.release()
+            await asyncio.wait_for(sleeping.get(), 1)
+            assert await tap() == "\n\n".join(
+                pack(
+                    number,
+                    unavailable,
+                    unavailable,
+                    unavailable,
+                    unavailable,
+                    unavailable,
+                )
+                for number in (1, 2)
+            )
+        finally:
+            await app.stop()
+
+
+@pytest.mark.asyncio
+async def test_inverter_battery_lookup_reports_unconfigured_deye(bot_app: Any) -> None:
+    app, calls, _ = bot_app
+    await app.process_update(make_update(app, "/inverter"))
+    assert calls[0]["text"] == translate("inverter.not_configured")
+    assert "reply_markup" not in calls[0]
+    await app.process_update(_button_callback(app, selection="inverter:batteries"))
+    assert calls[1]["callback_query_id"] == "fictional-selection"
+    assert calls[2]["text"] == translate("inverter.not_configured")
 
 
 @pytest.mark.asyncio
@@ -635,7 +856,7 @@ async def test_power_stats_owner_can_switch_local_dates_using_cached_data(
         "power_stats:today",
         "power_stats:yesterday",
     }
-    await app.process_update(_stats_callback(app))
+    await app.process_update(_button_callback(app, selection="power_stats:yesterday"))
     assert calls[1]["callback_query_id"] == "fictional-selection"
     assert int(calls[2]["chat_id"]) == 123 and calls[2]["message_id"] == 7
     assert translate("inverter.stats.partial") in calls[2]["text"]
@@ -650,7 +871,7 @@ async def test_power_stats_owner_can_switch_local_dates_using_cached_data(
     assert translate("inverter.stats.charge").format(energy="4,4") in calls[2]["text"]
     assert translate("inverter.stats.coverage") not in calls[2]["text"]
 
-    await app.process_update(_stats_callback(app, selection="power_stats:today"))
+    await app.process_update(_button_callback(app, selection="power_stats:today"))
     assert calls[3]["callback_query_id"] == "fictional-selection"
     assert "18.11.2026" in calls[4]["text"]
     monitor.statistics.assert_any_call(yesterday=True)
@@ -749,7 +970,7 @@ async def test_power_stats_from_default_deye_through_application(
     async def select_day(selection: str) -> Any:
         checked = read_count
         await app.process_update(
-            _stats_callback(app, selection=f"power_stats:{selection}")
+            _button_callback(app, selection=f"power_stats:{selection}")
         )
         assert read_count == checked
         assert calls[-1]["message_id"] == 7
@@ -844,8 +1065,9 @@ async def test_power_stats_from_default_deye_through_application(
         "unknown",
     ],
 )
-async def test_power_stats_rejects_callbacks_without_disclosure(
-    bot_app: Any, case: str
+@pytest.mark.parametrize("selection", ["power_stats:yesterday", "inverter:batteries"])
+async def test_deye_rejects_callbacks_without_disclosure(
+    bot_app: Any, case: str, selection: str
 ) -> None:
     from unittest.mock import Mock
 
@@ -854,6 +1076,6 @@ async def test_power_stats_rejects_callbacks_without_disclosure(
     app, calls, _ = bot_app
     monitor = Mock(spec=InverterMonitor)
     app.bot_data["inverter_monitor"] = monitor
-    await app.process_update(_stats_callback(app, case=case))
+    await app.process_update(_button_callback(app, selection=selection, case=case))
     assert calls == []
     monitor.statistics.assert_not_called()

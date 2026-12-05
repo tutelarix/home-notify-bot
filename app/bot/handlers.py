@@ -11,6 +11,7 @@ from telegram.ext import ContextTypes
 
 from app.bot.delivery import DeliveryStatus, deliver, deliver_many
 from app.bot.deye_formatting import (
+    format_battery_details,
     format_inverter,
     format_inverter_overview,
     format_power_stats,
@@ -26,6 +27,8 @@ from app.i18n.messages import translate
 _STATS_TODAY = "power_stats:today"
 _STATS_YESTERDAY = "power_stats:yesterday"
 POWER_STATS_CALLBACK_PATTERN = r"\Apower_stats:(today|yesterday)\Z"
+_BATTERY_DETAILS_CALLBACK = "inverter:batteries"
+BATTERY_DETAILS_CALLBACK_PATTERN = rf"\A{_BATTERY_DETAILS_CALLBACK}\Z"
 
 
 def _stats_keyboard() -> InlineKeyboardMarkup:
@@ -200,12 +203,53 @@ class CommandHandlers:
         """
         if update.message:
             monitor = context.application.bot_data.get("inverter_monitor")
-            text = (
-                format_inverter(monitor.status, time_zone=self._time_zone)
-                if isinstance(monitor, InverterMonitor)
-                else translate("inverter.not_configured")
+            markup = None
+            if isinstance(monitor, InverterMonitor):
+                text = format_inverter(monitor.status, time_zone=self._time_zone)
+                markup = InlineKeyboardMarkup.from_button(
+                    InlineKeyboardButton(
+                        translate("inverter.batteries.button"),
+                        callback_data=_BATTERY_DETAILS_CALLBACK,
+                    )
+                )
+            else:
+                text = translate("inverter.not_configured")
+            await deliver(
+                partial(
+                    update.message.reply_text,
+                    text,
+                    parse_mode="HTML",
+                    reply_markup=markup,
+                )
             )
-            await deliver(partial(update.message.reply_text, text, parse_mode="HTML"))
+
+    async def battery_details(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """
+        Acknowledge the battery button and send one separate cached reply.
+
+        :param update: Authorized private callback.
+        :param context: Telegram callback context.
+        """
+        query = update.callback_query
+        if query is None or query.data != _BATTERY_DETAILS_CALLBACK:
+            return
+        message = query.message
+        if (
+            not isinstance(message, Message)
+            or message.from_user is None
+            or message.from_user.id != context.bot.id
+        ):
+            return
+        await deliver(query.answer)
+        monitor = context.application.bot_data.get("inverter_monitor")
+        text = (
+            format_battery_details(monitor.status, time_zone=self._time_zone)
+            if isinstance(monitor, InverterMonitor)
+            else translate("inverter.not_configured")
+        )
+        await deliver(partial(message.reply_text, text, parse_mode="HTML"))
 
     async def power_stats(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

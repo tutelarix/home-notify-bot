@@ -20,7 +20,7 @@ _NOW = datetime(2026, 11, 17, 10, tzinfo=UTC)
 _HOST = "inverter.example.invalid"
 _PORT = 1502
 _UNIT_ID = 7
-_READ_ADDRESSES = (70, 169, 10047, 10085, 150, 157, 204, 217, 103)
+_READ_ADDRESSES = (70, 169, 10047, 10085, 150, 157, 204, 217, 103, 10042, 10080)
 
 
 def _transport() -> Mock:
@@ -68,6 +68,16 @@ def _transport() -> Mock:
             ReadHoldingRegistersResponse(
                 dev_id=_UNIT_ID, transaction_id=9, registers=[0, 0, 0x4200, 0]
             ),
+            ReadHoldingRegistersResponse(
+                dev_id=_UNIT_ID,
+                transaction_id=10,
+                registers=[1245, 0, 0, 0, 0, 957, 991, 0, 0, 0, 0, 0, 3548, 3486, 23],
+            ),
+            ReadHoldingRegistersResponse(
+                dev_id=_UNIT_ID,
+                transaction_id=11,
+                registers=[1235, 0, 0, 0, 0, 965, 977, 0, 0, 0, 0, 0, 3496, 3368, 21],
+            ),
         ]
     )
     return transport
@@ -90,6 +100,16 @@ async def test_read_uses_holding_registers_for_core_and_optional_values() -> Non
     assert reading.grid_relay_connected is True
     assert reading.battery_1_soc_percent == Decimal("95.6")
     assert reading.battery_2_soc_percent == Decimal("96.5")
+    assert reading.battery_1_details.soc_percent == Decimal("95.7")
+    assert reading.battery_2_details.soc_percent == Decimal("96.5")
+    assert reading.battery_1_details.soh_percent == Decimal("99.1")
+    assert reading.battery_1_details.cycle_count == 23
+    assert reading.battery_1_details.average_temperature_c == Decimal("24.5")
+    assert reading.battery_1_details.cell_voltage_spread_mv == 62
+    assert reading.battery_2_details.soh_percent == Decimal("97.7")
+    assert reading.battery_2_details.cycle_count == 21
+    assert reading.battery_2_details.average_temperature_c == Decimal("23.5")
+    assert reading.battery_2_details.cell_voltage_spread_mv == 128
     assert reading.grid_voltage_v == Decimal("228.0")
     assert reading.load_voltage_v == Decimal("232.6")
     transport.read_holding_registers.assert_has_awaits(
@@ -103,6 +123,8 @@ async def test_read_uses_holding_registers_for_core_and_optional_values() -> Non
             call(204, count=1, device_id=_UNIT_ID),
             call(217, count=1, device_id=_UNIT_ID),
             call(103, count=4, device_id=_UNIT_ID),
+            call(10042, count=15, device_id=_UNIT_ID),
+            call(10080, count=15, device_id=_UNIT_ID),
         ]
     )
     await reader.close()
@@ -116,7 +138,7 @@ async def test_read_uses_holding_registers_for_core_and_optional_values() -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["exception", "timeout"])
-@pytest.mark.parametrize("failed_register", [10047, 204, 217, 103])
+@pytest.mark.parametrize("failed_register", [10047, 204, 217, 103, 10042, 10080])
 async def test_optional_read_failure_keeps_valid_core_and_other_values(
     failure: str,
     failed_register: int,
@@ -158,11 +180,202 @@ async def test_optional_read_failure_keeps_valid_core_and_other_values(
     assert reading.battery_1_soc_percent == (
         None if failed_register == 10047 else Decimal("95.6")
     )
+    assert reading.battery_1_details.soc_percent == Decimal(
+        "95.6" if failed_register == 10042 else "95.7"
+    )
     assert reading.battery_2_soc_percent == Decimal("96.5")
     assert reading.battery_capacity_ah == (None if failed_register == 204 else 200)
     assert reading.battery_shutdown_percent == (None if failed_register == 217 else 12)
     assert reading.active_fault_codes == (None if failed_register == 103 else (42, 47))
+    assert reading.battery_1_details.cell_voltage_spread_mv == (
+        None if failed_register == 10042 else 62
+    )
+    assert reading.battery_2_details.cell_voltage_spread_mv == (
+        None if failed_register == 10080 else 128
+    )
     assert transport.read_holding_registers.await_count == len(_READ_ADDRESSES)
+
+
+@pytest.mark.asyncio
+async def test_pack_block_supplies_soc_when_individual_value_is_invalid() -> None:
+    transport = _transport()
+    responses = list(transport.read_holding_registers.side_effect)
+    responses[_READ_ADDRESSES.index(10047)].registers = [65535]
+    transport.read_holding_registers.side_effect = responses
+    reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID, client=transport)
+
+    reading = await reader.read()
+
+    assert reading.battery_1_soc_percent is None
+    assert reading.battery_1_details.soc_percent == Decimal("95.7")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_group_soc", "expected"), [(975, "97.5"), (0, "0"), (1001, "95.6")]
+)
+async def test_details_prefer_current_pack_soc_with_independent_read_as_fallback(
+    raw_group_soc: int, expected: str
+) -> None:
+    transport = _transport()
+    responses = list(transport.read_holding_registers.side_effect)
+    responses[_READ_ADDRESSES.index(10042)].registers[5] = raw_group_soc
+    transport.read_holding_registers.side_effect = responses
+    reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID, client=transport)
+
+    reading = await reader.read()
+
+    assert reading.battery_1_soc_percent == Decimal("95.6")
+    assert reading.battery_1_details.soc_percent == Decimal(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget_spent", [False, True])
+@pytest.mark.parametrize("rejection_code", [0x02, 0x03])
+async def test_pack_range_refusal_recovers_other_registers_before_deadline(
+    budget_spent: bool, rejection_code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport = _transport()
+    responses: dict[int, ModbusPDU] = dict(
+        zip(_READ_ADDRESSES, transport.read_holding_registers.side_effect, strict=True)
+    )
+    values = dict(enumerate(responses[10042].registers, start=10042))
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    spent = 0.0
+    monkeypatch.setattr(loop, "time", lambda: monotonic() + spent)
+
+    async def read(address: int, *, count: int, device_id: int) -> ModbusPDU:
+        nonlocal spent
+        if address == 10042 and count > 1:
+            return ExceptionResponse(
+                3, rejection_code, device_id=_UNIT_ID, transaction=12
+            )
+        if address == 10055:
+            return ExceptionResponse(3, 2, device_id=_UNIT_ID, transaction=12)
+        if count == 1 and 10042 <= address <= 10056 and address != 10047:
+            if address == 10042 and budget_spent:
+                spent = 4.95
+            return ReadHoldingRegistersResponse(
+                dev_id=device_id, transaction_id=13, registers=[values[address]]
+            )
+        return responses[address]
+
+    transport.read_holding_registers.side_effect = read
+    reader = DeyeClient(_HOST, port=_PORT, unit_id=_UNIT_ID, client=transport)
+
+    reading = await reader.read()
+
+    assert reading.battery_1_details.average_temperature_c == Decimal("24.5")
+    assert reading.battery_1_details.cycle_count == (None if budget_spent else 23)
+    assert reading.battery_1_details.soh_percent == (
+        None if budget_spent else Decimal("99.1")
+    )
+    assert reading.battery_1_details.cell_voltage_spread_mv is None
+    assert reading.battery_2_details.cell_voltage_spread_mv == 128
+    assert reading.battery_power_w == -2566
+    calls = transport.read_holding_registers.await_args_list
+    assert calls[len(_READ_ADDRESSES) - 1] == call(10080, count=15, device_id=_UNIT_ID)
+    fallback = [entry.args[0] for entry in calls[len(_READ_ADDRESSES) :]]
+    assert fallback == (
+        [10042] if budget_spent else [10042, 10048, 10056, 10054, 10055]
+    )
+
+
+@pytest.mark.asyncio
+async def test_both_pack_range_refusals_share_remaining_poll_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = _transport()
+    responses: dict[int, ModbusPDU] = dict(
+        zip(_READ_ADDRESSES, transport.read_holding_registers.side_effect, strict=True)
+    )
+    pack_starts = (10042, 10080)
+    values = {
+        register: value
+        for start in pack_starts
+        for register, value in enumerate(responses[start].registers, start)
+    }
+    loop = asyncio.get_running_loop()
+    monotonic = loop.time
+    spent = 0.0
+    monkeypatch.setattr(loop, "time", lambda: monotonic() + spent)
+
+    async def read(address: int, *, count: int, device_id: int) -> ModbusPDU:
+        nonlocal spent
+        if spent + 0.3 >= 4.9:
+            spent = 4.9
+            raise TimeoutError
+        spent += 0.3
+        if address in pack_starts and count > 1:
+            return ExceptionResponse(3, 2, device_id=device_id, transaction=12)
+        if address in responses and address not in pack_starts:
+            return responses[address]
+        return ReadHoldingRegistersResponse(
+            dev_id=device_id, transaction_id=13, registers=[values[address]]
+        )
+
+    transport.read_holding_registers.side_effect = read
+    reader = DeyeClient(
+        _HOST, port=_PORT, unit_id=_UNIT_ID, client=transport, monotonic=lambda: spent
+    )
+    reading = await reader.read()
+
+    assert reading.battery_power_w == -2566
+    assert reading.battery_1_soc_percent == Decimal("95.6")
+    assert reading.battery_2_soc_percent == Decimal("96.5")
+    assert reading.battery_1_details.average_temperature_c == Decimal("24.5")
+    assert reading.battery_2_details.average_temperature_c == Decimal("23.5")
+    assert reading.battery_1_details.soh_percent == Decimal("99.1")
+    assert reading.battery_2_details.soh_percent == Decimal("97.7")
+    assert spent < 5
+    fallback = transport.read_holding_registers.await_args_list[len(_READ_ADDRESSES) :]
+    assert [entry.args[0] for entry in fallback[:5]] == [
+        10042,
+        10080,
+        10048,
+        10086,
+        10056,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", ["both", "first", "soc_only", "neither"])
+async def test_battery_timestamp_tracks_latest_usable_battery_data(
+    available: str,
+) -> None:
+    transport = _transport()
+    responses: dict[int, ModbusPDU] = dict(
+        zip(_READ_ADDRESSES, transport.read_holding_registers.side_effect, strict=True)
+    )
+    core_time = _NOW.replace(second=59)
+    clock = core_time
+
+    async def read(address: int, *, count: int, device_id: int) -> ModbusPDU:
+        nonlocal clock
+        if address >= 10000:
+            clock += timedelta(seconds=1)
+        response = responses[address]
+        if (address == 10080 and available != "both") or (
+            address == 10042 and available in ("soc_only", "neither")
+        ):
+            # A malformed reply contributes no measurement time.
+            response.registers = [65535] * (count - 1) + [-1]
+            return response
+        if address in (10047, 10085) and available == "neither":
+            response.registers = [1001]
+        return response
+
+    transport.read_holding_registers.side_effect = read
+    reader = DeyeClient(
+        _HOST, port=_PORT, unit_id=_UNIT_ID, client=transport, clock=lambda: clock
+    )
+    reading = await reader.read()
+
+    assert reading.observed_at == core_time
+    seconds = {"both": 4, "first": 3, "soc_only": 2, "neither": None}[available]
+    expected = None if seconds is None else core_time + timedelta(seconds=seconds)
+    assert reading.battery_observed_at == expected
 
 
 @pytest.mark.asyncio

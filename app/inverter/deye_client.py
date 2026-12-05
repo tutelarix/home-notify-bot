@@ -4,6 +4,7 @@ Read local Deye holding registers with bounded, serialized I/O.
 
 import asyncio
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from struct import iter_unpack
@@ -15,6 +16,8 @@ from pymodbus.pdu.register_message import ReadHoldingRegistersResponse
 
 from app.inverter.deye_models import (
     AC_VOLTAGE_REGISTERS,
+    BATTERY_DETAIL_BLOCKS,
+    BATTERY_DETAIL_FALLBACK_REGISTERS,
     BATTERY_ESTIMATE_REGISTERS,
     BATTERY_SOC_REGISTERS,
     FAULT_WORD_REGISTERS,
@@ -29,6 +32,8 @@ _OPTIONAL_READ_TIMEOUT_SECONDS = 0.5
 _READ_DEADLINE_RESERVE_SECONDS = 0.1
 _HOLDING_REGISTER_FUNCTION = 3
 _EXCEPTION_FUNCTION_FLAG = 0x80
+_ILLEGAL_DATA_ADDRESS = 0x02
+_ILLEGAL_DATA_VALUE = 0x03
 _REGISTER_BYTES = 2
 _REGISTER_MAX = 65535
 _READ_BLOCKS = ((70, 15), (169, 26))
@@ -40,6 +45,7 @@ _OPTIONAL_READ_BLOCKS = (
         )
     ),
     (FAULT_WORD_REGISTERS[0], len(FAULT_WORD_REGISTERS)),
+    *BATTERY_DETAIL_BLOCKS,
 )
 
 
@@ -66,6 +72,12 @@ class DeyeReadError(Exception):
         :return: The known category, or None when the cause is uncertain.
         """
         return self._reason
+
+
+class _UnsupportedRegisterRange(DeyeReadError):
+    """
+    Identify a range refusal for which single-register reads may still work.
+    """
 
 
 class _ValidatedHoldingRegistersResponse(ReadHoldingRegistersResponse):
@@ -127,7 +139,7 @@ class DeyeClient:
 
     async def read(self) -> Reading:
         """
-        Read and decode one complete observation without automatic retries.
+        Read and decode one observation within a single acquisition budget.
 
         :return: Evidence stamped when the required blocks arrive.
         :raises DeyeReadError: If required evidence cannot be acquired or decoded.
@@ -158,7 +170,24 @@ class DeyeClient:
                         registers.update(enumerate(block, start=address))
                     observed_at = self._clock()
                     core_received_at = self._monotonic()
-                    for address, count in _OPTIONAL_READ_BLOCKS:
+                    battery_registers: dict[int, int] = {}
+                    battery_received_at: dict[int, datetime] = {}
+                    soc_received_at: dict[int, datetime] = {}
+                    pending = deque(
+                        (address, count, (address, count) in BATTERY_DETAIL_BLOCKS)
+                        for address, count in _OPTIONAL_READ_BLOCKS
+                    )
+                    fallback_by_pack: list[tuple[int, ...]] = []
+                    while pending or fallback_by_pack:
+                        if not pending:
+                            # Give each pack a turn at each field while time remains.
+                            pending.extend(
+                                (register, 1, True)
+                                for same_field in zip(*fallback_by_pack, strict=True)
+                                for register in same_field
+                            )
+                            fallback_by_pack.clear()
+                        address, count, is_pack_read = pending.popleft()
                         now = loop.time()
                         optional_deadline = min(
                             now + _OPTIONAL_READ_TIMEOUT_SECONDS,
@@ -169,16 +198,38 @@ class DeyeClient:
                         try:
                             async with asyncio.timeout_at(optional_deadline):
                                 block = await self._read_block(client, address, count)
+                        except _UnsupportedRegisterRange:
+                            # Try the other pack's usual read before filling gaps.
+                            fallback = BATTERY_DETAIL_FALLBACK_REGISTERS.get(
+                                (address, count)
+                            )
+                            if fallback is not None:
+                                fallback_by_pack.append(fallback)
+                            continue
                         except DeyeReadError, ModbusException, OSError, ValueError:
                             # Keep the core sample if any optional block fails.
                             continue
-                        registers.update(enumerate(block, start=address))
+                        if is_pack_read:
+                            received_at = self._clock()
+                            battery_registers.update(enumerate(block, start=address))
+                            battery_received_at.update(
+                                dict.fromkeys(
+                                    range(address, address + count), received_at
+                                )
+                            )
+                        else:
+                            if address in BATTERY_SOC_REGISTERS:
+                                soc_received_at[address] = self._clock()
+                            registers.update(enumerate(block, start=address))
                     post_observation_seconds = self._monotonic() - core_received_at
                     try:
                         return decode_reading(
                             registers,
                             observed_at=observed_at,
                             post_observation_seconds=post_observation_seconds,
+                            battery_registers=battery_registers,
+                            battery_received_at=battery_received_at,
+                            soc_received_at=soc_received_at,
                         )
                     except DeyeMeasurementError:
                         raise DeyeReadError(
@@ -225,6 +276,13 @@ class DeyeClient:
         if isinstance(response, ExceptionResponse) and response.function_code == (
             _HOLDING_REGISTER_FUNCTION | _EXCEPTION_FUNCTION_FLAG
         ):
+            if response.exception_code in (
+                _ILLEGAL_DATA_ADDRESS,
+                _ILLEGAL_DATA_VALUE,
+            ):
+                raise _UnsupportedRegisterRange(
+                    "Deye refused the Modbus register read."
+                )
             raise DeyeReadError("Deye refused the Modbus register read.")
         if (
             response.isError()

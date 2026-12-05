@@ -90,7 +90,8 @@ updates, and inline callbacks are rejected.
 - `/power_schedule`: the detailed YASNO view for today and tomorrow, including
   intervals, durations, and the last source check.
 - `/inverter`: cached Deye measurements, including grid input and LOAD output
-  voltage and frequency, with the timestamp and freshness.
+  voltage and frequency, with the timestamp and freshness. Tap **🔋 Батареї**
+  to see individual pack readings.
 - `/power_stats`: Deye counters and grid observations for the selected local date.
 - `/cameras`: the online Hikvision cameras with a protected live link for each.
 - `/test`: a test notification per configured recipient, including the caller, followed by API-confirmed and unconfirmed/error counts. Arguments cannot add recipients.
@@ -418,6 +419,19 @@ If readings are stale or a check fails, `/inverter` shows the status and time
 of the latest attempt. It includes a short failure reason when available and
 uses the general read-failure message for a valid Modbus refusal.
 
+Tap **🔋 Батареї** below `/inverter` to get a separate message with both packs
+in the local logger's order. Each block shows charge, BMS-reported state of
+health, cycle count, average temperature, and the difference between maximum
+and minimum cell voltage. If the logger rejects a pack's register range, the
+reader tries the individual fields within the same read-cycle budget, alternating
+packs if both ranges are rejected. The battery reply prefers the charge from the
+later pack read when available. A dash marks an unavailable value. One timestamp
+shows when the last usable battery data arrived for that observation, in the
+configured time zone. An observation with no usable battery data has no battery
+timestamp. If the snapshot is
+stale or the latest poll failed, the reply shows the warning and the time of
+the last successful measurement, when available. The button reads the cache.
+
 When the measurements support it, `/inverter` adds a rough time estimate to the
 battery row. It uses the locally configured bank capacity and the average
 magnitude of up to three valid current readings in the same direction. The
@@ -517,6 +531,12 @@ history, so yesterday becomes unavailable. A read crossing midnight is discarded
   [formatter](../app/bot/deye_formatting.py#L151) omits UTC offsets. The elapsed
   duration remains correct. This display ambiguity is accepted because it
   occurs only when the interval spans the clock rollback.
+- If the system clock moves backward between two usable battery replies in one
+  five-second read cycle, the **🔋 Батареї** timestamp can show the earlier
+  reply's clock time. The [battery decoder](../app/inverter/deye_models.py)
+  selects the largest wall-clock timestamp, and the readings still come from
+  the same poll. This display limitation is accepted because the clock change
+  must coincide with battery acquisition within a single cycle.
 
 ### Manual acceptance on macOS and Windows
 

@@ -111,6 +111,55 @@ def test_individual_soc_is_independent_and_never_uses_aggregate(
 
 
 @pytest.mark.parametrize(
+    ("maximum", "minimum", "expected_spread"),
+    [
+        (3538, 3479, 59),
+        (3479, 3479, 0),
+        (None, 3479, None),
+        (3538, 0, None),
+        (3538, 3539, None),
+        (65535, 3479, None),
+        (36000, 3479, None),
+        (65536, 3479, None),
+    ],
+)
+def test_pack_fields_are_independent_of_invalid_or_missing_cell_voltage(
+    maximum: int | None, minimum: int, expected_spread: int | None
+) -> None:
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190), 0)
+    registers.update(
+        {10047: 0, 10048: 1001, 10055: minimum, 10056: 0, 10092: 3490, 10093: 3366}
+    )
+    if maximum is not None:
+        registers[10054] = maximum
+    reading = decode_reading(registers, observed_at=_NOW)
+    assert reading.battery_1_soc_percent == Decimal(0)
+    assert reading.battery_1_details.soh_percent is None
+    assert reading.battery_1_details.cycle_count == 0
+    assert reading.battery_1_details.average_temperature_c is None
+    assert reading.battery_1_details.cell_voltage_spread_mv == expected_spread
+    assert reading.battery_2_details.cell_voltage_spread_mv == 124
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_temperature"),
+    [(65535, None), (0, None), (1000, Decimal(0)), (885, Decimal("-11.5"))],
+)
+def test_pack_temperature_rejects_invalid_values_independently(
+    raw: int, expected_temperature: Decimal | None
+) -> None:
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190), 0)
+    registers.update({10042: raw, 10048: 998, 10054: 3479, 10055: 3479, 10056: 0})
+
+    reading = decode_reading(registers, observed_at=_NOW)
+
+    assert reading.battery_1_details.average_temperature_c == expected_temperature
+    assert reading.battery_1_details.soh_percent == Decimal("99.8")
+    assert reading.battery_1_details.cell_voltage_spread_mv == 0
+    assert reading.battery_1_details.cycle_count == 0
+
+
+@pytest.mark.parametrize(
     ("frequency", "expected_hz", "visible"),
     [
         (0, Decimal("0.00"), False),

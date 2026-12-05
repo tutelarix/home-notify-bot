@@ -24,7 +24,11 @@ from telegram.ext import (
 from app.bot.access import is_allowed
 from app.bot.delivery import deliver_many
 from app.bot.deye_monitor import InverterMonitor
-from app.bot.handlers import POWER_STATS_CALLBACK_PATTERN, CommandHandlers
+from app.bot.handlers import (
+    BATTERY_DETAILS_CALLBACK_PATTERN,
+    POWER_STATS_CALLBACK_PATTERN,
+    CommandHandlers,
+)
 from app.bot.hikvision_monitor import HikvisionMonitor
 from app.bot.hikvision_recording import HikvisionRecordings
 from app.bot.hikvision_viewer import HikvisionViewer
@@ -231,6 +235,11 @@ def build_application(
     application.add_handler(
         CallbackQueryHandler(
             handlers.power_stats_callback, pattern=POWER_STATS_CALLBACK_PATTERN
+        )
+    )
+    application.add_handler(
+        CallbackQueryHandler(
+            handlers.battery_details, pattern=BATTERY_DETAILS_CALLBACK_PATTERN
         )
     )
     application.add_error_handler(_error)

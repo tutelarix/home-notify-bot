@@ -615,6 +615,45 @@ The `/inverter` reply shows power, voltage, and frequency in that order. Its bat
 > ⏳ Очікуємо перші дані Deye\
 > 🔄 Перевірено: —
 
+### Battery details from the /inverter button
+
+**🔋 Батареї** sends a separate reply with the cached readings for both packs.
+
+> **🔋 Батарея 1**\
+> Заряд — **100%** · Стан за BMS — **100%**\
+> Циклів — **23** · Середня температура — **24,5 °C**\
+> Різниця напруги між комірками — **62 мВ**
+>
+> **🔋 Батарея 2**\
+> Заряд — **100%** · Стан за BMS — **100%**\
+> Циклів — **21** · Середня температура — **23,5 °C**\
+> Різниця напруги між комірками — **128 мВ**
+>
+> 🕒 Останній вимір — 05.12.2026 о 18:02
+
+If a field or an entire pack is unavailable in a fresh observation, use a dash
+for each missing value. Show the time of the latest usable battery data in that
+observation. Omit the timestamp when there are no usable battery readings.
+
+> **🔋 Батарея 1**\
+> Заряд — **97,5%** · Стан за BMS — **100%**\
+> Циклів — **23** · Середня температура — **24,5 °C**\
+> Різниця напруги між комірками — —
+>
+> **🔋 Батарея 2**\
+> Заряд — — · Стан за BMS — —\
+> Циклів — — · Середня температура — —\
+> Різниця напруги між комірками — —
+>
+> 🕒 Останній вимір — 05.12.2026 о 18:02
+
+Before the first completed check, use **⏳ Очікуємо перші дані Deye**.
+For a stale observation, show the warning and the observation time. If the latest
+check failed, use the applicable Deye failure message in place of the stale warning.
+
+> ⚠️ Немає свіжих вимірів Deye\
+> 🕒 Останній вимір — 05.12.2026 о 18:02
+
 ## Daily energy statistics
 
 The `/power_stats` reply has **Сьогодні** and **Вчора** buttons. The date and reading time share the title line when a reading exists. Use the incomplete-total warning when the closing reading is unavailable and an earlier reading is shown.
