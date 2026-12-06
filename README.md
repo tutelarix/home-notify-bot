@@ -23,7 +23,6 @@ The application runs a private long-polling Telegram bot:
   archive frames as one collage to the original message.
   The optional [remote viewer](docs/deployment.md#hikvision-remote-viewing-test-page)
   protects event recordings and live camera views with a Gmail account allowlist.
-- `/test` sends a notification per configured recipient and reports API-confirmed and unconfirmed counts.
 - Outbound messages retry transient failures, with at most three attempts and a 30-second budget per recipient. Duplicates remain possible.
 - Access requires an allowed sender in their own private chat.
 - Private commands from other users notify configured recipients, at most once every five minutes globally.
@@ -88,7 +87,7 @@ uv run --locked poe verify
 ## Verification status
 
 Automated checks run locally on macOS and in CI on Ubuntu and Windows.
-The user has confirmed that `/start`, `/status`, and `/test` work with Telegram.
+The user has confirmed that `/start` and `/status` work with Telegram.
 The archive decoding test requires FFmpeg in `PATH` and skips when it is absent.
 The complete recorder-to-phone flow requires a separate
 [manual Hall check](docs/usage.md#manual-hikvision-acceptance).

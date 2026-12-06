@@ -45,7 +45,7 @@ containing it; it does not clone repositories or change versions.
    the Gmail list. For **Live**, also choose **Add Cloudflare TURN credentials**
    and enter the TURN key's **Token ID** and **API Token**. Enter `y` at the save
    prompt for each change. Return to the main menu and choose **Start**.
-6. Once the bot is running, check `/test` and open the expected buttons in a new
+6. Once the bot is running, check `/status` and open the expected buttons in a new
    Hikvision alert. With remote viewing enabled, a ready ngrok tunnel logs
    `Hikvision remote viewing test page is ready.`
 
@@ -147,7 +147,7 @@ the window title bar, open **Properties → Options**, and clear **QuickEdit Mod
 See [Microsoft's notes on console selection](https://github.com/microsoft/terminal/blob/main/doc/specs/%234993%20-%20Keyboard%20Selection/Keyboard-Selection.md).
 
 Logs are in that version's `logs/`; see [Operational logs](usage.md#operational-logs).
-Check `/status` and `/test` manually after launch. Each recipient must first open
+Check `/status` manually after launch. Each recipient must first open
 a private chat with the bot and send `/start`.
 
 ## Saved data
@@ -415,7 +415,10 @@ inspection. See [what the gateway can see](https://ngrok.com/docs/gateway/securi
    token, settings, and exact YASNO history path for the same OS user. When
    upgrading from a release without saved settings, complete first setup and
    select the existing history file if you want to continue using it.
-4. After startup, check the logs, `/status`, and `/test`.
+4. After startup, check the logs and send `/status`.
+5. If you configured a Telegram command menu, compare it with the
+   [current list](telegram-setup.md#5-review-botfather-settings) and update it
+   through BotFather if needed.
 
 To return to a previous release, stop the new process and use the previous
 release's script. A version with persistent setup uses the same settings. If an

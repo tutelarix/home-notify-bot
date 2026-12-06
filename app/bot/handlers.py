@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import ContextTypes
 
-from app.bot.delivery import DeliveryStatus, deliver, deliver_many
+from app.bot.delivery import deliver
 from app.bot.deye_formatting import (
     format_battery_details,
     format_inverter,
@@ -59,7 +59,6 @@ class CommandHandlers:
         :param config: Validated application configuration.
         :param source_zone: Calendar zone of YASNO source data.
         """
-        self._recipient_ids = config.allowed_telegram_user_ids
         self._time_zone = config.time_zone
         self._source_zone = source_zone
         self._schedule_enabled = config.yasno is not None
@@ -164,33 +163,6 @@ class CommandHandlers:
                 )
             text = "\n\n".join(sections) or translate("status.not_configured")
             await deliver(partial(update.message.reply_text, text, parse_mode="HTML"))
-
-    async def test(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """
-        Deliver a test notification per configured recipient and report counts.
-
-        :param update: Authorized update.
-        :param context: Telegram callback context.
-        """
-        results = await deliver_many(
-            self._recipient_ids,
-            partial(
-                context.bot.send_message, text=translate("commands.test.notification")
-            ),
-        )
-        confirmed = sum(
-            result.status is DeliveryStatus.CONFIRMED for result in results.values()
-        )
-        if update.message:
-            await deliver(
-                partial(
-                    update.message.reply_text,
-                    translate("commands.test.summary").format(
-                        confirmed=confirmed,
-                        unconfirmed=len(self._recipient_ids) - confirmed,
-                    ),
-                )
-            )
 
     async def inverter(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE

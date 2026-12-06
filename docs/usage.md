@@ -94,7 +94,6 @@ updates, and inline callbacks are rejected.
   to see individual pack readings.
 - `/power_stats`: Deye counters and grid observations for the selected local date.
 - `/cameras`: the online Hikvision cameras with a protected live link for each.
-- `/test`: a test notification per configured recipient, including the caller, followed by API-confirmed and unconfirmed/error counts. Arguments cannot add recipients.
 
 ### Delivery and failures
 
@@ -130,10 +129,8 @@ retry after two seconds and then five seconds. A response timeout may occur afte
 Telegram accepted the request, so these retries can produce duplicates. A later
 rejection does not resolve the uncertainty of an earlier request.
 
-An affirmative API response confirms delivery for that recipient. Counts use API
-responses and report recipients individually, regardless of the number of attempts.
-Errors do not stop remaining recipients. The test summary has its own delivery
-budget and never repeats the notifications when it fails or retries.
+An affirmative API response confirms delivery for that recipient.
+Errors do not stop remaining recipients.
 Cancellation stops pending delivery work and propagates to the caller.
 
 Unknown private senders receive no reply. Their commands (including unknown
@@ -150,10 +147,10 @@ and callback queries. Local authorization applies to both. Source acquisition at
 
 ### Shutdown and restart
 
-Stop with Ctrl+C. Standard graceful shutdown may wait for bounded in-flight work,
-including a notification broadcast followed by its separately budgeted summary;
-it is not instantaneous. Schedule delivery tasks are owned and cancelled by the monitor; there are no custom signal
-handlers. Retry limits apply to outbound messages, not to long polling.
+Stop with Ctrl+C. Graceful shutdown may wait for in-flight operations to finish
+within their time limits. The monitor owns and cancels schedule delivery tasks.
+The application uses the standard signal handling. Retry limits apply to outbound
+messages, not to long polling.
 
 The bot cannot deliver while its process or computer is stopped or offline.
 Pending sends are not resumed after process exit. Schedule notification claims
@@ -260,7 +257,7 @@ fictional, logs use temporary directories, and no real credentials or network ca
 ## Platform status
 
 Local checks run on macOS with Python 3.14; CI runs checks on Ubuntu and Windows.
-The user has confirmed `/start`, `/status`, and `/test` with Telegram. This manual
+The user has confirmed `/start` and `/status` with Telegram. This manual
 check was performed on macOS; Windows runtime has not been manually verified.
 
 ## References

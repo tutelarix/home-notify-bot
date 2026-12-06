@@ -107,23 +107,23 @@ messages, not private chats. The application rejects group commands regardless
 of this setting; access is enforced by configured user IDs and private chat
 identity checks. You do not need to add the bot to a group or make it an admin.
 
-Optionally use `/setcommands` in BotFather, select the bot, and submit:
+To set or update the optional command menu, use `/setcommands` in BotFather
+and select the bot. With all integrations configured, submit:
 
 ```text
 start - Довідка та доступні команди
 status - Короткий огляд
 power_schedule - Графік YASNO
-test - Тестове сповіщення
 inverter - Стан інвертора
 power_stats - Статистика за сьогодні й учора
 cameras - Камери наживо
 ```
 
-Include `power_schedule` when YASNO is configured, `inverter` and `power_stats`
-when Deye is configured, and `cameras` when Hikvision live viewing is configured.
-These Ukrainian descriptions are bot-facing text. Configuring the command menu
-is optional: commands work when typed manually. The menu does not grant access. To check it, open your bot and type `/` or use
-the menu button.
+For a partial setup, include `power_schedule` when YASNO is configured,
+`inverter` and `power_stats` when Deye is configured, and `cameras` when
+Hikvision live viewing is configured. Keep the order shown above.
+Commands also work when typed manually. The menu does not grant access. To check
+it, open your bot and type `/` or use the menu button.
 
 ## 6. Run and check the bot
 
@@ -133,8 +133,8 @@ In the same configured terminal:
 uv run python -m app
 ```
 
-The process should remain running. The current application may show no startup
-confirmation; verify it by sending a new command in Telegram after launch.
+The process should remain running. After launch, send `/status` in Telegram to
+verify the bot responds.
 Pending updates are discarded at each startup.
 
 | Command | Expected result |
@@ -145,18 +145,6 @@ Pending updates are discarded at each startup.
 | `/inverter` | Cached Deye measurements, their timestamp, and freshness. |
 | `/power_stats` | Current-run daily Deye counters and grid coverage, with a private day selector. |
 | `/cameras` | Fresh online camera list with protected live links, sent only to the caller. |
-| `/test` | A test notification per configured recipient, then API-confirmed and unconfirmed/error counts to the caller. |
-
-With one reachable recipient, a successful `/test` produces a test notification
-and a summary with one confirmed recipient and zero unconfirmed recipients. An API
-confirmation does not establish that a person read the message. A timeout is
-unconfirmed, not proof of non-delivery. Messages retry temporary failures up to
-three total attempts per recipient, within a 30-second budget. Requests have a
-five-second application timeout. Network retries wait two seconds, then five;
-Telegram flood-control waits are respected; delivery stops if the required wait
-cannot fit the remaining budget. Permanent rejections are not retried. Duplicates remain possible
-if Telegram accepted a request whose response was lost. Summary retries do not
-repeat the notifications. See [Delivery and failures](usage.md#delivery-and-failures).
 
 Commands from an unlisted user in their own private chat receive no reply, but
 trigger alerts to configured recipients. Alerts include sender ID and optional
@@ -177,7 +165,7 @@ notifications.
 | Configuration error | Set both environment variables in the terminal that starts the application. |
 | Process exits with a Telegram startup/runtime error | Verify the token belongs to this bot, internet access works, and no second instance uses it. Current diagnostics intentionally omit raw exception details. |
 | Bot does not reply | Check the exact bot username, your allowed numeric ID, private chat, and send a fresh command after startup. |
-| A recipient does not receive `/test` | Confirm they started the bot, have not blocked it, and their ID is configured; inspect the summary. |
+| A recipient does not receive notifications | Confirm they started the bot, have not blocked it, and their ID is configured. See [Delivery and failures](usage.md#delivery-and-failures). |
 | No new access alert | Check the global five-minute cooldown; only private commands from unlisted users qualify. |
 | Settings disappear in a new terminal | Re-enter the environment variables; `.env` is not loaded automatically. |
 
