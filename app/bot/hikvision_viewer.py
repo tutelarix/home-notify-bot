@@ -29,6 +29,7 @@ from app.bot.hikvision_recording import HikvisionRecordings, RecordingStatus
 from app.hikvision.hikvision_archive import (
     RECORDING_FFMPEG_PROBE_BUDGET_SECONDS,
     ArchiveVideo,
+    RecordingTimings,
 )
 from app.hikvision.hikvision_client import CAMERA_AVAILABILITY_BUDGET_SECONDS
 from app.hikvision.hikvision_live import LiveCamera, LiveCameraSelection, LiveStatus
@@ -355,12 +356,20 @@ class HikvisionViewer:
         status = 200
         if isinstance(result, ArchiveVideo):
             token = escape(request.match_info["token"], quote=True)
-            body = f'<video controls playsinline preload="metadata" src="/event/{token}/video.mp4" style="max-width:100%"></video>'
+            version = sha256(result.mp4).hexdigest()
+            body = f'<video controls playsinline preload="metadata" src="/event/{token}/video.mp4?v={version}" style="max-width:100%"></video>'
+            if result.partial:
+                note = escape(translate("hikvision.viewer.recording_partial"))
+                body = f"<p>{note}</p>{body}"
+            if request.query.get("preparing") != "1":
+                cached = escape(translate("hikvision.viewer.recording_cached"))
+                body += f"<p>{cached}</p>"
+            body += _recording_timings(result.timings)
         else:
             status, key = _RECORDING_STATES[result]
             body = f"<p>{escape(translate(key))}</p>"
             if result is RecordingStatus.WAITING:
-                refresh = f'<meta http-equiv="refresh" content="{_RECORDING_REFRESH_SECONDS}">'
+                refresh = f'<meta http-equiv="refresh" content="{_RECORDING_REFRESH_SECONDS};url=?preparing=1">'
         return web.Response(
             status=status,
             text=(
@@ -568,6 +577,23 @@ class HikvisionViewer:
             self._route_ready.clear()
 
 
+def _recording_timings(timings: RecordingTimings) -> str:
+    total = translate("hikvision.viewer.recording_time_total").format(
+        seconds=f"{timings.total_seconds:.1f}".replace(".", ",")
+    )
+    stages = (
+        ("hikvision.viewer.recording_time_frames", timings.frame_wait_seconds),
+        ("hikvision.viewer.recording_time_queue", timings.queue_seconds),
+        ("hikvision.viewer.recording_time_archive", timings.archive_seconds),
+        ("hikvision.viewer.recording_time_mp4", timings.mp4_seconds),
+    )
+    lines = "".join(
+        f"<li>{escape(translate(key).format(seconds=f'{value:.1f}'.replace('.', ',')))}</li>"
+        for key, value in stages
+    )
+    return f"<section><h2>{escape(total)}</h2><ul>{lines}</ul></section>"
+
+
 def _webrtc_player(token: str, *, selected: bool) -> str:
     starting = escape(translate("hikvision.viewer.live_starting"), quote=True)
     unavailable = escape(translate("hikvision.viewer.live_unavailable"), quote=True)
@@ -601,7 +627,11 @@ async def _test_page(request: web.Request) -> web.Response:
 
 
 def _mp4_response(request: web.Request, video: bytes) -> web.Response:
-    etag = f'"{sha256(video).hexdigest()}"'
+    version = sha256(video).hexdigest()
+    requested_version = request.query.get("v")
+    if requested_version is not None and requested_version != version:
+        return web.Response(status=412, headers=_PRIVATE_RESPONSE)
+    etag = f'"{version}"'
     headers = {**_PRIVATE_RESPONSE, "Accept-Ranges": "bytes", "ETag": etag}
     size = len(video)
     status = 200

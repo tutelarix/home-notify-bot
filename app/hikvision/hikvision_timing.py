@@ -7,6 +7,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from itertools import pairwise
+from math import ceil
 from statistics import median_low
 
 _CLOCK_MAP = re.compile(rb"\x00\x00\x01\xbc..\xe0\xff..\x40\x0eHK\x01\x00", re.DOTALL)
@@ -59,6 +60,32 @@ _PacketTimes = list[tuple[int, int]]
 _AudioPacketTimes = list[tuple[int, int, int]]
 
 
+@dataclass(frozen=True, slots=True)
+class RecordingTiming:
+    """
+    Verified trim bounds in MPEG ticks and possible event ticks relative to the trim.
+
+    Camera clock uncertainty can extend the event range beyond the trim bounds.
+    """
+
+    bounds: tuple[int, int]
+    event_pts: tuple[int, int] | None
+
+
+def recording_span(recording: bytes) -> tuple[datetime, datetime] | None:
+    """
+    Read the first and last camera timestamps of an unambiguous recording.
+
+    :param recording: Hikvision program-stream download.
+    :return: Observed camera time span, or None if it could not be established.
+    """
+    timelines = _clock_timelines(recording)
+    if len(timelines) != 1:
+        return None
+    stamps, _ = timelines[0]
+    return stamps[0], stamps[-1]
+
+
 def recording_bounds(
     recording: bytes,
     start: datetime,
@@ -71,6 +98,27 @@ def recording_bounds(
     :param start: Inclusive start on the camera's local clock.
     :param end: Exclusive end on the camera's local clock.
     :return: The latest plausible start and earliest plausible end, if confirmed.
+    :raises AmbiguousFrameTime: If the interval intersects a repeated clock time.
+    """
+    timing = recording_timing(recording, start, end)
+    return timing.bounds if timing is not None else None
+
+
+def recording_timing(
+    recording: bytes,
+    start: datetime,
+    end: datetime,
+    *,
+    event_at: datetime | None = None,
+) -> RecordingTiming | None:
+    """
+    Map clip boundaries and an optional event to one verified video timeline.
+
+    :param recording: Hikvision program-stream download.
+    :param start: Inclusive start on the camera's local clock.
+    :param end: Exclusive end on the camera's local clock.
+    :param event_at: Optional event time on the same clock.
+    :return: Verified trim bounds and the event's possible positions after trimming.
     :raises AmbiguousFrameTime: If the interval intersects a repeated clock time.
     """
     timelines = _clock_timelines(recording)
@@ -101,7 +149,17 @@ def recording_bounds(
     lower, upper = opening[1], closing[0]
     if lower >= upper or lower // VIDEO_PTS_MODULUS != upper // VIDEO_PTS_MODULUS:
         return None
-    return lower % VIDEO_PTS_MODULUS, upper % VIDEO_PTS_MODULUS
+    event_pts = None
+    if event_at is not None and start <= event_at < end:
+        event = _boundary(event_at, stamps, anchors)
+        if event is not None and lower <= event[0] <= event[1] < upper:
+            # The first timestamp still supplies the origin for an event at the
+            # file boundary. Later timestamps can round to the event by chance.
+            uncertainty = 0 if event_at == stamps[0] else ceil(_CLOCK_TICK_PTS)
+            event_pts = event[0] - lower - uncertainty, event[1] - lower + uncertainty
+    return RecordingTiming(
+        (lower % VIDEO_PTS_MODULUS, upper % VIDEO_PTS_MODULUS), event_pts
+    )
 
 
 def archive_audio_offset(recording: bytes, bounds: tuple[int, int]) -> int:

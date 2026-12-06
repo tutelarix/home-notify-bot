@@ -3,6 +3,7 @@ Keep private event link metadata and prepare authorized recordings on demand.
 """
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -36,6 +37,8 @@ from app.hikvision.hikvision_archive import (
     ArchiveFailure,
     ArchiveVideo,
     HikvisionArchive,
+    RecordingEvidence,
+    RecordingTimings,
     recording_end_at,
     recording_ffmpeg,
 )
@@ -55,6 +58,7 @@ _RETRY_ARCHIVE_SECONDS = 5
 _CATALOG_RETRY_SECONDS = 1
 _MAX_VIDEO_JOBS = 2
 _LINK_TOKEN = re.compile(r"(?P<issued>[0-9]{1,12})\.[0-9a-f]{32}")
+_NEIGHBOR_EVIDENCE_SUFFIX = "/neighbor"
 _SQLITE_TIMEOUT_SECONDS = 2
 _MEDIA_LINK_LOOKUP_ALLOWANCE_SECONDS = 10
 _MEDIA_PHASE_WAIT_SECONDS = (
@@ -414,6 +418,8 @@ class HikvisionRecordings:
     ) -> ArchiveVideo | RecordingStatus:
         try:
             loop = asyncio.get_running_loop()
+            started = loop.time()
+            frame_seconds = queue_seconds = 0.0
             end = recording_end_at(link.opened_at)
             expires_at = issued + _LINK_LIFETIME_SECONDS
             async with asyncio.timeout(None) as frame_wait:
@@ -427,12 +433,16 @@ class HikvisionRecordings:
                             frame_wait.reschedule(
                                 loop.time() + _MEDIA_PHASE_WAIT_SECONDS
                             )
+                        frame_started = loop.time()
                         await asyncio.sleep(min(remaining, valid_for))
+                        frame_seconds += loop.time() - frame_started
                         continue
                     # HTTP requests have their own deadlines. Keep the recording
                     # in the FIFO even if every current request stops waiting.
                     frame_wait.reschedule(None)
+                    queue_started = loop.time()
                     async with self._preparation_slots:
+                        queue_seconds += loop.time() - queue_started
                         if time() >= expires_at:
                             return RecordingStatus.EXPIRED
                         # The wall clock can change while a job waits for a slot.
@@ -440,6 +450,25 @@ class HikvisionRecordings:
                             continue
                         preparing.set()
                         result = await self._prepare_clip(token, link)
+                        if isinstance(result, ArchiveVideo):
+                            mp4_seconds = result.timings.mp4_seconds
+                            archive_seconds = max(
+                                0.0,
+                                loop.time()
+                                - started
+                                - frame_seconds
+                                - queue_seconds
+                                - mp4_seconds,
+                            )
+                            result = replace(
+                                result,
+                                timings=RecordingTimings(
+                                    frame_seconds,
+                                    queue_seconds,
+                                    archive_seconds,
+                                    mp4_seconds,
+                                ),
+                            )
                         self._remember(token, result)
                         return result
         except TimeoutError:
@@ -498,21 +527,19 @@ class HikvisionRecordings:
             track_id = int(f"{link.channel}{_ARCHIVE_MAIN_STREAM_SUFFIX}")
 
             async def confirm_segment(
-                fingerprint: str, end: datetime
+                evidence: RecordingEvidence,
             ) -> bool | ArchiveFailure:
-                if await asyncio.to_thread(
-                    self._segment_conflicts, token, fingerprint, end
+                if failure := await asyncio.to_thread(
+                    self._archive_evidence_failure, token, evidence
                 ):
-                    return False
+                    return failure
                 if (state := await recheck_camera()) is not None:
                     return ArchiveFailure(
                         "download",
                         "camera channel could not be verified",
                         retryable=state is RecordingStatus.RETRY_LATER,
                     )
-                return await asyncio.to_thread(
-                    self._confirm_segment, token, fingerprint, end
-                )
+                return await asyncio.to_thread(self._confirm_segment, token, evidence)
 
             result = await archive.recording(
                 link.opened_at, track_id=track_id, confirm_segment=confirm_segment
@@ -644,7 +671,8 @@ class HikvisionRecordings:
         with self._database_lock, closing(self._open()) as connection, connection:
             if link is None:
                 connection.execute(
-                    "DELETE FROM recording_links WHERE token = ?", (token,)
+                    "DELETE FROM recording_links WHERE token IN (?, ?)",
+                    (token, token + _NEIGHBOR_EVIDENCE_SUFFIX),
                 )
             else:
                 evidence = link.evidence
@@ -686,30 +714,42 @@ class HikvisionRecordings:
             bool(pending),
         )
 
-    def _segment_conflicts(self, token: str, fingerprint: str, end: datetime) -> bool:
+    def _archive_evidence_failure(
+        self, token: str, evidence: RecordingEvidence
+    ) -> ArchiveFailure | None:
         with self._database_lock, closing(self._open()) as connection:
-            return (
-                connection.execute(
-                    "SELECT 1 FROM recording_segments WHERE token = ? "
-                    "AND (fingerprint != ? OR archive_end > ?)",
-                    (token, fingerprint, end.isoformat(timespec="microseconds")),
-                ).fetchone()
-                is not None
-            )
+            result = _merge_archive_evidence(connection, token, _archive_ends(evidence))
+            return result if isinstance(result, ArchiveFailure) else None
 
-    def _confirm_segment(self, token: str, fingerprint: str, end: datetime) -> bool:
+    def _confirm_segment(
+        self, token: str, evidence: RecordingEvidence
+    ) -> bool | ArchiveFailure:
         with self._database_lock, closing(self._open()) as connection, connection:
-            end_text = end.isoformat(timespec="microseconds")
-            connection.execute(
-                "INSERT OR IGNORE INTO recording_segments VALUES (?, ?, ?)",
-                (token, fingerprint, end_text),
+            connection.execute("BEGIN IMMEDIATE")
+            ends = _merge_archive_evidence(connection, token, _archive_ends(evidence))
+            if isinstance(ends, ArchiveFailure):
+                return ends
+            fingerprint, *neighbors = ends
+            entries = [(token, fingerprint, ends[fingerprint])]
+            if neighbors:
+                neighbor_token = token + _NEIGHBOR_EVIDENCE_SUFFIX
+                # Older versions accept only the original tables and columns.
+                # Store extra evidence on an internal, non-viewable link with
+                # the same lifetime so the old cleanup also deletes its evidence.
+                connection.execute(
+                    "INSERT OR IGNORE INTO recording_links "
+                    "SELECT ?, issued, '', channel, opened_at, '' FROM recording_links WHERE token = ?",
+                    (neighbor_token, token),
+                )
+                neighbor = neighbors[0]
+                entries.append((neighbor_token, neighbor, ends[neighbor]))
+            connection.executemany(
+                "INSERT INTO recording_segments VALUES (?, ?, ?) "
+                "ON CONFLICT(token) DO UPDATE SET fingerprint = excluded.fingerprint, "
+                "archive_end = excluded.archive_end",
+                entries,
             )
-            result = connection.execute(
-                "UPDATE recording_segments SET archive_end = ? "
-                "WHERE token = ? AND fingerprint = ? AND archive_end <= ?",
-                (end_text, token, fingerprint, end_text),
-            )
-            return result.rowcount == 1
+            return True
 
     def _invalidate_segment(self, token: str) -> None:
         with self._database_lock, closing(self._open()) as connection, connection:
@@ -718,6 +758,57 @@ class HikvisionRecordings:
                 "ON CONFLICT(token) DO UPDATE SET fingerprint = ''",
                 (token,),
             )
+
+
+def _archive_ends(evidence: RecordingEvidence) -> dict[str, str]:
+    return {key: end.isoformat(timespec="microseconds") for key, end in evidence}
+
+
+def _merge_archive_evidence(
+    connection: sqlite3.Connection, token: str, ends: dict[str, str]
+) -> dict[str, str] | ArchiveFailure:
+    row = connection.execute(
+        "SELECT main.fingerprint, main.archive_end, neighbor.fingerprint, neighbor.archive_end "
+        "FROM recording_segments AS main LEFT JOIN recording_segments AS neighbor "
+        "ON neighbor.token = ? WHERE main.token = ?",
+        (token + _NEIGHBOR_EVIDENCE_SUFFIX, token),
+    ).fetchone()
+    if row is None:
+        return ends
+    conflict = ArchiveFailure(
+        "search",
+        "recording evidence changed",
+        retryable=False,
+        invalidates_recording=True,
+    )
+    fingerprint, end, neighbor, neighbor_end = row
+    if not fingerprint:
+        return conflict
+    if fingerprint.startswith("{"):
+        saved = json.loads(fingerprint)
+        if not isinstance(saved, dict) or not saved:
+            return conflict
+    else:
+        saved = {fingerprint: end}
+        if neighbor is not None:
+            saved[neighbor] = neighbor_end
+    if any(
+        not isinstance(value, str) or (key in ends and ends[key] < value)
+        for key, value in saved.items()
+    ):
+        return conflict
+    if saved.keys() - ends.keys() and ends.keys() - saved.keys():
+        # A disjoint snapshot can be a neighboring file. Require a known file
+        # before using it. Distinct files with the same end necessarily overlap.
+        if saved.keys().isdisjoint(ends) and set(saved.values()).isdisjoint(
+            ends.values()
+        ):
+            return ArchiveFailure(
+                "search", "previous archive segment is missing", awaiting_segment=True
+            )
+        return conflict
+    merged = saved | ends
+    return merged if len(merged) <= 2 else conflict
 
 
 def _fingerprint(left: str, right: str) -> str:

@@ -6,6 +6,7 @@ from array import array
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -21,11 +22,12 @@ from app.hikvision.hikvision_archive import (
     ArchiveFailure,
     ArchiveVideo,
     HikvisionArchive,
+    RecordingEvidence,
     ffmpeg_process_slots,
     recording_ffmpeg,
 )
 from app.hikvision.hikvision_client import RecorderAuth
-from app.hikvision.hikvision_timing import recording_bounds
+from app.hikvision.hikvision_timing import recording_bounds, recording_span
 
 _FFMPEG = shutil.which("ffmpeg")
 _OPENING = datetime.fromisoformat("2026-11-22T17:50:22+02:00")
@@ -366,6 +368,7 @@ def _stamp_camera_clock(
     skip_seconds: int = 0,
     camera_elapsed: Callable[[float], float] | None = None,
     allow_repeated_clock: bool = False,
+    stamps_per_second: int = 1,
 ) -> bytes:
     # Inject fixture wall clocks before timestamped video packets. The first
     # timestamp is for the actual leading video, independent of search XML.
@@ -386,10 +389,12 @@ def _stamp_camera_clock(
         elapsed = video_elapsed
         if camera_elapsed is not None:
             elapsed = camera_elapsed(elapsed)
-        second = int(video_elapsed if allow_repeated_clock else elapsed)
-        if second < skip_seconds or second <= last_second:
+        stamp = int(
+            (video_elapsed if allow_repeated_clock else elapsed) * stamps_per_second
+        )
+        if stamp < skip_seconds * stamps_per_second or stamp <= last_second:
             continue
-        last_second = second
+        last_second = stamp
         time = start + timedelta(seconds=elapsed)
         packed = (
             ((time.year - 2000) << 32)
@@ -819,8 +824,20 @@ async def _make_color_clip(
     ending_seconds: int = 6,
     gap: bool = False,
     audio_delay: int | None = None,
+    test_pattern: bool = False,
+    frame_rate: int = 25,
+    audio_pause: bool = False,
 ) -> None:
     filters = "concat=n=3:v=1:a=0"
+    sources = [
+        f"color={color}:s=64x64:r={frame_rate}:d={seconds}"
+        for color, seconds in (("red", 4), ("lime", 4), ("blue", ending_seconds))
+    ]
+    if test_pattern:
+        sources = [
+            f"testsrc2=s=64x64:r={frame_rate}:d={seconds}"
+            for seconds in (4, 4, ending_seconds)
+        ]
     if gap:
         filters += ",select='not(between(t,6,7.4))'"
     audio_input = []
@@ -844,6 +861,8 @@ async def _make_color_clip(
             audio,
         ]
         audio_output = ["-map", "3:a:0", "-c:a", "mp2"]
+        if audio_pause:
+            audio_output += ["-af", "aselect='not(between(t,8,9))'"]
     await asyncio.to_thread(
         subprocess.run,
         [
@@ -855,15 +874,15 @@ async def _make_color_clip(
             "-f",
             "lavfi",
             "-i",
-            "color=red:s=64x64:d=4",
+            sources[0],
             "-f",
             "lavfi",
             "-i",
-            "color=lime:s=64x64:d=4",
+            sources[1],
             "-f",
             "lavfi",
             "-i",
-            f"color=blue:s=64x64:d={ending_seconds}",
+            sources[2],
             *audio_input,
             "-filter_complex",
             filters,
@@ -871,6 +890,7 @@ async def _make_color_clip(
             *(["-fps_mode", "passthrough"] if gap else []),
             "-c:v",
             "mpeg2video",
+            *(["-bf", "0"] if test_pattern else []),
             "-f",
             "vob",
             str(clip),
@@ -910,12 +930,13 @@ async def test_collages_and_videos_share_four_ffmpeg_processes(
             await release.wait()
             if self.returncode is None:
                 args = self._args
-                if "-progress" in args:
-                    Path(args[args.index("-progress") + 1]).write_text(
-                        "out_time_us=30000000\nprogress=end\n", encoding="ascii"
-                    )
+                if "framecrc" in args:
                     Path(args[-1]).write_text(
-                        "0,0,0,3600,1,0\n0,3600,3600,3600,1,0\n", encoding="ascii"
+                        "".join(
+                            f"0,{pts},{pts},3600,1,0\n"
+                            for pts in range(0, 30 * 90_000, 3600)
+                        ),
+                        encoding="ascii",
                     )
                 else:
                     output = Path(args[-1])
@@ -1023,6 +1044,755 @@ async def test_event_recording_reports_conflicting_segments_before_download() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "coverage",
+    [
+        "adjacent",
+        "different frame rates",
+        "different frame rates with rounded boundary",
+        "different frame rates with a gap at boundary",
+        "between timestamp marks",
+        "one camera tick at boundary",
+        "sparse stamps",
+        "event in unmarked tail",
+        "partial at unmarked tail",
+        "event beside last left timestamp",
+        "event in seam gap",
+        "short video gap after event",
+        "gap",
+        "event missing",
+        "second download fails",
+        "initial second download fails",
+        "neighbor disappears during retry",
+        "late download during retry",
+        "late download without event frames",
+        "late empty download",
+        "camera conflict after late download",
+        "audio gap",
+        "source audio pause",
+        "audio only before boundary",
+        "audio only after boundary",
+        "audio only after boundary with out-of-window track",
+        "join deadline",
+        "sparse join deadline",
+        "sparse validation deadline",
+        "fresh join deadline",
+        "fresh oversized MP4",
+    ],
+)
+async def test_event_recording_reads_across_a_file_boundary(
+    tmp_path: Path,
+    coverage: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if await recording_ffmpeg() is None:
+        pytest.skip("A supported event recording build of FFmpeg is required")
+    assert _FFMPEG is not None
+    earlier = tmp_path / "earlier.mpg"
+    later = tmp_path / "later.mpg"
+    event_near_trim = coverage == "event beside last left timestamp"
+    one_tick = coverage == "one camera tick at boundary"
+    mixed_rates = coverage.startswith("different frame rates")
+    partial_join = coverage == "partial at unmarked tail"
+    audio_pause = coverage == "source audio pause"
+    audio_only_before = coverage == "audio only before boundary"
+    audio_only_after = coverage.startswith("audio only after boundary")
+    trimmed_audio = coverage.endswith("with out-of-window track")
+    later_audio_delay = 2 if coverage == "audio gap" or trimmed_audio else 0
+    late_missing_frames = coverage == "late download without event frames"
+    late_empty = coverage == "late empty download"
+    split_after_event = coverage in {
+        "event in seam gap",
+        "event in unmarked tail",
+        "partial at unmarked tail",
+        "event beside last left timestamp",
+    }
+    await _make_color_clip(
+        _FFMPEG,
+        earlier,
+        gap=late_missing_frames,
+        audio_delay=15 if trimmed_audio else None if audio_only_after else 0,
+        test_pattern=event_near_trim or mixed_rates or one_tick,
+        frame_rate=10 if mixed_rates else 25,
+        audio_pause=audio_pause,
+    )
+    await _make_color_clip(
+        _FFMPEG,
+        later,
+        ending_seconds=24 if split_after_event and not partial_join else 16,
+        audio_delay=None if audio_only_before else later_audio_delay,
+        test_pattern=mixed_rates,
+    )
+    left = _URI.replace("175020Z", "175018Z").replace("175030Z", "175031Z")
+    right = _URI.replace("175020Z", "175031Z").replace("175030Z", "175055Z")
+    start = _OPENING - timedelta(seconds=6.5 if late_missing_frames else 4)
+    first = _stamp_camera_clock(
+        earlier.read_bytes(),
+        start,
+        camera_elapsed=(lambda elapsed: elapsed * 1.003) if one_tick else None,
+        stamps_per_second=32 if one_tick or mixed_rates else 1,
+    )
+    span = recording_span(first)
+    assert span is not None
+    boundary = span[1]
+    if split_after_event:
+        event_time = _OPENING.replace(tzinfo=None)
+        seconds_before_event, seconds_after_event = {
+            "event in seam gap": (14.08, 0.0625),
+            "event in unmarked tail": (13.5, 0.5),
+            "partial at unmarked tail": (13.5, 0.5),
+            "event beside last left timestamp": (13.925, 0.075),
+        }[coverage]
+        source_start = _OPENING - timedelta(seconds=seconds_before_event)
+        first = _stamp_camera_clock(
+            earlier.read_bytes(),
+            source_start,
+            stamps_per_second=32 if event_near_trim else 1,
+        )
+        boundary = event_time + timedelta(seconds=seconds_after_event)
+        left = left.replace("175018Z", "175008Z").replace("175031Z", "175022Z")
+        right = right.replace("175031Z", "175022Z")
+    elif coverage == "between timestamp marks":
+        boundary += timedelta(microseconds=62_500)
+    elif one_tick:
+        boundary += timedelta(microseconds=31_250)
+    elif mixed_rates:
+        boundary = start.replace(tzinfo=None) + timedelta(
+            seconds=14,
+            microseconds={
+                "different frame rates with rounded boundary": 31_250,
+                "different frame rates with a gap at boundary": 62_500,
+            }.get(coverage, 0),
+        )
+    elif (
+        audio_only_before
+        or audio_only_after
+        or coverage
+        in {
+            "sparse stamps",
+            "source audio pause",
+            "sparse join deadline",
+            "sparse validation deadline",
+        }
+    ):
+        boundary = start.replace(tzinfo=None) + timedelta(seconds=14)
+    elif coverage == "short video gap after event":
+        boundary = start.replace(tzinfo=None) + timedelta(seconds=14, milliseconds=120)
+    elif coverage == "gap":
+        boundary += timedelta(seconds=2)
+    recordings = {
+        left: first if coverage != "event missing" else b"",
+        right: _stamp_camera_clock(later.read_bytes(), boundary),
+    }
+    confirmations: list[RecordingEvidence] = []
+    left_downloads = 0
+    right_downloads = 0
+    retry_download = coverage == "initial second download fails"
+    missing_on_retry = coverage == "neighbor disappears during retry"
+    late_camera_conflict = coverage == "camera conflict after late download"
+    late_download = (
+        late_camera_conflict
+        or late_missing_frames
+        or late_empty
+        or coverage == "late download during retry"
+    )
+    oversized = coverage == "fresh oversized MP4"
+    fresh = (
+        retry_download
+        or missing_on_retry
+        or late_download
+        or oversized
+        or coverage == "fresh join deadline"
+    )
+    archive_age = 55 if late_download else 57 if missing_on_retry else 28
+
+    class RecorderClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            current = _OPENING + timedelta(seconds=archive_age)
+            return cls.fromtimestamp(current.timestamp(), tz)
+
+    if fresh:
+        monkeypatch.setattr("app.hikvision.hikvision_archive.datetime", RecorderClock)
+        monkeypatch.setattr("app.hikvision.hikvision_archive._RECHECK_SECONDS", 0.01)
+        monkeypatch.setattr(
+            "app.hikvision.hikvision_archive._RECORDING_REDOWNLOAD_SECONDS", 0
+        )
+    if oversized:
+        monkeypatch.setattr("app.hikvision.hikvision_archive._MAX_MP4_BYTES", 48_000)
+    if coverage.endswith("deadline"):
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        elapsed = 0
+        joined = False
+        start_ffmpeg = asyncio.create_subprocess_exec
+
+        async def expire_during_join(
+            *args: str, **kwargs: object
+        ) -> asyncio.subprocess.Process:
+            nonlocal elapsed, joined
+            if coverage == "sparse validation deadline":
+                if joined and "framecrc" in args:
+                    elapsed = 61
+                joined = joined or "concat" in args
+            elif "concat" in args:
+                elapsed = 61
+            return await start_ffmpeg(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", expire_during_join)
+
+    async def confirm(evidence: RecordingEvidence) -> bool:
+        confirmations.append(evidence)
+        return not late_camera_conflict or len(confirmations) != 4
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal left_downloads, right_downloads, archive_age
+        if request.url.path == _SEARCH:
+            if late_download and left_downloads == 1:
+                archive_age = 56
+            if missing_on_retry and right_downloads:
+                return _search_response(_match(left, start="17:50:18", end="17:50:31"))
+            if split_after_event:
+                return _search_response(
+                    _match(right, start="17:50:22", end="17:50:55"),
+                    _match(left, start="17:50:08", end="17:50:22"),
+                )
+            return _search_response(
+                _match(right, start="17:50:31", end="17:50:55"),
+                _match(left, start="17:50:18", end="17:50:31"),
+            )
+        assert request.url.path == _DOWNLOAD
+        uri = ElementTree.fromstring(request.content).findtext("playbackURI")
+        assert uri is not None
+        if uri == left:
+            left_downloads += 1
+        if uri == right:
+            right_downloads += 1
+        if late_download:
+            if uri == right or left_downloads == 1:
+                return httpx.Response(503)
+            archive_age = 88
+            if late_empty:
+                return httpx.Response(200, content=b"")
+        if uri == right:
+            if oversized:
+                archive_age = 88
+            if coverage == "second download fails" or (
+                (retry_download or missing_on_retry) and right_downloads == 1
+            ):
+                return httpx.Response(503)
+        if missing_on_retry and right_downloads:
+            return httpx.Response(404)
+        return httpx.Response(200, content=recordings[uri])
+
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await HikvisionArchive(http, _FFMPEG).recording(
+            _OPENING,
+            track_id=301,
+            confirm_segment=confirm,
+        )
+
+    if missing_on_retry:
+        assert len(confirmations) == 3
+        assert confirmations[0] == confirmations[1]
+        assert confirmations[2] == confirmations[0][:1]
+    else:
+        assert len(confirmations) == (4 if retry_download or late_download else 2)
+        assert all(evidence == confirmations[0] for evidence in confirmations)
+    assert len(confirmations[0]) == 2
+    if late_download:
+        assert (left_downloads, right_downloads) == (2, 1)
+    if late_camera_conflict:
+        assert isinstance(result, ArchiveFailure) and result.invalidates_recording
+        return
+    if late_missing_frames or late_empty:
+        assert result == ArchiveFailure("recording", "HTTP 503", 503)
+        return
+    if coverage in {"event missing", "event in seam gap"}:
+        assert isinstance(result, ArchiveFailure)
+        return
+    assert isinstance(result, ArchiveVideo), result
+    full = (
+        coverage
+        in {
+            "adjacent",
+            "different frame rates",
+            "different frame rates with rounded boundary",
+            "between timestamp marks",
+            "one camera tick at boundary",
+            "sparse stamps",
+            "event in unmarked tail",
+            "event beside last left timestamp",
+            "source audio pause",
+        }
+        or retry_download
+        or audio_only_before
+        or audio_only_after
+    )
+    assert result.partial is not full
+    target = tmp_path / "event.mp4"
+    target.write_bytes(result.mp4)
+    decoded = await asyncio.to_thread(
+        subprocess.run,
+        [
+            _FFMPEG,
+            "-v",
+            "error",
+            "-i",
+            str(target),
+            "-map",
+            "0:a:0",
+            *(["-af", "aresample=async=1:first_pts=0"] if audio_only_after else []),
+            "-f",
+            "s16le",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
+    samples = array("h", decoded.stdout)
+    expected_seconds = (
+        (
+            span[1] - (_OPENING.replace(tzinfo=None) - timedelta(seconds=3))
+        ).total_seconds()
+        if not full
+        else 30
+    )
+    if partial_join:
+        right_span = recording_span(recordings[right])
+        assert right_span is not None
+        expected_seconds = (
+            right_span[1] - (_OPENING.replace(tzinfo=None) - timedelta(seconds=3))
+        ).total_seconds()
+    if audio_only_before:
+        expected_seconds = (
+            boundary - (_OPENING.replace(tzinfo=None) - timedelta(seconds=3))
+        ).total_seconds()
+    if audio_pause:
+        expected_seconds -= 1
+        timestamps = await asyncio.to_thread(
+            subprocess.run,
+            [
+                _FFMPEG,
+                "-v",
+                "error",
+                "-copyts",
+                "-i",
+                str(target),
+                "-map",
+                "0:a:0",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "framecrc",
+                "-",
+            ],
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=15,
+        )
+        rows = [
+            line.split(",")
+            for line in timestamps.stdout.splitlines()
+            if not line.startswith("#")
+        ]
+        audio = [(int(row[2]), int(row[3])) for row in rows]
+        large_gaps = [
+            (pts / 48_000, (next_pts - pts - samples_per_packet) / 48_000)
+            for (pts, samples_per_packet), (next_pts, _) in pairwise(audio)
+            if next_pts - pts - samples_per_packet > 12_000
+        ]
+        assert large_gaps == [pytest.approx((7, 1), abs=0.1)]
+    assert len(samples) / 48000 == pytest.approx(expected_seconds, abs=0.25)
+    if audio_only_after:
+        expected_audio_start = (
+            boundary - (_OPENING.replace(tzinfo=None) - timedelta(seconds=3))
+        ).total_seconds() + later_audio_delay
+        quiet_prefix = samples[: int((expected_audio_start - 0.1) * 48_000)]
+        assert max(abs(sample) for sample in quiet_prefix) == 0
+    elif not split_after_event:
+        assert max(samples[96_000:144_000]) > 1000
+    if full and not audio_only_before:
+        tone_offset = (
+            boundary - (_OPENING.replace(tzinfo=None) - timedelta(seconds=3))
+        ).total_seconds() + 3
+        if audio_pause:
+            tone_offset -= 1  # Raw audio omits the gap when decoding to PCM.
+        assert (
+            max(samples[int(tone_offset * 48000) : int((tone_offset + 1) * 48000)])
+            > 1000
+        )
+
+
+@pytest.mark.asyncio
+async def test_join_keeps_the_trim_origin_when_video_starts_after_it(
+    tmp_path: Path,
+) -> None:
+    ffmpeg = await recording_ffmpeg()
+    if ffmpeg is None:
+        pytest.skip("A supported event recording build of FFmpeg is required")
+    earlier = tmp_path / "earlier.ps"
+    later = tmp_path / "later.ps"
+    await _make_color_clip(ffmpeg, earlier, test_pattern=True)
+    await _make_color_clip(ffmpeg, later, ending_seconds=24, test_pattern=True)
+    left = _URI.replace("175020Z", "175017Z").replace("175030Z", "175031Z")
+    right = _URI.replace("175020Z", "175031Z").replace("175030Z", "175103Z")
+    recordings = {
+        left: _stamp_camera_clock(
+            earlier.read_bytes(), _OPENING - timedelta(seconds=5), stamps_per_second=32
+        ),
+        right: _stamp_camera_clock(
+            later.read_bytes(), _OPENING + timedelta(seconds=9), stamps_per_second=32
+        ),
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _SEARCH:
+            return _search_response(
+                _match(left, start="17:50:17", end="17:50:31"),
+                _match(right, start="17:50:31", end="17:51:03"),
+            )
+        assert request.url.path == _DOWNLOAD
+        uri = ElementTree.fromstring(request.content).findtext("playbackURI")
+        assert uri is not None
+        return httpx.Response(200, content=recordings[uri])
+
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await HikvisionArchive(http, ffmpeg).recording(_OPENING, track_id=301)
+    assert isinstance(result, ArchiveVideo), result
+    assert not result.partial
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario", ["unmarked tail", "joined", "partial", "exact joined", "exact partial"]
+)
+async def test_recording_rejects_a_missing_frame_at_the_camera_event(
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    ffmpeg = await recording_ffmpeg()
+    if ffmpeg is None:
+        pytest.skip("A supported event recording build of FFmpeg is required")
+    earlier = tmp_path / "earlier.ps"
+    later = tmp_path / "later.ps"
+    unmarked_tail = scenario == "unmarked tail"
+    exact_stamp = scenario.startswith("exact ")
+    dropped_frame, event_offset, size = (
+        ("13.479,13.481", 13.510, "64x64")
+        if unmarked_tail
+        else ("3.999,4.001", 4.020, "320x240")
+        if exact_stamp
+        else ("4.479,4.481", 4.510, "64x64")
+    )
+    for path, seconds, video_filter in (
+        (earlier, 14, f"select='not(between(t,{dropped_frame}))'"),
+        (later, 32, "null"),
+    ):
+        await asyncio.to_thread(
+            subprocess.run,
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"testsrc2=s={size}:r=25:d={seconds}",
+                "-vf",
+                video_filter,
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "mpeg2video",
+                "-bf",
+                "0",
+                *(["-q:v", "2"] if exact_stamp else []),
+                "-f",
+                "vob",
+                str(path),
+            ],
+            check=True,
+            timeout=15,
+        )
+    left_start = "17:50:08" if unmarked_tail else "17:50:17"
+    boundary = "17:50:22" if unmarked_tail else "17:50:31"
+    left = _URI.replace("175020Z", left_start.replace(":", "") + "Z").replace(
+        "175030Z", boundary.replace(":", "") + "Z"
+    )
+    right = _URI.replace("175020Z", boundary.replace(":", "") + "Z").replace(
+        "175030Z", "175055Z"
+    )
+    start = _OPENING - timedelta(seconds=event_offset)
+    recordings = {
+        left: _stamp_camera_clock(earlier.read_bytes(), start),
+        right: _stamp_camera_clock(later.read_bytes(), start + timedelta(seconds=14)),
+    }
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _SEARCH:
+            matches = [_match(left, start=left_start, end=boundary)]
+            if not scenario.endswith("partial"):
+                matches.append(_match(right, start=boundary, end="17:50:55"))
+            return _search_response(*matches)
+        assert request.url.path == _DOWNLOAD
+        uri = ElementTree.fromstring(request.content).findtext("playbackURI")
+        assert uri is not None
+        return httpx.Response(200, content=recordings[uri])
+
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await HikvisionArchive(http, ffmpeg).recording(_OPENING, track_id=301)
+    assert isinstance(result, ArchiveFailure)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversized_neighbor", [False, True])
+async def test_full_recording_does_not_wait_for_an_unavailable_neighbor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, oversized_neighbor: bool
+) -> None:
+    ffmpeg = await recording_ffmpeg()
+    if ffmpeg is None:
+        pytest.skip("A supported event recording build of FFmpeg is required")
+    source = tmp_path / "full.ps"
+    await _make_color_clip(
+        ffmpeg, source, ending_seconds=26, audio_delay=0, test_pattern=True
+    )
+    recording = _stamp_camera_clock(
+        source.read_bytes(), _OPENING - timedelta(seconds=4), stamps_per_second=32
+    )
+    left = _URI.replace("175020Z", "175018Z").replace("175030Z", "175044Z")
+    right = _URI.replace("175020Z", "175044Z").replace("175030Z", "175055Z")
+    first = _match(left, start="17:50:18", end="17:50:44")
+    second = _match(right, start="17:50:44", end="17:50:55")
+    elapsed = 28.0
+    sleep = asyncio.sleep
+
+    class RecorderClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(
+                (_OPENING + timedelta(seconds=elapsed)).timestamp(), tz
+            )
+
+    async def advance_clock(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+        await sleep(0)
+
+    async def fetch(
+        *,
+        include_neighbor: bool,
+        camera_changed: bool = False,
+        file_content: bytes = recording,
+        age: float = 28.0,
+    ) -> ArchiveVideo | ArchiveFailure:
+        nonlocal elapsed
+        elapsed = age
+        downloads: list[str] = []
+
+        async def confirm(evidence: RecordingEvidence) -> bool:
+            assert len(evidence) == (2 if include_neighbor else 1)
+            return not camera_changed or not downloads
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.path == _SEARCH:
+                return (
+                    _search_response(first, second)
+                    if include_neighbor
+                    else _search_response(first)
+                )
+            assert request.url.path == _DOWNLOAD
+            uri = ElementTree.fromstring(request.content).findtext("playbackURI")
+            assert uri in {left, right}
+            downloads.append(uri)
+            if uri == left:
+                return httpx.Response(200, content=file_content)
+            if oversized_neighbor:
+                return httpx.Response(
+                    200, headers={"Content-Length": str(96 * 1024**2 + 1)}
+                )
+            return httpx.Response(503)
+
+        async with httpx.AsyncClient(
+            base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+        ) as http:
+            result = await HikvisionArchive(http, ffmpeg).recording(
+                _OPENING, track_id=301, confirm_segment=confirm
+            )
+        return result
+
+    monkeypatch.setattr("app.hikvision.hikvision_archive.datetime", RecorderClock)
+    monkeypatch.setattr(asyncio, "sleep", advance_clock)
+    single = await fetch(include_neighbor=False)
+    assert isinstance(single, ArchiveVideo) and not single.partial
+    assert elapsed == 28.0
+
+    paired = await fetch(include_neighbor=True)
+    assert isinstance(paired, ArchiveVideo) and paired.mp4 == single.mp4
+    assert (paired.partial, elapsed) == (False, 28.0)
+
+    conflict = await fetch(include_neighbor=True, camera_changed=True)
+    assert isinstance(conflict, ArchiveFailure) and conflict.invalidates_recording
+
+    if oversized_neighbor:
+        sample = tmp_path / "partial.ps"
+        await _make_color_clip(ffmpeg, sample, audio_delay=0, test_pattern=True)
+        partial = _stamp_camera_clock(
+            sample.read_bytes(), _OPENING - timedelta(seconds=4), stamps_per_second=32
+        )
+        late = await fetch(include_neighbor=True, file_content=partial, age=90.0)
+        assert isinstance(late, ArchiveVideo) and late.partial
+        early = await fetch(include_neighbor=True, file_content=partial)
+        assert isinstance(early, ArchiveVideo) and early.partial
+        assert early.mp4 == late.mp4 and elapsed == 28.0
+        limit = ArchiveFailure("download", "recording exceeds 96 MiB", retryable=False)
+        assert await fetch(include_neighbor=True, file_content=b"") == limit
+
+        missing_event = tmp_path / "missing-event.ps"
+        await _make_color_clip(ffmpeg, missing_event, gap=True, test_pattern=True)
+        unverified = _stamp_camera_clock(
+            missing_event.read_bytes(),
+            _OPENING - timedelta(seconds=6.5),
+            stamps_per_second=32,
+        )
+        assert await fetch(include_neighbor=True, file_content=unverified) == limit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("gap", "duration"),
+    [
+        ("at the end", 14),
+        ("at the event", 14),
+        ("after wall-clock estimate", 14),
+        ("at the event", 34),
+        ("PTS rounding", 34),
+        ("slower section", 34),
+        ("missing frame in slower section", 34),
+        (None, 14),
+        (None, 34),
+    ],
+)
+async def test_single_recording_requires_the_event_in_decoded_frames(
+    tmp_path: Path,
+    gap: str | None,
+    duration: int,
+) -> None:
+    if await recording_ffmpeg() is None:
+        pytest.skip("A supported event recording build of FFmpeg is required")
+    assert _FFMPEG is not None
+    source = tmp_path / "source.ps"
+    video_inputs = ["-f", "lavfi", "-i", f"testsrc2=s=320x240:r=25:d={duration}"]
+    gap_interval = {
+        "at the end": "13.76,13.93",
+        "at the event": "3.84,4.16",
+        "after wall-clock estimate": "4.08,4.16",
+    }.get(gap or "")
+    filters = (
+        ["-vf", f"select='not(between(t,{gap_interval}))'"] if gap_interval else []
+    )
+    time_base = []
+    if gap in {"slower section", "missing frame in slower section"}:
+        video_inputs = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=5:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=25:d=28",
+        ]
+        concat = "concat=n=2:v=1:a=0,settb=1/50"
+        if gap == "missing frame in slower section":
+            concat += ",select='not(between(t,3.999,4.001))'"
+        filters = ["-filter_complex", concat]
+        time_base = ["-enc_time_base:v", "1:50"]
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            _FFMPEG,
+            "-v",
+            "error",
+            *video_inputs,
+            *filters,
+            *time_base,
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            "mpeg2video",
+            "-bf",
+            "0",
+            "-q:v",
+            "2",
+            *(
+                ["-bsf:v", r"setts=pts=PTS+eq(N\,100):time_base=1/90000:prescale=1"]
+                if gap == "PTS rounding"
+                else []
+            ),
+            "-f",
+            "vob",
+            str(source),
+        ],
+        check=True,
+        timeout=15,
+    )
+    raw = source.read_bytes()
+    span = recording_span(_stamp_camera_clock(raw, _OPENING, stamps_per_second=32))
+    assert span is not None
+    last_stamp = _OPENING.replace(tzinfo=None) + timedelta(microseconds=31_250)
+    start = (
+        _OPENING + (last_stamp - span[1])
+        if gap == "at the end"
+        else _OPENING - timedelta(seconds=4)
+    )
+
+    def camera_elapsed(elapsed: float) -> float:
+        if gap == "after wall-clock estimate":
+            drift = min(max(elapsed - 1.5, 0.0) * 0.05, 0.09375)
+            return elapsed - drift
+        return elapsed
+
+    recording = _stamp_camera_clock(
+        raw, start, camera_elapsed=camera_elapsed, stamps_per_second=32
+    )
+    end = "17:50:52" if duration == 34 else "17:50:32"
+    uri = _URI.replace("175020Z", "175018Z").replace(
+        "175030Z", end.replace(":", "") + "Z"
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _SEARCH:
+            return _search_response(_match(uri, start="17:50:18", end=end))
+        assert request.url.path == _DOWNLOAD
+        return httpx.Response(200, content=recording)
+
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await HikvisionArchive(http, _FFMPEG).recording(_OPENING, track_id=301)
+    if gap in {None, "PTS rounding", "slower section"}:
+        assert isinstance(result, ArchiveVideo), result
+        assert result.partial == (duration == 14)
+        return
+    assert isinstance(result, ArchiveFailure)
+    assert result.reason == (
+        "no verified recording"
+        if gap == "at the end"
+        else "event is outside the decoded recording"
+    )
+
+
+@pytest.mark.asyncio
 async def test_event_recording_rejects_offset_that_disagrees_with_archive() -> None:
     def unexpected_request(request: httpx.Request) -> httpx.Response:
         pytest.fail("An inconsistent event offset must not select an archive hour.")
@@ -1039,6 +1809,157 @@ async def test_event_recording_rejects_offset_that_disagrees_with_archive() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["available", "still missing", "conflict"])
+async def test_recording_rechecks_catalog_that_omits_known_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    ffmpeg = await recording_ffmpeg()
+    if ffmpeg is None:
+        pytest.skip("A supported event recording build of FFmpeg is required")
+    source = tmp_path / "full.ps"
+    await _make_color_clip(ffmpeg, source, ending_seconds=26)
+    footage = _stamp_camera_clock(
+        source.read_bytes(), _OPENING - timedelta(seconds=4), stamps_per_second=32
+    )
+    known = _URI.replace("175020Z", "175018Z").replace("175030Z", "175048Z")
+    neighbor = _URI.replace("175020Z", "175048Z").replace("175030Z", "175054Z")
+    last_match = _match(neighbor, start="17:50:48", end="17:50:54")
+    known_match = _match(known, start="17:50:18", end="17:50:48")
+    missing = ArchiveFailure(
+        "search", "previous archive segment is missing", awaiting_segment=True
+    )
+    searches = 0
+    confirmations: list[int] = []
+    downloads: list[str | None] = []
+    elapsed = 0
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+
+    class RecorderClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp((_OPENING + timedelta(hours=1)).timestamp(), tz)
+
+    async def confirm(evidence: RecordingEvidence) -> bool | ArchiveFailure:
+        confirmations.append(len(evidence))
+        if len(evidence) == 1:
+            return missing
+        return outcome != "conflict"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal searches, elapsed
+        if request.url.path == _SEARCH:
+            searches += 1
+            if searches == 2 and outcome == "still missing":
+                elapsed = 61
+                return httpx.Response(
+                    200,
+                    content=_search_response().content.replace(
+                        b">OK<", b">NO MATCHES<"
+                    ),
+                )
+            assert searches <= 2
+            return _search_response(
+                *((last_match,) if searches == 1 else (known_match, last_match))
+            )
+        assert request.url.path == _DOWNLOAD
+        uri = ElementTree.fromstring(request.content).findtext("playbackURI")
+        downloads.append(uri)
+        return httpx.Response(200, content=footage if uri == known else b"")
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    monkeypatch.setattr("app.hikvision.hikvision_archive.datetime", RecorderClock)
+    monkeypatch.setattr("app.hikvision.hikvision_archive._RECHECK_SECONDS", 0.001)
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await HikvisionArchive(http, ffmpeg).recording(
+            _OPENING, track_id=301, confirm_segment=confirm
+        )
+
+    assert searches == 2
+    if outcome == "available":
+        assert confirmations == [1, 2, 2]
+        assert downloads == [known, neighbor]
+        assert isinstance(result, ArchiveVideo) and not result.partial
+    elif outcome == "still missing":
+        assert confirmations == [1]
+        assert downloads == []
+        assert result == missing
+    else:
+        assert confirmations == [1, 2]
+        assert downloads == []
+        assert isinstance(result, ArchiveFailure) and result.invalidates_recording
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["ready", "still empty", "camera conflict"])
+async def test_empty_recording_can_be_rechecked_at_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    ffmpeg = await recording_ffmpeg()
+    if ffmpeg is None:
+        pytest.skip("A supported event recording build of FFmpeg is required")
+    source = tmp_path / "full.ps"
+    await _make_color_clip(ffmpeg, source, ending_seconds=26, test_pattern=True)
+    recording = _stamp_camera_clock(
+        source.read_bytes(), _OPENING - timedelta(seconds=4), stamps_per_second=32
+    )
+    initial = _URI.replace("175020Z", "175018Z")
+    complete = initial.replace("175030Z", "175052Z")
+    searches = 0
+    downloads: list[str | None] = []
+    age = 86
+
+    class RecorderClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(
+                (_OPENING + timedelta(seconds=age)).timestamp(), tz
+            )
+
+    async def confirm(_evidence: RecordingEvidence) -> bool:
+        return outcome != "camera conflict" or searches == 1
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal searches, age
+        if request.url.path == _SEARCH:
+            searches += 1
+            if searches == 1:
+                return _search_response(_match(initial, start="17:50:18"))
+            age = 87
+            return _search_response(_match(complete, start="17:50:18", end="17:50:52"))
+        assert request.url.path == _DOWNLOAD
+        uri = ElementTree.fromstring(request.content).findtext("playbackURI")
+        downloads.append(uri)
+        return httpx.Response(
+            200, content=recording if uri == complete and outcome == "ready" else b""
+        )
+
+    monkeypatch.setattr("app.hikvision.hikvision_archive.datetime", RecorderClock)
+    monkeypatch.setattr("app.hikvision.hikvision_archive._RECHECK_SECONDS", 0)
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await HikvisionArchive(http, ffmpeg).recording(
+            _OPENING, track_id=301, confirm_segment=confirm
+        )
+
+    assert searches == 2
+    if outcome == "camera conflict":
+        assert downloads == [initial]
+        assert isinstance(result, ArchiveFailure) and result.invalidates_recording
+    else:
+        assert downloads == [initial, complete]
+        if outcome == "ready":
+            assert isinstance(result, ArchiveVideo) and not result.partial
+        else:
+            assert result == ArchiveFailure(
+                "recording", "no verified recording", retryable=False
+            )
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(_FFMPEG is None, reason="FFmpeg is not installed")
 @pytest.mark.parametrize(
     "mode",
@@ -1046,6 +1967,12 @@ async def test_event_recording_rejects_offset_that_disagrees_with_archive() -> N
         "complete",
         "clock step",
         "growing",
+        "growing during partial preparation",
+        "growing with slow download",
+        "growing then search unavailable",
+        "growing then late camera check",
+        "growing then camera conflict",
+        "growing then oversized MP4",
         "growing with confirmed bounds",
         "growing with interrupted retry",
         "missing frames",
@@ -1059,8 +1986,14 @@ async def test_event_recording_uses_verified_camera_time(
         pytest.skip("A supported event recording build of FFmpeg is required")
     assert _FFMPEG is not None
     clip = tmp_path / "synthetic.mpg"
+    oversized_mp4 = mode == "growing then oversized MP4"
+    slow_download = mode == "growing with slow download"
     await _make_color_clip(
-        _FFMPEG, clip, ending_seconds=26, gap=mode == "missing frames"
+        _FFMPEG,
+        clip,
+        ending_seconds=26,
+        gap=mode == "missing frames",
+        audio_delay=0 if oversized_mp4 else None,
     )
     opening = _OPENING
     incomplete = b""
@@ -1079,7 +2012,7 @@ async def test_event_recording_uses_verified_camera_time(
             incomplete_downloads = 1
         else:
             await _make_color_clip(_FFMPEG, initial_clip, ending_seconds=2)
-            incomplete_downloads = 2
+            incomplete_downloads = 1 if oversized_mp4 else 2
         incomplete = _stamp_camera_clock(
             initial_clip.read_bytes(), opening - timedelta(seconds=4)
         )
@@ -1097,6 +2030,33 @@ async def test_event_recording_uses_verified_camera_time(
         monkeypatch.setattr(
             "app.hikvision.hikvision_archive._RECORDING_REDOWNLOAD_SECONDS", 0.01
         )
+
+    late_camera_check = mode in {
+        "growing then late camera check",
+        "growing then camera conflict",
+    }
+    simulates_partial = late_camera_check or mode in {
+        "growing during partial preparation",
+        "growing with slow download",
+        "growing then search unavailable",
+        "growing then oversized MP4",
+    }
+    elapsed = 56 if slow_download else 57
+    if simulates_partial:
+
+        class RecorderClock(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> Self:
+                return cls.fromtimestamp(
+                    (opening + timedelta(seconds=elapsed)).timestamp(), tz
+                )
+
+        monkeypatch.setattr("app.hikvision.hikvision_archive.datetime", RecorderClock)
+        monkeypatch.setattr(
+            "app.hikvision.hikvision_archive._RECORDING_REDOWNLOAD_SECONDS", 0
+        )
+    if oversized_mp4:
+        monkeypatch.setattr("app.hikvision.hikvision_archive._MAX_MP4_BYTES", 24_000)
 
     def camera_elapsed(elapsed: float) -> float:
         if elapsed > 9:
@@ -1124,10 +2084,21 @@ async def test_event_recording_uses_verified_camera_time(
     )
     calls: list[str] = []
 
+    async def confirm(_evidence: RecordingEvidence) -> bool:
+        nonlocal elapsed
+        if late_camera_check and _DOWNLOAD in calls:
+            elapsed = 88
+            return mode != "growing then camera conflict"
+        return True
+
     def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal elapsed
         calls.append(request.url.path)
         root = ElementTree.fromstring(request.content)
         if request.url.path == _SEARCH:
+            if mode == "growing then search unavailable" and _DOWNLOAD in calls:
+                elapsed = 87
+                return httpx.Response(503)
             assert root.findtext(".//trackID") == "301"
             assert root.findtext(".//startTime") == (
                 opening - timedelta(seconds=6)
@@ -1139,9 +2110,11 @@ async def test_event_recording_uses_verified_camera_time(
             return _search_response(match)
         assert request.url.path == _DOWNLOAD
         assert root.findtext("playbackURI") == uri
-        if incomplete_downloads:
+        if incomplete_downloads and not simulates_partial:
             assert datetime.now(opening.tzinfo) >= opening + timedelta(seconds=27)
         download_number = calls.count(_DOWNLOAD)
+        if slow_download:
+            elapsed = 88
         if mode == "growing with interrupted retry" and download_number == 2:
             return httpx.Response(503)
         body = incomplete if download_number <= incomplete_downloads else recording
@@ -1150,7 +2123,31 @@ async def test_event_recording_uses_verified_camera_time(
     async with httpx.AsyncClient(
         base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
     ) as http:
-        result = await HikvisionArchive(http, _FFMPEG).recording(opening, track_id=301)
+        result = await HikvisionArchive(http, _FFMPEG).recording(
+            opening,
+            track_id=301,
+            confirm_segment=confirm if late_camera_check else None,
+        )
+    if mode == "growing then camera conflict":
+        assert calls == [_SEARCH, _DOWNLOAD, _SEARCH]
+        assert isinstance(result, ArchiveFailure) and result.invalidates_recording
+        return
+    if slow_download or mode in {
+        "growing then search unavailable",
+        "growing then late camera check",
+    }:
+        assert calls == (
+            [_SEARCH, _DOWNLOAD] if slow_download else [_SEARCH, _DOWNLOAD, _SEARCH]
+        )
+        assert isinstance(result, ArchiveVideo)
+        assert result.partial
+        return
+    if oversized_mp4:
+        assert calls.count(_DOWNLOAD) == 2
+        assert isinstance(result, ArchiveVideo), result
+        assert result.partial and result.mp4[4:8] == b"ftyp"
+        assert len(result.mp4) <= 24_000
+        return
     if mode == "growing with interrupted retry":
         assert calls.count(_DOWNLOAD) == 3
     elif incomplete_downloads:
@@ -1452,9 +2449,7 @@ async def test_recording_preserves_the_result_when_a_download_is_stopped(
         def now(cls, tz: tzinfo | None = None) -> Self:
             return cls.fromtimestamp(archive_now.timestamp(), tz)
 
-    async def confirm_segment(
-        _fingerprint: str, _end: datetime
-    ) -> bool | ArchiveFailure:
+    async def confirm_segment(_evidence: RecordingEvidence) -> bool | ArchiveFailure:
         nonlocal confirmations, archive_now
         confirmations += 1
         if stop == "late confirmation" and confirmations == 2:

@@ -8,11 +8,12 @@ import json
 import multiprocessing
 import os
 import sqlite3
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Self
 from unittest.mock import Mock, patch
@@ -39,7 +40,9 @@ from app.hikvision.hikvision_archive import (
     ArchiveCollage,
     ArchiveFailure,
     ArchiveVideo,
+    ConfirmRecording,
     HikvisionArchive,
+    RecordingTimings,
     recording_end_at,
 )
 from app.hikvision.hikvision_client import (
@@ -334,11 +337,13 @@ async def test_recording_button_requires_supported_ffmpeg_at_startup(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("bot_app", "bridge"),
+    ("bot_app", "bridge", "partial_clip"),
     [
-        pytest.param(_recording_config, "fixture-go2rtc", id="no-turn-credentials"),
         pytest.param(
-            partial(_recording_config, turn=_TURN_CONFIG), None, id="no-go2rtc"
+            _recording_config, "fixture-go2rtc", False, id="no-turn-credentials"
+        ),
+        pytest.param(
+            partial(_recording_config, turn=_TURN_CONFIG), None, True, id="no-go2rtc"
         ),
     ],
     indirect=["bot_app"],
@@ -349,9 +354,11 @@ async def test_alert_keeps_collage_and_playable_recording_without_webrtc(
     camera_events: asyncio.Queue[CameraEvent],
     monkeypatch: pytest.MonkeyPatch,
     bridge: str | None,
+    partial_clip: bool,
 ) -> None:
     app, calls, _ = bot_app
     archive_ready = asyncio.Event()
+    video_ready = asyncio.Event()
     telegram_request = HTTPXRequest.do_request
     jpeg, mp4 = b"fixture-jpeg", b"fixture-mp4"
 
@@ -367,7 +374,10 @@ async def test_alert_keeps_collage_and_playable_recording_without_webrtc(
     async def recording(
         self: HikvisionArchive, occurred_at: datetime, **kwargs: Any
     ) -> ArchiveVideo:
-        return ArchiveVideo(mp4)
+        await video_ready.wait()
+        return ArchiveVideo(
+            mp4, partial=partial_clip, timings=RecordingTimings(mp4_seconds=11.8)
+        )
 
     async def request(
         self: HTTPXRequest,
@@ -425,16 +435,54 @@ async def test_alert_keeps_collage_and_playable_recording_without_webrtc(
         async with httpx.AsyncClient(
             base_url=agent.local_origin, trust_env=False
         ) as client:
-            path = button["url"].removeprefix(_ORIGIN) + "/video.mp4"
+            page_path = button["url"].removeprefix(_ORIGIN)
+            headers = agent.forwarded_headers(_VIEWERS[0])
+            pending = await client.get(page_path, headers=headers)
+            assert pending.status_code == 202
+            assert "url=?preparing=1" in pending.text
+            video_ready.set()
+            async with asyncio.timeout(3):
+                while (
+                    result := await client.get(
+                        page_path + "?preparing=1", headers=headers
+                    )
+                ).status_code == 202:
+                    await _SLEEP(0.005)
+            assert result.status_code == 200
+            partial_note = translate("hikvision.viewer.recording_partial")
+            assert (partial_note in result.text) is partial_clip
+            assert result.text.index("</video>") < result.text.index(
+                translate("hikvision.viewer.recording_time_mp4").format(seconds="11,8")
+            )
+            for key in ("total", "frames", "queue", "archive"):
+                label = translate(f"hikvision.viewer.recording_time_{key}").split(
+                    "{seconds}"
+                )[0]
+                assert label in result.text
+            cached_note = translate("hikvision.viewer.recording_cached")
+            assert cached_note not in result.text
             for viewer in _VIEWERS:
                 headers = agent.forwarded_headers(viewer)
-                async with asyncio.timeout(3):
-                    while (
-                        response := await client.get(path, headers=headers)
-                    ).status_code == 202:
-                        await _SLEEP(0.005)
-                assert response.status_code == 200
-                assert response.content == mp4
+                cached = await client.get(page_path, headers=headers)
+                assert cached.status_code == 200
+                assert cached_note in cached.text
+                mp4_path = page_path + "/video.mp4"
+                version = sha256(mp4).hexdigest()
+                assert mp4_path + f"?v={version}" in cached.text
+                response = await client.get(
+                    mp4_path,
+                    params={"v": version},
+                    headers={**headers, "Range": "bytes=0-1"},
+                )
+                assert response.status_code == 206
+                assert response.content == mp4[:2]
+                stale = await client.get(
+                    mp4_path,
+                    params={"v": sha256(b"previous-mp4").hexdigest()},
+                    headers={**headers, "Range": "bytes=0-1"},
+                )
+                assert stale.status_code == 412
+                assert stale.content == b""
     finally:
         await app.stop()
 
@@ -2537,17 +2585,19 @@ async def test_archive_failure_controls_when_the_recording_can_be_retried(
         occurred_at: datetime,
         *,
         track_id: int,
-        confirm_segment: Callable[[str, datetime], Awaitable[bool]],
+        confirm_segment: ConfirmRecording,
     ) -> ArchiveVideo | ArchiveFailure:
         nonlocal calls
         calls += 1
         if calls == 1 and failure.invalidates_recording:
             return failure
         segment = "fixture-b" if archive_changed and calls > 1 else "fixture-a"
-        if not await confirm_segment(segment, occurred_at + timedelta(seconds=16)):
-            return ArchiveFailure(
-                "search", "recording evidence changed", retryable=False
-            )
+        confirmation = await confirm_segment(
+            ((segment, occurred_at + timedelta(seconds=16)),)
+        )
+        if isinstance(confirmation, ArchiveFailure):
+            return confirmation
+        assert confirmation
         return failure if calls == 1 else ArchiveVideo(b"fixture-mp4")
 
     monkeypatch.setattr(HikvisionClient, "camera_sources", sources)
@@ -3068,11 +3118,11 @@ async def test_recording_rejects_camera_change_during_archive_fetch(
         occurred_at: datetime,
         *,
         track_id: int,
-        confirm_segment: Callable[[str, datetime], Awaitable[bool | ArchiveFailure]],
+        confirm_segment: ConfirmRecording,
     ) -> ArchiveVideo | ArchiveFailure:
         nonlocal source, downloads
         assert (occurred_at, track_id) == (opening, 201)
-        if await confirm_segment("fixture-segment", opening) is not True:
+        if await confirm_segment((("fixture-segment", opening),)) is not True:
             assert search_conflict
             return ArchiveFailure(
                 "search",
@@ -3095,7 +3145,7 @@ async def test_recording_rejects_camera_change_during_archive_fetch(
             )
         source = CameraSource("fixture-other", 1)
         if scenario == "redownload":
-            decision = await confirm_segment("fixture-segment", opening)
+            decision = await confirm_segment((("fixture-segment", opening),))
             if isinstance(decision, ArchiveFailure):
                 return decision
             assert decision
@@ -3148,6 +3198,129 @@ async def test_recording_rejects_camera_change_during_archive_fetch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("alternating_parts", [False, True])
+async def test_recording_link_recovers_after_catalog_omits_a_known_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alternating_parts: bool
+) -> None:
+    opening = datetime(2026, 1, 1, tzinfo=UTC)
+    catalog_ready = asyncio.Event()
+    calls = 0
+    left = ("fixture-earlier", opening + timedelta(seconds=14))
+    right = ("fixture-later", opening + timedelta(seconds=33))
+    catalogs = (
+        ((left,), (right,), (left, right))
+        if alternating_parts
+        else ((left, right), (left,), (left, right))
+    ) + ((left, (right[0], right[1] - timedelta(seconds=1))),)
+    result = ArchiveVideo(b"fixture-complete")
+
+    async def sources(self: HikvisionClient) -> dict[int, CameraSource]:
+        catalog_ready.set()
+        return {2: CameraSource("fixture-device", 1, "Entry")}
+
+    async def recording(
+        self: HikvisionArchive,
+        occurred_at: datetime,
+        *,
+        track_id: int,
+        confirm_segment: ConfirmRecording,
+    ) -> ArchiveVideo | ArchiveFailure:
+        nonlocal calls
+        calls += 1
+        assert (occurred_at, track_id) == (opening, 201)
+        decision = await confirm_segment(catalogs[calls - 1])
+        if isinstance(decision, ArchiveFailure):
+            assert decision.awaiting_segment == (alternating_parts and calls == 2)
+            return decision
+        if not decision:
+            return ArchiveFailure(
+                "search",
+                "recording evidence changed",
+                retryable=False,
+                invalidates_recording=True,
+            )
+        if calls == 1:
+            return ArchiveFailure("download", "HTTP 503", 503)
+        if calls == 2:
+            return ArchiveVideo(b"fixture-partial", partial=True)
+        return result
+
+    monkeypatch.setattr("app.bot.hikvision_recording.time", lambda: opening.timestamp())
+    monkeypatch.setattr(HikvisionClient, "camera_sources", sources)
+    monkeypatch.setattr(HikvisionArchive, "recording", recording)
+    config = _recording_config(tmp_path).hikvision
+    assert config is not None
+
+    service = HikvisionRecordings(config, tmp_path)
+    await service.start()
+    try:
+        await asyncio.wait_for(catalog_ready.wait(), timeout=2)
+        token = service.register(CameraEvent(2, opening, EventKind.INTRUSION, "Entry"))
+        assert token is not None
+        assert await service.media(token) is RecordingStatus.RETRY_LATER
+    finally:
+        await service.stop()
+
+    incomplete = (
+        RecordingStatus.RETRY_LATER
+        if alternating_parts
+        else ArchiveVideo(b"fixture-partial", partial=True)
+    )
+    for expected in (incomplete, result):
+        restarted = HikvisionRecordings(config, tmp_path)
+        await restarted.start()
+        try:
+            assert await restarted.media(token) == expected
+        finally:
+            await restarted.stop()
+    assert calls == 3
+
+    # The previous release checks the exact table names and reads only the
+    # original fingerprint/end pair when it verifies the first file.
+    with (
+        closing(
+            sqlite3.connect(tmp_path / HIKVISION_RECORDING_LINKS_FILENAME)
+        ) as previous,
+        previous,
+    ):
+        assert set(
+            previous.execute(
+                "SELECT type, name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
+            )
+        ) == {
+            ("table", "recording_links"),
+            ("table", "recording_camera_evidence"),
+            ("table", "recording_segments"),
+        }
+        left_end = left[1].isoformat(timespec="microseconds")
+        assert (
+            previous.execute(
+                "SELECT 1 FROM recording_segments WHERE token = ? "
+                "AND (fingerprint != ? OR archive_end > ?)",
+                (token, left[0], left_end),
+            ).fetchone()
+            is None
+        )
+        assert (
+            previous.execute(
+                "UPDATE recording_segments SET archive_end = ? "
+                "WHERE token = ? AND fingerprint = ? AND archive_end <= ?",
+                (left_end, token, left[0], left_end),
+            ).rowcount
+            == 1
+        )
+
+    # Returning to the new release must still recognize a shortened neighbor.
+    restarted = HikvisionRecordings(config, tmp_path)
+    await restarted.start()
+    try:
+        assert await restarted.media(token) is RecordingStatus.UNAVAILABLE
+    finally:
+        await restarted.stop()
+    assert calls == 4
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("second_segment", ["fixture-a", "fixture-b"])
 async def test_recording_preserves_segment_conflict_during_catalog_outage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_segment: str
@@ -3173,7 +3346,7 @@ async def test_recording_preserves_segment_conflict_during_catalog_outage(
         occurred_at: datetime,
         *,
         track_id: int,
-        confirm_segment: Callable[[str, datetime], Awaitable[bool | ArchiveFailure]],
+        confirm_segment: ConfirmRecording,
     ) -> ArchiveVideo | ArchiveFailure:
         nonlocal attempts, catalog_outage
         attempts += 1
@@ -3181,7 +3354,9 @@ async def test_recording_preserves_segment_conflict_during_catalog_outage(
         segment = second_segment if attempts == 2 else "fixture-a"
         catalog_outage = attempts == 2
         try:
-            decision = await confirm_segment(segment, opening + timedelta(seconds=12))
+            decision = await confirm_segment(
+                ((segment, opening + timedelta(seconds=12)),)
+            )
         finally:
             catalog_outage = False
         if isinstance(decision, ArchiveFailure):
@@ -3322,10 +3497,10 @@ async def test_recording_rechecks_original_camera_after_catalog_outage(
         occurred_at: datetime,
         *,
         track_id: int,
-        confirm_segment: Callable[[str, datetime], Awaitable[bool]],
+        confirm_segment: ConfirmRecording,
     ) -> ArchiveVideo | ArchiveFailure:
         reads.append((occurred_at, track_id))
-        assert await confirm_segment("fixture-segment", occurred_at)
+        assert await confirm_segment((("fixture-segment", occurred_at),)) is True
         return ArchiveFailure("download", "HTTP 503", 503) if archive_fails else clip
 
     monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)

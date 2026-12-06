@@ -611,9 +611,14 @@ When remote viewing is ready, the camera alert can include an event recording
 link. It refers to that alert's first trigger and remains the same when the bot
 adds event lines or a collage. An allowed viewer can open the link for 24 hours
 to request a 30-second clip, from three seconds before the first event to 27
-seconds after it. The clip includes audio from the same interval when the archive
-has an audio track. For supported Hikvision archives, the bot corrects a stable
-audio clock offset when the packets and track coverage agree throughout the file.
+seconds after it. If the interval spans two adjacent archive files, the viewer
+joins them when it can verify continuous footage. If the full interval is
+unavailable, it may show a verified excerpt that contains the event and display
+“Доступна лише частина запису”. The clip includes audio from the same interval
+when the archive has an audio track. If only one file supplies audio in a
+joined clip, that audio stays at its original position. For supported Hikvision
+archives, the bot corrects a stable audio clock offset when the packets and track
+coverage agree throughout the file.
 Other recordings use the original audio timestamps. Recordings require a known
 recorder channel, verified archive timing and FFmpeg. The bot retains and rechecks
 the available camera identifiers, including a serial number or port reported on
@@ -633,14 +638,21 @@ details, including after a bot restart. When preparing a clip, the viewer
 rechecks the camera catalog before each segment download and after rendering.
 Temporary working files are removed after preparation. The finished MP4 is
 limited to 32 MiB. Repeated requests can use the verified clip from the in-memory
-cache for up to two minutes.
+cache for up to two minutes. The page shows the preparation times below the
+video, including the wait for the end of the recording, the preparation queue,
+archive requests and retries, and MP4 preparation and verification. It also
+indicates when the page opened with a clip that was already prepared. If the
+player cannot continue after the cached clip was replaced, reopen the recording
+page to load the new video.
 The recorder manages retention of its original footage. If the catalog
 temporarily omits a channel or a detail needed to confirm an already stored
 link, the link remains available for another attempt. The known limitations
 below cover cases where a new link may fail before it is stored.
 New camera identifiers require confirmation against the details saved for
-the original event. A repeated request must still match any previously
-confirmed archive segment. The viewer checks the
+the original event. If a search returns only different archive files and
+does not confirm a conflict, the viewer waits for a known file. Opening the
+same link again can recover the clip when the catalog returns that file.
+The viewer checks the
 offset in the camera event against the recorder's Kyiv archive time and
 withholds an excerpt if its decoded frames contain a gap. While the recorder
 may still be writing the footage, the bot retries an incomplete download
@@ -897,12 +909,66 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
   until there is a recorder sample or a targeted approach that preserves
   normal clip decoding time. See
   [recording rendering](../app/hikvision/hikvision_archive.py).
-- **Event recording across an archive file boundary.** The viewer requires one
-  archive file to cover the requested clip. It reports the recording as
-  unavailable when the interval spans two adjacent files, even if they cover
-  the full interval together. This was reproduced offline. Joining files is
-  deferred because it requires verifying the continuity of video and audio at
-  the boundary. See [archive search](../app/hikvision/hikvision_archive.py#L376).
+- **Reload after waiting for an event recording.** If the player reached its
+  prepared page through automatic refresh, manually reloading that URL can omit
+  the cache note. The video and preparation times are still available. Open
+  the original Telegram button to see the cache note. See
+  [recording page](../app/bot/hikvision_viewer.py).
+- **An open player requests a clip that has changed.** If a full or partial
+  recording leaves the cache and the next preparation produces different
+  bytes, a player holding the older version can stop during playback or seeking.
+  Reopen the Telegram button to load the new version. The viewer rejects the
+  old byte-range request to avoid combining different versions. Automatic
+  recovery is deferred because this requires eviction, changed video and an
+  additional player request. See [MP4 delivery](../app/bot/hikvision_viewer.py).
+- **Retries and per-file size limits.** If a download exceeds 96 MiB on a retry,
+  the viewer can report an unavailable recording even after preparing a usable
+  excerpt. If the first part of a fresh recording by itself exceeds the 32 MiB
+  MP4 limit before reaching the event, the viewer can stop before preparing the
+  second part. These cases were reproduced with controlled input sizes and are
+  deferred. See [archive preparation](../app/hikvision/hikvision_archive.py).
+- **Slow download of a neighboring archive file.** A slow second download can
+  exhaust the shared 60-second preparation budget even when the first file
+  already contains the full clip. The viewer then reports that the recording
+  is unavailable. Reopen the same Telegram link to try again. This was
+  reproduced with a simulated recorder. Changing the preparation order is
+  deferred because it requires rechecking how conflicting files are detected.
+  See [archive preparation](../app/hikvision/hikvision_archive.py#L695).
+- **Event time exactly matches the first timestamp after a file boundary.**
+  If that camera timestamp was rounded to the event time, a short gap around
+  the event can still pass the join checks. This was reproduced
+  with synthetic footage. A stricter check could reject continuous footage
+  when the recorder reports timestamps at that precision. See
+  [camera timestamp mapping](../app/hikvision/hikvision_timing.py).
+- **Event falls within milliseconds after a file boundary.** The recorder's
+  timestamp rounding can make continuous source files appear to have a gap
+  at the join. The viewer can report that the recording is unavailable if it
+  cannot verify coverage of the event. This was reproduced with synthetic
+  footage when the event occurred 5 ms after the boundary. Improving the join
+  requires distinguishing rounding from missing frames. See
+  [archive preparation](../app/hikvision/hikvision_archive.py).
+- **A brief change in frame rate near the event.** The viewer uses neighboring
+  frames to confirm a slower cadence. It may still reject video if the change
+  is too brief to distinguish from dropped frames. See
+  [event frame coverage](../app/hikvision/hikvision_archive.py).
+- **The only available file starts within one camera clock tick after the event.**
+  Its first timestamp can round to the event time, allowing the viewer to
+  show an excerpt whose first frame is slightly later. This was reproduced
+  with a 25 ms offset in synthetic footage. Rejecting this timestamp outright
+  could also reject genuine events at the start of a file. See
+  [camera timestamp mapping](../app/hikvision/hikvision_timing.py).
+- **Previously invalidated recording links.** If an earlier version already
+  marked a link invalid, the link can stay unavailable for the rest of its
+  24-hour lifetime. The stored flag does not distinguish a split archive
+  from failed camera or time verification, so the viewer preserves it. See
+  [archive evidence](../app/bot/hikvision_recording.py).
+- **Archive search omits a file and extends its neighbor.** If the recorder
+  temporarily omits a known file and extends a neighboring file into its
+  interval, the viewer may return the extended recording if it passes the
+  current camera and decoded time checks. When the response includes both
+  overlapping files, the viewer rejects the recording. This was reproduced
+  with a simulated catalog. Tracking historical interval starts is deferred.
+  See [archive evidence](../app/bot/hikvision_recording.py).
 - **Recording links after a manual camera rename.** The cached camera name can
   cause a new recording link to be rejected. This mismatch does not refresh the
   catalog, so later links from the same camera can also fail until another event

@@ -6,14 +6,14 @@ import asyncio
 import os
 import re
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from hashlib import sha256
 from http import HTTPStatus
 from ipaddress import ip_address
-from itertools import groupby, pairwise
+from itertools import groupby, islice, pairwise
 from pathlib import Path
 from shutil import which
 from statistics import median
@@ -33,7 +33,8 @@ from app.hikvision.hikvision_timing import (
     VideoFrameWindow,
     archive_audio_offset,
     frame_windows,
-    recording_bounds,
+    recording_span,
+    recording_timing,
 )
 
 _SEARCH_PATH = "/ISAPI/ContentMgmt/search"
@@ -61,6 +62,8 @@ _SEEK_LEAD_SECONDS = 2
 _RECHECK_SECONDS = 2
 _RECORDING_REDOWNLOAD_SECONDS = 4
 _MAX_RECORDING_REDOWNLOAD_SECONDS = 16
+_PARTIAL_RECORDING_PREPARATION_SECONDS = 30
+_MAX_RECORDING_PARTS = 2
 _FRAME_OFFSETS_SECONDS = (-1, 1, 6)
 _RECORDING_BEFORE_SECONDS = 3
 _RECORDING_AFTER_SECONDS = 27
@@ -69,7 +72,11 @@ _RECORDING_PROBE_DURATION_US = (
     VIDEO_PTS_MODULUS * 1_000_000 // VIDEO_CLOCK_TICKS_PER_SECOND
 )
 _RECORDING_DURATION_TOLERANCE_SECONDS = 0.25
+_RECORDING_JOIN_CLOCK_TOLERANCE_SECONDS = 1 / 32
+_MAX_RECORDING_JOIN_TAIL_SECONDS = 1
 _RECORDING_GAP_TOLERANCE_SECONDS = 0.5
+_RECORDING_PTS_ROUNDING_TOLERANCE_TICKS = 1
+_RECORDING_CADENCE_INTERVALS = 3
 _MAX_RECORDING_FRAME_GAP_SECONDS = 1
 _RECORDING_GAP_FRAME_PERIODS = 4
 _SEARCH_BEFORE_SECONDS = 3
@@ -160,12 +167,44 @@ class ArchiveCollage:
 
 
 @dataclass(frozen=True, slots=True)
+class RecordingTimings:
+    """
+    Elapsed preparation stages in seconds for a finished event recording.
+    """
+
+    frame_wait_seconds: float = 0.0
+    queue_seconds: float = 0.0
+    archive_seconds: float = 0.0
+    mp4_seconds: float = 0.0
+
+    @property
+    def total_seconds(self) -> float:
+        """
+        Add the elapsed stages of the completed preparation.
+
+        :return: Total wait from queuing the request to preparing the video.
+        """
+        return (
+            self.frame_wait_seconds
+            + self.queue_seconds
+            + self.archive_seconds
+            + self.mp4_seconds
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ArchiveVideo:
     """
     A verified event excerpt in a browser-playable MP4 container.
     """
 
     mp4: bytes = field(repr=False)
+    partial: bool = False
+    timings: RecordingTimings = field(default_factory=RecordingTimings, compare=False)
+
+
+type RecordingEvidence = tuple[tuple[str, datetime], ...]
+type ConfirmRecording = Callable[[RecordingEvidence], Awaitable[bool | ArchiveFailure]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,11 +222,24 @@ class ArchiveFailure:
     timings: ArchiveTimings = field(
         default_factory=ArchiveTimings, repr=False, compare=False
     )
+    _mp4_limit_reached: bool = field(default=False, repr=False, compare=False)
+    awaiting_segment: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass(slots=True)
 class _RecordingProgress:
     waiting_failure: ArchiveFailure | None = None
+    fallback: ArchiveVideo | None = None
+    mp4_seconds: float = 0.0
+
+    @contextmanager
+    def measure_mp4(self) -> Iterator[None]:
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        try:
+            yield
+        finally:
+            self.mp4_seconds += clock() - started
 
 
 @dataclass(slots=True)
@@ -242,6 +294,19 @@ class _OversizedRecording(Exception):
     Stop a download once the recording exceeds the byte limit.
     """
 
+    def __init__(self, *, excerpt: ArchiveVideo | None = None) -> None:
+        super().__init__()
+        self._excerpt = excerpt
+
+    @property
+    def excerpt(self) -> ArchiveVideo | None:
+        """
+        Return the independently verified excerpt from an adjacent file.
+
+        :return: Verified excerpt, if one was prepared before stopping.
+        """
+        return self._excerpt
+
 
 type _RecordingKey = tuple[str, datetime, tuple[tuple[str, str], ...]]
 
@@ -252,6 +317,99 @@ class _Segment:
     start: datetime
     end: datetime
     recording_key: _RecordingKey
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordingPart:
+    clip: Path
+    start: datetime
+    end: datetime
+    bounds: tuple[int, int]
+    audio_offset: int
+    event_pts: tuple[int, int] | None
+
+    @property
+    def trimmed_event_pts(self) -> tuple[int, int] | None:
+        if self.event_pts is None:
+            return None
+        first, last = self.event_pts
+        return (
+            self.event_pts
+            if 0 <= first <= last < self.bounds[1] - self.bounds[0]
+            else None
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordingStreams:
+    video_size: str
+    audio_layout: str
+    audio_samples: int
+    audio_bounds: tuple[int, int] | None
+    audio_gap_seconds: float
+    video_frames: list[tuple[int, int]]
+    largest_video_gap_seconds: float
+    frame_period_seconds: float
+
+    def contains(
+        self,
+        event_pts: tuple[int, int],
+        *,
+        shift: int = 0,
+        source_parts: Sequence[_RecordingStreams] = (),
+    ) -> bool:
+        first, last = (tick + shift for tick in event_pts)
+        covered_through: int | None = None
+        # The container can hold a frame on screen across a hole in the source.
+        # The join retains each source's cadence, including when it changes at the seam.
+        frames = iter(self.video_frames)
+        for source in source_parts or (self,):
+            period = round(source.frame_period_seconds * VIDEO_CLOCK_TICKS_PER_SECOND)
+            for index, (pts, duration) in enumerate(
+                islice(frames, len(source.video_frames))
+            ):
+                # Adjacent decoded timestamps can differ by one MPEG tick after rounding.
+                if pts > first and (
+                    covered_through is None
+                    or pts - covered_through > _RECORDING_PTS_ROUNDING_TOLERANCE_TICKS
+                ):
+                    return False
+                cadence = (
+                    _local_frame_period(source.video_frames, index, period)
+                    if duration > period
+                    else period
+                )
+                end = pts + min(duration, cadence)
+                covered_through = (
+                    end if covered_through is None else max(covered_through, end)
+                )
+                if covered_through > last:
+                    return True
+        return False
+
+
+def _local_frame_period(
+    frames: Sequence[tuple[int, int]], index: int, period: int
+) -> int:
+    interval = min(index, len(frames) - 2)
+    candidate = frames[interval + 1][0] - frames[interval][0]
+    if candidate <= period:
+        return period
+    # Require consecutive matching intervals so a lone missing frame does not
+    # look like a change in cadence. Use the source PTS before any join shifts.
+    windows = range(
+        max(0, interval - _RECORDING_CADENCE_INTERVALS + 1),
+        min(interval, len(frames) - _RECORDING_CADENCE_INTERVALS - 1) + 1,
+    )
+    for start in windows:
+        window = frames[start : start + _RECORDING_CADENCE_INTERVALS + 1]
+        if all(
+            abs(right[0] - left[0] - candidate)
+            <= _RECORDING_PTS_ROUNDING_TOLERANCE_TICKS
+            for left, right in pairwise(window)
+        ):
+            return candidate
+    return period
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,18 +440,25 @@ class _FFmpeg:
         self._slots = slots
 
     async def run(
-        self, *args: str, seek_timed_out: asyncio.Event | None = None
+        self,
+        *args: str,
+        seek_timed_out: asyncio.Event | None = None,
+        timeout_seconds: int = _DECODER_BUDGET_SECONDS,
     ) -> bool:
         """
         Run FFmpeg within the archive's shared process limit.
 
         :param args: FFmpeg arguments.
         :param seek_timed_out: Shared timeout signal for a group of short seeks.
+        :param timeout_seconds: Maximum run time for this FFmpeg process.
         :return: Whether FFmpeg exited successfully.
         """
         async with self._slots:
             return await _run_ffmpeg(
-                self._executable, *args, seek_timed_out=seek_timed_out
+                self._executable,
+                *args,
+                seek_timed_out=seek_timed_out,
+                timeout_seconds=timeout_seconds,
             )
 
 
@@ -320,16 +485,15 @@ class HikvisionArchive:
         opened_at: datetime,
         *,
         track_id: int,
-        confirm_segment: Callable[[str, datetime], Awaitable[bool | ArchiveFailure]]
-        | None = None,
+        confirm_segment: ConfirmRecording | None = None,
     ) -> ArchiveVideo | ArchiveFailure:
         """
         Load a continuous excerpt around the first event from its verified track.
 
         :param opened_at: First event timestamp carrying its recorder offset.
         :param track_id: Verified recorder archive track.
-        :param confirm_segment: Optional check before a segment download. False
-            rejects the recording ID or end time; a failure can report a
+        :param confirm_segment: Optional check of archive evidence before downloading.
+            False rejects a recording ID or end time; a failure can report a
             temporarily unavailable or changed camera.
         :return: Verified MP4 bytes or safe failure details.
         """
@@ -366,9 +530,21 @@ class HikvisionArchive:
                     await asyncio.sleep(remaining)
             stage = "queue"
             async with asyncio.timeout(_ARCHIVE_BUDGET_SECONDS), self._slots:
-                return await self._recording_interval(
-                    track_id, lower, upper, end_utc, confirm_segment, progress
+                result = await self._recording_interval(
+                    track_id,
+                    lower,
+                    upper,
+                    origin.astimezone(zone).replace(tzinfo=None),
+                    end_utc,
+                    confirm_segment,
+                    progress,
                 )
+                if isinstance(result, ArchiveVideo):
+                    return replace(
+                        result,
+                        timings=RecordingTimings(mp4_seconds=progress.mp4_seconds),
+                    )
+                return result
         except _OversizedRecording:
             return ArchiveFailure(
                 "download",
@@ -376,6 +552,11 @@ class HikvisionArchive:
                 retryable=False,
             )
         except _FFmpegTimeout:
+            if progress.fallback is not None:
+                return replace(
+                    progress.fallback,
+                    timings=RecordingTimings(mp4_seconds=progress.mp4_seconds),
+                )
             return ArchiveFailure("decode", "FFmpeg timeout", retryable=False)
         except AmbiguousFrameTime:
             return ArchiveFailure(
@@ -385,6 +566,11 @@ class HikvisionArchive:
                 invalidates_recording=True,
             )
         except TimeoutError:
+            if progress.fallback is not None:
+                return replace(
+                    progress.fallback,
+                    timings=RecordingTimings(mp4_seconds=progress.mp4_seconds),
+                )
             return progress.waiting_failure or ArchiveFailure("recording", "deadline")
         except httpx.HTTPError as error:
             return _http_failure("recording", error)
@@ -398,126 +584,305 @@ class HikvisionArchive:
         track_id: int,
         lower: datetime,
         upper: datetime,
+        opening: datetime,
         end_utc: datetime,
-        confirm_segment: Callable[[str, datetime], Awaitable[bool | ArchiveFailure]]
-        | None,
+        confirm_segment: ConfirmRecording | None,
         progress: _RecordingProgress,
     ) -> ArchiveVideo | ArchiveFailure:
         observed: dict[_RecordingKey, _Segment] = {}
-        downloaded: _Segment | None = None
+        downloaded: tuple[_Segment, ...] = ()
         retry_after: datetime | None = None
         retry_delay = _RECORDING_REDOWNLOAD_SECONDS
         failure: ArchiveFailure | None = None
+        missing_segment: ArchiveFailure | None = None
         pending_until = end_utc + timedelta(seconds=_ARCHIVE_BUDGET_SECONDS)
+        partial_after = pending_until - timedelta(
+            seconds=_PARTIAL_RECORDING_PREPARATION_SECONDS
+        )
+        tried_partial = False
         with TemporaryDirectory(prefix="hikvision-event-") as folder:
             directory = Path(folder)
-            input_file = directory / "recording.ps"
             while True:
-                matches = await self._search(track_id, (lower, upper), interval=True)
-                if isinstance(matches, ArchiveFailure):
-                    return matches
-                for match in matches:
-                    previous = observed.get(match.recording_key)
-                    if previous is not None and match.end < previous.end:
-                        return ArchiveFailure(
-                            "search",
-                            "recording interval changed",
-                            retryable=False,
-                            invalidates_recording=True,
-                        )
-                    observed[match.recording_key] = match
-                if len(observed) > 1:
-                    return ArchiveFailure(
-                        "search",
-                        "unable to verify one continuous recording",
-                        retryable=False,
-                        invalidates_recording=True,
+                try:
+                    matches = await self._search(
+                        track_id, (lower, upper), interval=True
                     )
+                except httpx.HTTPError as error:
+                    if progress.fallback is None or not _temporary_recording_error(
+                        _http_failure("search", error).http_status
+                    ):
+                        raise
+                    if datetime.now(UTC) >= pending_until:
+                        return progress.fallback
+                    await asyncio.sleep(_RECHECK_SECONDS)
+                    continue
+                if isinstance(matches, ArchiveFailure):
+                    if (
+                        progress.fallback is not None
+                        and matches.retryable
+                        and _temporary_recording_error(matches.http_status)
+                    ):
+                        return progress.fallback
+                    return matches
+                matches = tuple(sorted(matches, key=lambda match: match.start))
+                current = observed.copy()
+                for match in matches:
+                    previous = current.get(match.recording_key)
+                    if previous is not None and match.end < previous.end:
+                        return _recording_conflict("recording interval changed")
+                    current[match.recording_key] = match
+                known = sorted(current.values(), key=lambda match: match.start)
+                if len(known) > _MAX_RECORDING_PARTS or any(
+                    left.end > right.start for left, right in pairwise(known)
+                ):
+                    return _recording_conflict("conflicting recording intervals")
                 now = datetime.now(UTC)
                 awaiting_recording = now < pending_until
+                allow_partial = now >= partial_after
                 redownload = (
                     awaiting_recording
                     and retry_after is not None
                     and retry_after <= now
                 )
-                if (
-                    matches
+                ready_to_download = (
+                    (len(matches) == len(known) or allow_partial)
                     and (failure is None or awaiting_recording)
-                    and (matches[0] != downloaded or redownload)
-                ):
-                    segment = matches[0]
-                    if confirm_segment is not None:
-                        confirmed = await confirm_segment(
-                            sha256(repr(segment.recording_key).encode()).hexdigest(),
-                            segment.end,
+                    and (
+                        matches != downloaded
+                        or redownload
+                        or (allow_partial and not tried_partial)
+                    )
+                )
+                if matches and (ready_to_download or missing_segment is not None):
+                    evidence = tuple(
+                        (
+                            sha256(repr(match.recording_key).encode()).hexdigest(),
+                            match.end,
                         )
-                        if isinstance(confirmed, ArchiveFailure):
-                            return confirmed
-                        if not confirmed:
-                            return ArchiveFailure(
-                                "search",
-                                "recording evidence changed",
-                                retryable=False,
-                                invalidates_recording=True,
+                        for match in matches
+                    )
+                    with TemporaryDirectory(dir=directory) as attempt:
+                        try:
+                            result = await self._prepare_recording_parts(
+                                matches,
+                                evidence,
+                                confirm_segment,
+                                lower,
+                                upper,
+                                opening,
+                                Path(attempt),
+                                progress,
+                                partial_after=partial_after,
+                                retry=(
+                                    (pending_until, failure)
+                                    if failure and missing_segment is None
+                                    else None
+                                ),
                             )
-                    if failure is not None and datetime.now(UTC) >= pending_until:
-                        return failure
-                    try:
-                        has_recording = await self._download(segment, input_file)
-                    except httpx.HTTPError as error:
-                        download_failure = _http_failure("recording", error)
-                        status = download_failure.http_status
-                        temporary = (
-                            status is None
-                            or status >= HTTPStatus.INTERNAL_SERVER_ERROR
-                            or status
-                            in {
-                                HTTPStatus.REQUEST_TIMEOUT,
-                                HTTPStatus.TOO_MANY_REQUESTS,
-                            }
-                        )
-                        if failure is None or not temporary:
-                            return download_failure
-                        failure = download_failure
-                        has_recording = False
-                    if has_recording:
-                        reading = asyncio.create_task(
-                            asyncio.to_thread(input_file.read_bytes)
-                        )
-                        recording = await _wait_for_file_user(reading)
-                        bounds = await asyncio.to_thread(
-                            recording_bounds, recording, lower, upper
-                        )
-                        if bounds is not None:
-                            audio_offset = await asyncio.to_thread(
-                                archive_audio_offset, recording, bounds
-                            )
-                            with TemporaryDirectory(dir=directory) as render_folder:
-                                result = await _render_recording(
-                                    self._ffmpeg,
-                                    input_file,
-                                    bounds,
-                                    Path(render_folder),
-                                    audio_offset=audio_offset,
-                                )
-                            if isinstance(result, ArchiveVideo) or not result.retryable:
+                        except _OversizedRecording as error:
+                            if error.excerpt is None:
+                                raise
+                            return error.excerpt
+                        except httpx.HTTPError as error:
+                            missing_segment = None
+                            result = _http_failure("recording", error)
+                            status = result.http_status
+                            if (
+                                status == HTTPStatus.NOT_FOUND
+                                and progress.fallback is not None
+                            ):
+                                return progress.fallback
+                            if not (
+                                _temporary_recording_error(status)
+                                or (len(matches) > 1 and status == HTTPStatus.NOT_FOUND)
+                            ) or (len(matches) == 1 and failure is None):
                                 return result
-                            failure = replace(result, retryable=False)
-                    if segment != downloaded:
+                        else:
+                            missing_segment = None
+                            if isinstance(result, ArchiveVideo):
+                                if (
+                                    not result.partial
+                                    or datetime.now(UTC) >= pending_until
+                                ):
+                                    return result
+                                progress.fallback = result
+                                result = ArchiveFailure(
+                                    "recording", "awaiting full recording"
+                                )
+                            if isinstance(result, ArchiveFailure):
+                                if result.awaiting_segment:
+                                    missing_segment = result
+                                    result = None
+                                elif (
+                                    result._mp4_limit_reached
+                                    and progress.fallback is not None
+                                ):
+                                    return progress.fallback
+                                elif (
+                                    result is failure
+                                    or not result.retryable
+                                    or result.stage not in {"decode", "recording"}
+                                ):
+                                    return result
+                                else:
+                                    result = replace(result, retryable=False)
+                    if result is not None:
+                        failure = result
+                    if matches != downloaded:
                         retry_delay = _RECORDING_REDOWNLOAD_SECONDS
-                    downloaded = segment
+                    downloaded = matches
+                    tried_partial = allow_partial
                     retry_after = datetime.now(UTC) + timedelta(seconds=retry_delay)
                     retry_delay = min(
                         retry_delay * 2, _MAX_RECORDING_REDOWNLOAD_SECONDS
                     )
-                if datetime.now(UTC) >= pending_until:
-                    return failure or ArchiveFailure(
-                        "recording", "no verified recording", retryable=False
-                    )
+                if missing_segment is None:
+                    observed = current
+                    if datetime.now(UTC) >= pending_until:
+                        return (
+                            progress.fallback
+                            or failure
+                            or ArchiveFailure(
+                                "recording", "no verified recording", retryable=False
+                            )
+                        )
+                # Missing saved evidence can clear within the preparation budget
+                # even for an older clip. Do not retain its unconfirmed snapshot.
                 # Preserve the completed result if the budget ends during backoff.
-                progress.waiting_failure = failure
+                progress.waiting_failure = missing_segment or failure
                 await asyncio.sleep(_RECHECK_SECONDS)
-                progress.waiting_failure = None
+                progress.waiting_failure = missing_segment
+
+    async def _prepare_recording_parts(
+        self,
+        segments: tuple[_Segment, ...],
+        evidence: RecordingEvidence,
+        confirm_segment: ConfirmRecording | None,
+        lower: datetime,
+        upper: datetime,
+        opening: datetime,
+        directory: Path,
+        progress: _RecordingProgress,
+        *,
+        partial_after: datetime,
+        retry: tuple[datetime, ArchiveFailure] | None,
+    ) -> ArchiveVideo | ArchiveFailure | None:
+        def can_prepare_partial() -> bool:
+            return progress.fallback is None and datetime.now(UTC) >= partial_after
+
+        parts: list[_RecordingPart] = []
+        download_error: httpx.HTTPError | None = None
+        oversized: _OversizedRecording | None = None
+        cutoff_failure: ArchiveFailure | None = None
+        for index, segment in enumerate(segments):
+            if confirm_segment is not None:
+                confirmed = await confirm_segment(evidence)
+                if isinstance(confirmed, ArchiveFailure):
+                    return confirmed
+                if not confirmed:
+                    return _recording_conflict("recording evidence changed")
+            if retry is not None and datetime.now(UTC) >= retry[0]:
+                cutoff_failure = retry[1]
+                break
+            clip = directory / f"source-{index}.ps"
+            try:
+                downloaded = await self._download(segment, clip)
+            except httpx.HTTPError as error:
+                status = _http_failure("recording", error).http_status
+                if len(segments) == 1 or (
+                    not _temporary_recording_error(status)
+                    and status != HTTPStatus.NOT_FOUND
+                ):
+                    raise
+                download_error = error
+                continue
+            except _OversizedRecording as error:
+                if len(segments) == 1:
+                    raise
+                oversized = error
+                continue
+            if downloaded:
+                with progress.measure_mp4():
+                    reading = asyncio.create_task(asyncio.to_thread(clip.read_bytes))
+                    recording = await _wait_for_file_user(reading)
+                    part = await asyncio.to_thread(
+                        _recording_part,
+                        clip,
+                        recording,
+                        lower,
+                        upper,
+                        opening,
+                        use_span=len(segments) > 1 or can_prepare_partial(),
+                    )
+                    del recording
+                if part is not None:
+                    parts.append(part)
+
+        parts.sort(key=lambda part: part.start)
+        if any(left.end > right.start for left, right in pairwise(parts)):
+            return _recording_conflict("recording camera times overlap")
+        covers_interval = (
+            bool(parts) and parts[0].start == lower and parts[-1].end == upper
+        )
+        full_single = covers_interval and len(parts) == 1
+        allow_partial = can_prepare_partial()
+        oversized_neighbor = (
+            oversized is not None and retry is None and progress.fallback is None
+        )
+        with progress.measure_mp4():
+            if (
+                (covers_interval or allow_partial)
+                and len(parts) == len(segments) == 2
+                and all(left.end == right.start for left, right in pairwise(segments))
+                and (joined := _recording_join_parts(parts, opening)) is not None
+            ):
+                return await _join_recording(
+                    self._ffmpeg,
+                    parts,
+                    joined,
+                    directory,
+                    progress,
+                    partial=not covers_interval,
+                    allow_partial=allow_partial,
+                )
+            single_part = parts[0] if full_single else None
+            if single_part is None and (allow_partial or oversized_neighbor):
+                single_part = next(
+                    (part for part in parts if part.trimmed_event_pts is not None), None
+                )
+            if single_part is not None:
+                result = await _render_recording(
+                    self._ffmpeg, single_part, directory, partial=not full_single
+                )
+                if (
+                    oversized is not None
+                    and not allow_partial
+                    and isinstance(result, ArchiveFailure)
+                ):
+                    raise oversized
+                if (
+                    oversized_neighbor
+                    and isinstance(result, ArchiveVideo)
+                    and result.partial
+                ):
+                    # A byte-limit failure will not clear as the neighbor grows.
+                    # Deliver only the excerpt verified independently of that file.
+                    raise _OversizedRecording(excerpt=result)
+                if (
+                    cutoff_failure is None
+                    or isinstance(result, ArchiveVideo)
+                    or result.invalidates_recording
+                ):
+                    return result
+        if oversized is not None and not allow_partial:
+            raise oversized
+        if cutoff_failure is not None:
+            return progress.fallback or cutoff_failure
+        if download_error is not None:
+            raise download_error
+        # The recorder has not supplied enough footage to attempt a render.
+        # Keep any earlier failure without blocking a newly grown file.
+        return None
 
     async def collage(
         self,
@@ -978,18 +1343,343 @@ async def _clip_windows(
     return await asyncio.to_thread(frame_windows, recording, targets)
 
 
+def _recording_conflict(reason: str) -> ArchiveFailure:
+    return ArchiveFailure("search", reason, retryable=False, invalidates_recording=True)
+
+
+def _temporary_recording_error(status: int | None) -> bool:
+    return (
+        status is None
+        or status >= HTTPStatus.INTERNAL_SERVER_ERROR
+        or status in {HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS}
+    )
+
+
+def _recording_join_parts(
+    parts: list[_RecordingPart], opening: datetime
+) -> list[_RecordingPart] | None:
+    left, right = parts
+    gap = (right.start - left.end).total_seconds()
+    event_in_tail = left.end <= opening < right.start
+    start, end = left.bounds
+    event_needs_tail = event_in_tail or (
+        left.event_pts is not None and left.event_pts[1] >= end - start
+    )
+    if gap == 0 and not event_needs_tail:
+        return parts
+    if gap > _MAX_RECORDING_JOIN_TAIL_SECONDS:
+        return None
+    # Camera clock stamps can be sparse even across a continuous file boundary.
+    # Try the tail through the next file's first stamp. Each encode and the
+    # joined decode must still confirm the duration and video continuity.
+    # A positive gap of even one camera tick allows the last marked frame in
+    # the first file to participate in the seam check.
+    end += round(gap * VIDEO_CLOCK_TICKS_PER_SECOND)
+    if end >= VIDEO_PTS_MODULUS:
+        return None
+    event_pts = left.event_pts
+    if event_in_tail:
+        # The second file's first stamp and the decoded seam constrain the
+        # continuation of the first clock. Verify it on the joined video.
+        until_right = (right.start - opening).total_seconds()
+        event = end - start - round(until_right * VIDEO_CLOCK_TICKS_PER_SECOND)
+        tick = round(
+            _RECORDING_JOIN_CLOCK_TOLERANCE_SECONDS * VIDEO_CLOCK_TICKS_PER_SECOND
+        )
+        event_pts = event - tick, event + tick
+    return [
+        replace(left, end=right.start, bounds=(start, end), event_pts=event_pts),
+        right,
+    ]
+
+
+def _recording_part(
+    clip: Path,
+    recording: bytes,
+    lower: datetime,
+    upper: datetime,
+    opening: datetime,
+    *,
+    use_span: bool,
+) -> _RecordingPart | None:
+    start, end = lower, upper
+    timing = recording_timing(recording, start, end, event_at=opening)
+    if timing is None and use_span and (span := recording_span(recording)) is not None:
+        start, end = max(lower, span[0]), min(upper, span[1])
+        if start < end and (start, end) != (lower, upper):
+            timing = recording_timing(recording, start, end, event_at=opening)
+    if timing is None:
+        return None
+    return _RecordingPart(
+        clip,
+        start,
+        end,
+        timing.bounds,
+        archive_audio_offset(recording, timing.bounds),
+        timing.event_pts,
+    )
+
+
 async def _render_recording(
+    ffmpeg: _FFmpeg,
+    part: _RecordingPart,
+    directory: Path,
+    *,
+    partial: bool,
+) -> ArchiveVideo | ArchiveFailure:
+    event_pts = part.trimmed_event_pts
+    if event_pts is None:
+        return ArchiveFailure("recording", "event time is outside the verified bounds")
+    output = directory / "event.mp4"
+    result = await _encode_recording(
+        ffmpeg,
+        part.clip,
+        part.bounds,
+        output,
+        part.audio_offset,
+        timeout_seconds=_ARCHIVE_BUDGET_SECONDS if partial else _DECODER_BUDGET_SECONDS,
+    )
+    if isinstance(result, ArchiveFailure):
+        return result
+    if not result.contains(event_pts):
+        return ArchiveFailure("recording", "event is outside the decoded recording")
+    return await _read_recording(output, partial=partial)
+
+
+async def _join_recording(
+    ffmpeg: _FFmpeg,
+    originals: list[_RecordingPart],
+    parts: list[_RecordingPart],
+    directory: Path,
+    progress: _RecordingProgress,
+    *,
+    partial: bool,
+    allow_partial: bool,
+) -> ArchiveVideo | ArchiveFailure:
+    event_index: int | None = None
+    streams: list[_RecordingStreams] = []
+    failure: ArchiveFailure | None = None
+    input_paths = [directory / f"part-{index}.mp4" for index in range(len(parts))]
+    for index, (original, part, output) in enumerate(
+        zip(originals, parts, input_paths, strict=True)
+    ):
+        if (
+            original != part
+            and progress.fallback is None
+            and original.trimmed_event_pts is not None
+        ):
+            fallback = await _render_recording(
+                ffmpeg, original, directory, partial=True
+            )
+            if isinstance(fallback, ArchiveVideo):
+                progress.fallback = fallback
+        verified = await _encode_recording(
+            ffmpeg, part.clip, part.bounds, output, part.audio_offset
+        )
+        if isinstance(verified, ArchiveFailure):
+            failure = verified
+            if not allow_partial:
+                if not verified.retryable and progress.fallback is not None:
+                    return progress.fallback
+                return failure
+            continue
+        streams.append(verified)
+        if part.event_pts is not None:
+            trimmed_event = part.trimmed_event_pts
+            contained = trimmed_event is not None and verified.contains(trimmed_event)
+            if (
+                not contained
+                and original.event_pts is not None
+                and trimmed_event is not None
+            ):
+                continue
+            event_index = index
+            if contained and original == part and progress.fallback is None:
+                progress.fallback = await _read_recording(output, partial=True)
+
+    audio_parts = [
+        index for index, stream in enumerate(streams) if stream.audio_bounds is not None
+    ]
+    audio_layouts = {streams[index].audio_layout for index in audio_parts}
+    if (
+        failure is None
+        and event_index is not None
+        and len({part.video_size for part in streams}) == 1
+        and len(audio_layouts) <= 1
+    ):
+        listing = directory / "parts.txt"
+        durations = [
+            (right.start - left.start).total_seconds()
+            for left, right in pairwise(parts)
+        ] + [(parts[-1].end - parts[-1].start).total_seconds()]
+        left, right = streams
+        # The seam follows the first file's cadence. The concat offset can
+        # move the decoded timestamp by one MPEG tick when rounded.
+        seam_interval_limit = (
+            left.frame_period_seconds
+            + _RECORDING_JOIN_CLOCK_TOLERANCE_SECONDS
+            + _RECORDING_PTS_ROUNDING_TOLERANCE_TICKS / VIDEO_CLOCK_TICKS_PER_SECOND
+        )
+        seam_gap = (
+            durations[0]
+            + (right.video_frames[0][0] - sum(left.video_frames[-1]))
+            / VIDEO_CLOCK_TICKS_PER_SECOND
+        )
+        audio_seam_gap = 0.0
+        if left.audio_bounds is not None and right.audio_bounds is not None:
+            audio_seam_gap = (
+                durations[0]
+                + (right.audio_bounds[0] - left.audio_bounds[1])
+                / _RECORDING_AUDIO_SAMPLE_RATE_HZ
+            )
+        # Keep the verified trim origin even if the first packet starts later.
+        listing.write_text(
+            "".join(
+                f"file '{path.name}'\ninpoint 0\nduration {duration:.6f}\n"
+                for path, duration in zip(input_paths, durations, strict=True)
+            ),
+            encoding="ascii",
+        )
+        output = directory / "event.mp4"
+        inputs = [
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "concat",
+            "-safe",
+            "1",
+            "-i",
+            str(listing),
+        ]
+        audio_index = None
+        offset = 0.0
+        if len(audio_parts) == 1:
+            audio_index = audio_parts[0]
+            offset = sum(durations[:audio_index])
+            # Concat takes its stream layout from the first file. Map the
+            # original audio separately so a video-only file cannot drop it.
+            inputs = [
+                "-copyts",
+                *inputs,
+                "-itsoffset",
+                f"{offset:.6f}",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                str(input_paths[audio_index]),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+            ]
+        # The muxer can safely adjust slightly overlapping AAC priming timestamps.
+        # Verify the decoded output below.
+        if (
+            seam_gap <= _RECORDING_JOIN_CLOCK_TOLERANCE_SECONDS
+            and audio_seam_gap <= _RECORDING_DURATION_TOLERANCE_SECONDS
+            and await ffmpeg.run(
+                *inputs,
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "-fs",
+                str(_MAX_MP4_BYTES),
+                str(output),
+                timeout_seconds=_ARCHIVE_BUDGET_SECONDS,
+            )
+        ):
+            expected = (parts[-1].end - parts[0].start).total_seconds()
+            verified = await _validate_recording(ffmpeg, output, expected)
+            if isinstance(verified, ArchiveFailure):
+                failure = verified
+            elif (
+                len(verified.video_frames)
+                == sum(len(part.video_frames) for part in streams)
+                and verified.audio_layout == next(iter(audio_layouts), "")
+                and (
+                    audio_index is None
+                    or _preserves_audio_position(
+                        verified, left, streams[audio_index], offset
+                    )
+                )
+                and verified.audio_gap_seconds
+                <= max(
+                    _RECORDING_DURATION_TOLERANCE_SECONDS,
+                    left.audio_gap_seconds,
+                    right.audio_gap_seconds,
+                )
+                and verified.largest_video_gap_seconds
+                <= max(
+                    seam_interval_limit,
+                    *(stream.largest_video_gap_seconds for stream in streams),
+                )
+                and abs(
+                    verified.audio_samples - sum(part.audio_samples for part in streams)
+                )
+                <= _RECORDING_DURATION_TOLERANCE_SECONDS
+                * _RECORDING_AUDIO_SAMPLE_RATE_HZ
+            ):
+                event_pts = parts[event_index].event_pts
+                assert event_pts is not None
+                # The muxer can shift the track origin. Match the first frame
+                # of the event's source in the decoded, concatenated track.
+                first = sum(len(part.video_frames) for part in streams[:event_index])
+                shift = (
+                    verified.video_frames[first][0]
+                    - streams[event_index].video_frames[0][0]
+                )
+                if verified.contains(event_pts, shift=shift, source_parts=streams):
+                    return await _read_recording(output, partial=partial)
+
+    if progress.fallback is not None and (
+        allow_partial or (failure is not None and not failure.retryable)
+    ):
+        return progress.fallback
+    return failure or ArchiveFailure("decode", "could not verify joined MP4")
+
+
+def _preserves_audio_position(
+    result: _RecordingStreams,
+    first: _RecordingStreams,
+    audio_source: _RecordingStreams,
+    offset_seconds: float,
+) -> bool:
+    if result.audio_bounds is None or audio_source.audio_bounds is None:
+        return False
+    # Muxing may shift the entire clip. Verify audio against the output video origin.
+    video_shift = (
+        result.video_frames[0][0] - first.video_frames[0][0]
+    ) / VIDEO_CLOCK_TICKS_PER_SECOND
+    shift_samples = round(
+        (offset_seconds + video_shift) * _RECORDING_AUDIO_SAMPLE_RATE_HZ
+    )
+    tolerance_samples = (
+        _RECORDING_JOIN_CLOCK_TOLERANCE_SECONDS * _RECORDING_AUDIO_SAMPLE_RATE_HZ
+    )
+    return all(
+        abs(actual - expected - shift_samples) <= tolerance_samples
+        for actual, expected in zip(
+            result.audio_bounds, audio_source.audio_bounds, strict=True
+        )
+    )
+
+
+async def _read_recording(output: Path, *, partial: bool = False) -> ArchiveVideo:
+    reading = asyncio.create_task(asyncio.to_thread(output.read_bytes))
+    return ArchiveVideo(await _wait_for_file_user(reading), partial=partial)
+
+
+async def _encode_recording(
     ffmpeg: _FFmpeg,
     clip: Path,
     bounds: tuple[int, int],
-    directory: Path,
+    output: Path,
+    audio_offset: int,
     *,
-    audio_offset: int = 0,
-) -> ArchiveVideo | ArchiveFailure:
+    timeout_seconds: int = _ARCHIVE_BUDGET_SECONDS,
+) -> _RecordingStreams | ArchiveFailure:
     start, end = bounds
-    output = directory / "event.mp4"
-    progress = directory / "progress.txt"
-    frames = directory / "frames.txt"
     expected = (end - start) / VIDEO_CLOCK_TICKS_PER_SECOND
     clock = f"mod(PTS+{VIDEO_PTS_MODULUS}\\,{VIDEO_PTS_MODULUS})"
     # Use the clip boundary as the common origin, including when audio starts late.
@@ -1043,75 +1733,112 @@ async def _render_recording(
         "-fs",
         str(_MAX_MP4_BYTES),
         str(output),
+        timeout_seconds=timeout_seconds,
     )
-    size = output.stat().st_size if output.is_file() else 0
     if not rendered:
+        size = output.stat().st_size if output.is_file() else 0
         return ArchiveFailure(
             "decode",
             "FFmpeg could not render the recording",
             retryable=size < _MAX_MP4_BYTES,
+            _mp4_limit_reached=size >= _MAX_MP4_BYTES,
         )
+    return await _validate_recording(ffmpeg, output, expected)
+
+
+async def _validate_recording(
+    ffmpeg: _FFmpeg, output: Path, expected: float
+) -> _RecordingStreams | ArchiveFailure:
+    size = output.stat().st_size if output.is_file() else 0
+    frames = output.with_suffix(".frames.txt")
     if (
         0 < size <= _MAX_MP4_BYTES
         and await ffmpeg.run(
             "-xerror",
+            "-copyts",
             "-protocol_whitelist",
             "file,pipe",
             "-i",
             str(output),
             "-map",
             "0:v:0",
-            "-vf",
-            "setpts=PTS-STARTPTS",
-            "-progress",
-            str(progress),
+            "-map",
+            "0:a:0?",
+            "-c:a",
+            "pcm_s16le",
             "-c:v",
             "wrapped_avframe",
             "-fps_mode",
             "passthrough",
-            "-enc_time_base",
+            "-enc_time_base:v",
             f"1:{VIDEO_CLOCK_TICKS_PER_SECOND}",
             "-f",
             "framecrc",
             str(frames),
+            timeout_seconds=_ARCHIVE_BUDGET_SECONDS,
         )
-        and progress.is_file()
         and frames.is_file()
     ):
-        fields = dict(
-            line.split("=", 1)
-            for line in progress.read_text(encoding="ascii").splitlines()
-            if "=" in line
-        )
-        elapsed = fields.get("out_time_us", "")
-        if (
-            elapsed.isdecimal()
-            and abs(int(elapsed) / 1_000_000 - expected)
-            <= _RECORDING_DURATION_TOLERANCE_SECONDS
-            and fields.get("progress") == "end"
-            and _continuous_frames(frames)
-        ):
-            reading = asyncio.create_task(asyncio.to_thread(output.read_bytes))
-            return ArchiveVideo(await _wait_for_file_user(reading))
+        streams = _recording_streams(frames, expected)
+        if streams is not None:
+            return streams
     return ArchiveFailure(
-        "decode", "incomplete or oversized MP4", retryable=size < _MAX_MP4_BYTES
+        "decode",
+        "incomplete or oversized MP4",
+        retryable=size < _MAX_MP4_BYTES,
+        _mp4_limit_reached=size >= _MAX_MP4_BYTES,
     )
 
 
-def _continuous_frames(frames: Path) -> bool:
+def _recording_streams(frames: Path, expected: float) -> _RecordingStreams | None:
+    video: list[tuple[int, int]] = []
+    video_size = audio_layout = ""
+    audio_samples = audio_gap = 0
+    audio_start: int | None = None
+    audio_end: int | None = None
     with frames.open(encoding="ascii") as frame_log:
-        pts = [
-            int(line.split(",")[2]) for line in frame_log if not line.startswith("#")
-        ]
-    gaps = [right - left for left, right in pairwise(pts)]
+        for line in frame_log:
+            if line.startswith("#dimensions 0:"):
+                video_size = line.partition(":")[2].strip()
+            elif line.startswith("#channel_layout_name 1:"):
+                audio_layout = line.partition(":")[2].strip()
+            elif not line.startswith("#"):
+                stream, _, pts, packet_duration, *_ = line.split(",")
+                if stream.strip() == "0":
+                    video.append((int(pts), int(packet_duration)))
+                elif stream.strip() == "1":
+                    audio_pts, samples = int(pts), int(packet_duration)
+                    if audio_end is not None:
+                        audio_gap = max(audio_gap, audio_pts - audio_end)
+                    else:
+                        audio_start = audio_pts
+                    audio_end = audio_pts + samples
+                    audio_samples += samples
+    gaps = [right[0] - left[0] for left, right in pairwise(video)]
     if not gaps or min(gaps) <= 0:
-        return False
-    return max(gaps) <= min(
+        return None
+    duration = (sum(video[-1]) - video[0][0]) / VIDEO_CLOCK_TICKS_PER_SECOND
+    if abs(duration - expected) > _RECORDING_DURATION_TOLERANCE_SECONDS:
+        return None
+    if max(gaps) > min(
         _MAX_RECORDING_FRAME_GAP_SECONDS * VIDEO_CLOCK_TICKS_PER_SECOND,
         max(
             _RECORDING_GAP_TOLERANCE_SECONDS * VIDEO_CLOCK_TICKS_PER_SECOND,
             _RECORDING_GAP_FRAME_PERIODS * median(gaps),
         ),
+    ):
+        return None
+    return _RecordingStreams(
+        video_size,
+        audio_layout,
+        audio_samples,
+        (audio_start, audio_end)
+        if audio_start is not None and audio_end is not None
+        else None,
+        audio_gap / _RECORDING_AUDIO_SAMPLE_RATE_HZ,
+        video,
+        max(gaps) / VIDEO_CLOCK_TICKS_PER_SECOND,
+        median(gaps) / VIDEO_CLOCK_TICKS_PER_SECOND,
     )
 
 
@@ -1306,7 +2033,10 @@ async def _render_collage(
 
 
 async def _run_ffmpeg(
-    ffmpeg: str, *args: str, seek_timed_out: asyncio.Event | None = None
+    ffmpeg: str,
+    *args: str,
+    seek_timed_out: asyncio.Event | None = None,
+    timeout_seconds: int = _DECODER_BUDGET_SECONDS,
 ) -> bool:
     started = asyncio.create_task(
         _start_ffmpeg(ffmpeg, *args, seek_timed_out=seek_timed_out)
@@ -1316,7 +2046,7 @@ async def _run_ffmpeg(
         process = await asyncio.shield(started)
         if process is None:
             return False
-        async with asyncio.timeout(_DECODER_BUDGET_SECONDS):
+        async with asyncio.timeout(timeout_seconds):
             return await process.wait() == 0
     except TimeoutError:
         if seek_timed_out is not None:
