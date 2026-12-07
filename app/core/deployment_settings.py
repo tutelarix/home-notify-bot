@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from importlib import import_module
@@ -341,22 +341,64 @@ def _credential_names(directory: Path, account: str) -> tuple[str, str]:
     return _APPLICATION_ID, f"{account}:{scope}"
 
 
-def load_token(directory: Path) -> str | None:
+def load_token(directory: Path, *, allow_prompt: bool = True) -> str | None:
     """
     Get the launcher credential from the protected system store.
 
     :param directory: Data directory whose token should be read.
+    :param allow_prompt: Whether the system store may request user interaction.
     :return: The stored token or None if the entry is absent.
     :raises CredentialStoreUnavailable: If the store cannot read the entry.
     """
-    return _load_secret(directory, _TOKEN_ACCOUNT)
+    return _load_secret(directory, _TOKEN_ACCOUNT, allow_prompt=allow_prompt)
 
 
-def _load_secret(directory: Path, account: str) -> str | None:
+def _read_macos_secret_without_prompt(service: str, username: str) -> str | None:
+    security = import_module("Security")
+    status, allowed = security.SecKeychainGetUserInteractionAllowed(None)
+    if status != security.errSecSuccess:
+        raise OSError("Unable to read the Keychain interaction setting.")
+    if security.SecKeychainSetUserInteractionAllowed(False) != security.errSecSuccess:
+        raise OSError("Unable to disable Keychain prompts.")
+    try:
+        return _system_keyring().get_password(service, username)
+    finally:
+        if (
+            security.SecKeychainSetUserInteractionAllowed(allowed)
+            != security.errSecSuccess
+        ):
+            raise OSError("Unable to restore the Keychain interaction setting.")
+
+
+def _read_linux_secret_without_prompt(service: str, username: str) -> str | None:
+    # Keyring's reader unlocks the collection and item. Use the same configured
+    # collection and attribute scheme without invoking its unlocking behavior.
+    backend = import_module("keyring.backends.SecretService").Keyring()
+    scheme = backend.schemes[backend.scheme]
+    attributes = {scheme["service"]: service, scheme["username"]: username}
+    storage = import_module("secretstorage")
+    with closing(storage.dbus_init()) as connection:
+        if hasattr(backend, "preferred_collection"):
+            collection = storage.Collection(connection, backend.preferred_collection)
+        else:
+            collection = storage.Collection(connection)
+        if collection.is_locked():
+            raise OSError("The Secret Service collection is locked.")
+        item = next(collection.search_items(attributes), None)
+        if item is None:
+            return None
+        return bytes(item.get_secret()).decode("utf-8")
+
+
+def _load_secret(directory: Path, account: str, *, allow_prompt: bool) -> str | None:
     with _credential_operation():
         service, username = _credential_names(directory, account)
         if sys.platform == "win32":
             return WindowsCredentials().get_password(service, username)
+        if not allow_prompt:
+            if sys.platform == "darwin":
+                return _read_macos_secret_without_prompt(service, username)
+            return _read_linux_secret_without_prompt(service, username)
         return _system_keyring().get_password(service, username)
 
 
@@ -421,16 +463,19 @@ def _delete_secret(directory: Path, account: str) -> bool:
     return True
 
 
-def load_hikvision_password(directory: Path, recorder: HikvisionRecorder) -> str | None:
+def load_hikvision_password(
+    directory: Path, recorder: HikvisionRecorder, *, allow_prompt: bool = True
+) -> str | None:
     """
     Read the password for a configured recorder.
 
     :param directory: Launcher data directory.
     :param recorder: Recorder that owns the credential.
+    :param allow_prompt: Whether the system store may request user interaction.
     :return: The password if present.
     :raises CredentialStoreUnavailable: If the protected store cannot be read.
     """
-    entry = _load_secret(directory, _HIKVISION_ACCOUNT)
+    entry = _load_secret(directory, _HIKVISION_ACCOUNT, allow_prompt=allow_prompt)
     if entry is None:
         return None
     identity, _, password = entry.partition("\n")
@@ -468,16 +513,19 @@ def _recorder_identity(recorder: HikvisionRecorder) -> str:
     return sha256(f"{recorder.address}\0{recorder.username}".encode()).hexdigest()
 
 
-def load_hikvision_turn(directory: Path) -> CloudflareTurnConfig | None:
+def load_hikvision_turn(
+    directory: Path, *, allow_prompt: bool = True
+) -> CloudflareTurnConfig | None:
     """
     Read the optional TURN credential pair from the protected store.
 
     :param directory: Launcher data directory.
+    :param allow_prompt: Whether the system store may request user interaction.
     :return: The stored credential pair or None if the entry is absent.
     :raises ConfigError: If the saved credential pair is invalid.
     :raises CredentialStoreUnavailable: If the protected store cannot be read.
     """
-    entry = _load_secret(directory, _HIKVISION_TURN_ACCOUNT)
+    entry = _load_secret(directory, _HIKVISION_TURN_ACCOUNT, allow_prompt=allow_prompt)
     if entry is None:
         return None
     key_id, _, api_token = entry.partition("\n")

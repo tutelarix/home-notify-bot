@@ -188,6 +188,22 @@ path. When the token is missing, `Start` asks only for the token. When no settin
 file exists, `Start` opens the first-time setup. On a repeat launch, the terminal
 reports whether YASNO history is configured.
 
+After completing the first setup with **1) Start**, run the following command
+from the release directory on Windows, macOS, or Linux to start with the current
+OS user's saved settings:
+
+```text
+uv run --no-project scripts/deploy.py --start
+```
+
+This uses the same startup and Ctrl+C shutdown as **1) Start**. The saved
+Telegram token must already be readable without unlocking the credential store
+or approving access. If the settings or token are unavailable, the command
+exits with an error. Run `uv run --no-project scripts/deploy.py` to open the
+menu and complete setup or restore access to the saved token. If optional
+Hikvision credentials require approval, the launcher skips the affected
+integration or TURN access and starts the bot.
+
 If first setup could save the settings but could not save the token, the next
 `Start` asks only for the token again. Upgrading from a launcher that used a
 single shared credential also requires one fresh token entry. If settings

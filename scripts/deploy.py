@@ -5,6 +5,7 @@
 #     "platformdirs>=4,<5",
 #     "pyobjc-framework-Security>=12,<14; sys_platform == 'darwin'",
 #     "pywin32-ctypes>=0.2.3,<1; sys_platform == 'win32'",
+#     "secretstorage>=3.2,<4; sys_platform == 'linux'",
 # ]
 # ///
 """
@@ -21,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -80,6 +81,8 @@ _TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
 _SETTINGS_CHANGED = "Settings changed in another session. Retry the action."
 _TOKEN_CHANGED = "The saved Telegram token changed. Retry Start."
 _TOKEN_AVAILABLE = "A saved Telegram token is now available. Retry Start."
+_MANUAL_START = "Run uv run --no-project scripts/deploy.py without --start."
+_START_TOKEN_REQUIRED = f"Unable to read a valid saved Telegram token. {_MANUAL_START}"
 _SAVE_CHANGE_PROMPT = "Save this change? [Y/n]: "
 _DEYE_ENVIRONMENT_KEYS = ("DEYE_HOST", "DEYE_PORT", "DEYE_UNIT_ID")
 _HIKVISION_ENVIRONMENT_KEYS = (
@@ -594,9 +597,31 @@ def _unchanged_settings(
         yield
 
 
-def _start(deployment: _Deployment) -> int:
+def _require_saved_token(data_directory: Path) -> str:
+    try:
+        token = load_token(data_directory, allow_prompt=False)
+    except CredentialStoreUnavailable:
+        raise _DeploymentError(_START_TOKEN_REQUIRED) from None
+    if token is None or not _TOKEN_PATTERN.fullmatch(token):
+        raise _DeploymentError(_START_TOKEN_REQUIRED)
+    return token
+
+
+def _start(deployment: _Deployment, *, interactive: bool) -> int:
     data_directory = deployment.data_directory
-    saved_settings = load_settings(data_directory)
+    try:
+        saved_settings = load_settings(data_directory)
+    except ConfigError as error:
+        if not interactive:
+            raise _DeploymentError(f"{error} {_MANUAL_START}") from None
+        raise
+    if not interactive:
+        if saved_settings is None:
+            raise _DeploymentError(f"First-time setup is required. {_MANUAL_START}")
+        if not saved_settings.telegram_token_saved:
+            raise _DeploymentError(_START_TOKEN_REQUIRED)
+        # Check before dependency installation, then reread under the launch lock.
+        _require_saved_token(data_directory)
     if saved_settings and saved_settings.yasno_enabled and saved_settings.yasno:
         _history_file_status(saved_settings.yasno.history_path, data_directory)
     _LOGGER.info("Installing runtime dependencies...")
@@ -618,7 +643,11 @@ def _start(deployment: _Deployment) -> int:
             process = None
             with _unchanged_settings(data_directory, saved_settings):
                 try:
-                    saved_token = load_token(data_directory)
+                    saved_token = (
+                        load_token(data_directory)
+                        if interactive
+                        else _require_saved_token(data_directory)
+                    )
                 except CredentialStoreUnavailable:
                     _LOGGER.warning(
                         "The system credential store is unavailable. Enter a hidden token for this launch only."
@@ -629,7 +658,11 @@ def _start(deployment: _Deployment) -> int:
                         saved_token
                     ):
                         process = _launch(
-                            deployment, settings, saved_token, token_saved=True
+                            deployment,
+                            settings,
+                            saved_token,
+                            token_saved=True,
+                            allow_credential_prompt=interactive,
                         )
             if process is not None:
                 return _wait_for_exit(process)
@@ -680,6 +713,7 @@ def _launch(
     *,
     token_saved: bool,
     first_setup: bool = False,
+    allow_credential_prompt: bool = True,
 ) -> subprocess.Popen[bytes]:
     runtime_environment = dict(
         deployment.environment,
@@ -700,7 +734,10 @@ def _launch(
         for key in _DEYE_ENVIRONMENT_KEYS:
             runtime_environment.pop(key, None)
     _configure_hikvision_environment(
-        deployment.data_directory, settings, runtime_environment
+        deployment.data_directory,
+        settings,
+        runtime_environment,
+        allow_credential_prompt=allow_credential_prompt,
     )
     _LOGGER.info(
         "Telegram token: %s.", "configured" if token_saved else "this launch only"
@@ -731,12 +768,16 @@ def _configure_hikvision_environment(
     directory: Path,
     settings: DeploymentSettings,
     environment: dict[str, str],
+    *,
+    allow_credential_prompt: bool,
 ) -> None:
     recorder = settings.hikvision
     if not settings.hikvision_enabled or recorder is None:
         return
     try:
-        password = load_hikvision_password(directory, recorder)
+        password = load_hikvision_password(
+            directory, recorder, allow_prompt=allow_credential_prompt
+        )
     except CredentialStoreUnavailable:
         _LOGGER.warning(
             "The credential store is unavailable. Hikvision will be skipped."
@@ -770,15 +811,17 @@ def _configure_hikvision_environment(
         else:
             environment["HIKVISION_VIEWER_DATA_DIRECTORY"] = str(directory)
         if settings.hikvision_turn_saved:
-            _configure_hikvision_turn_environment(directory, environment)
+            _configure_hikvision_turn_environment(
+                directory, environment, allow_credential_prompt=allow_credential_prompt
+            )
     _LOGGER.info("Hikvision: enabled.")
 
 
 def _configure_hikvision_turn_environment(
-    directory: Path, environment: dict[str, str]
+    directory: Path, environment: dict[str, str], *, allow_credential_prompt: bool
 ) -> None:
     try:
-        turn = load_hikvision_turn(directory)
+        turn = load_hikvision_turn(directory, allow_prompt=allow_credential_prompt)
     except CredentialStoreUnavailable:
         _LOGGER.warning(
             "Hikvision TURN is disabled because the credential store is unavailable."
@@ -1216,10 +1259,11 @@ def _settings(deployment: _Deployment) -> None:
             _LOGGER.error("Unable to access the settings file or selected path.")
 
 
-def main() -> int:
+def main(argv: Sequence[str] = ()) -> int:
     """
     Set up and start the project containing this script.
 
+    :param argv: Command-line arguments after the script name.
     :return: Bot exit code, one on deployment failure, or 130 on cancelled input.
     """
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
@@ -1229,10 +1273,18 @@ def main() -> int:
         if key not in _ENVIRONMENT_KEYS_TO_CLEAR
     }
     try:
+        arguments = tuple(argv)
+        if arguments not in ((), ("--start",)):
+            raise _DeploymentError("Run with --start or without arguments.")
+        start_only = bool(arguments)
         while True:
-            action = input(
-                "\nDeployment\n\n1) Start\n2) Settings\n0) Exit\n\nChoose an action: "
-            ).strip()
+            action = (
+                "1"
+                if start_only
+                else input(
+                    "\nDeployment\n\n1) Start\n2) Settings\n0) Exit\n\nChoose an action: "
+                ).strip()
+            )
             if action == "0":
                 return 0
             if action not in ("1", "2"):
@@ -1253,7 +1305,7 @@ def main() -> int:
             _LOGGER.info("Project files and uv are ready.")
             deployment = _Deployment(directory, environment, uv, user_data_directory())
             if action == "1":
-                return _start(deployment)
+                return _start(deployment, interactive=not start_only)
             _settings(deployment)
     except (_DeploymentError, ConfigError) as error:
         _LOGGER.error("%s", error)
@@ -1273,4 +1325,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

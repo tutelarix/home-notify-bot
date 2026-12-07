@@ -9,6 +9,7 @@ import json
 import logging
 import multiprocessing
 import os
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -29,6 +30,7 @@ from app.bot.hikvision_recording import HikvisionRecordings
 from app.bot.yasno_history import History
 from app.core.config import (
     HIKVISION_RECORDING_LINKS_FILENAME,
+    CloudflareTurnConfig,
     Config,
     HikvisionRecorder,
     load_config,
@@ -39,6 +41,7 @@ from app.core.deployment_settings import (
     load_settings,
     load_token,
     save_hikvision_password,
+    save_hikvision_turn,
     save_settings,
     save_token,
 )
@@ -138,6 +141,13 @@ def settings_backend(
         return 0, None
 
     security = ModuleType("Security")
+    interaction_allowed = True
+
+    def _set_interaction(allowed: bool) -> int:
+        nonlocal interaction_allowed
+        interaction_allowed = allowed
+        return 0
+
     security.__dict__.update(
         kSecClass="class",
         kSecClassGenericPassword="generic-password",
@@ -148,8 +158,29 @@ def settings_backend(
         errSecItemNotFound=-25300,
         SecItemUpdate=Mock(side_effect=_update_keychain),
         SecItemAdd=Mock(side_effect=_add_keychain),
+        SecKeychainGetUserInteractionAllowed=Mock(
+            side_effect=lambda _: (0, interaction_allowed)
+        ),
+        SecKeychainSetUserInteractionAllowed=Mock(side_effect=_set_interaction),
     )
     monkeypatch.setitem(sys.modules, "Security", security)
+    backend.scheme = "default"
+    backend.schemes = {"default": {"service": "service", "username": "username"}}
+    del backend.preferred_collection
+    collection = Mock()
+    collection.is_locked.return_value = False
+
+    def _search_items(attributes: dict[str, str]) -> Iterator[Mock]:
+        secret = backend.get_password(attributes["service"], attributes["username"])
+        if secret is not None:
+            yield Mock(get_secret=Mock(return_value=secret.encode("utf-8")))
+
+    collection.search_items.side_effect = _search_items
+    secretstorage = ModuleType("secretstorage")
+    secretstorage.__dict__.update(
+        dbus_init=Mock(return_value=Mock()), Collection=Mock(return_value=collection)
+    )
+    monkeypatch.setitem(sys.modules, "secretstorage", secretstorage)
 
     class _CredentialNotFound(OSError):
         winerror = 1168
@@ -284,6 +315,264 @@ def test_setup_and_repeated_start_from_another_directory_without_git(
     assert not (project / ".git").exists()
     assert before == {p: p.read_bytes() for p in project.rglob("*") if p.is_file()}
     assert _TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("interrupted,exit_code", [(False, 7), (True, 0)])
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_start_option_uses_the_same_launch_as_the_menu(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    interrupted: bool,
+    exit_code: int,
+    platform: str,
+) -> None:
+    module, project, installer, launcher, process = deployment
+    monkeypatch.setattr(sys, "platform", platform)
+    _enter(
+        monkeypatch, "1", _IDS, "Fictional Street", "7", "logger.example.invalid", ""
+    )
+    assert module.main() == 0
+    directory, _, _ = settings_backend
+    settings = load_settings(directory)
+    assert settings is not None
+    save_settings(
+        directory,
+        replace(
+            settings,
+            hikvision=HikvisionRecorder("recorder.example.invalid", "operator"),
+            hikvision_enabled=True,
+        ),
+    )
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    expected_install = installer.call_args
+    expected_launch = launcher.call_args
+    installer.reset_mock()
+    launcher.reset_mock()
+    process.wait.reset_mock()
+    caplog.clear()
+    process.wait.side_effect = (
+        [KeyboardInterrupt(), exit_code] if interrupted else [exit_code]
+    )
+    menu = _enter(monkeypatch)
+    hidden = Mock(side_effect=AssertionError("Unexpected token prompt"))
+    monkeypatch.setattr("getpass.getpass", hidden)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    script = project / "scripts/deploy.py"
+    monkeypatch.setattr(sys, "argv", [str(script), "--start"])
+
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(script), run_name="__main__")
+
+    assert result.value.code == exit_code
+    menu.assert_not_called()
+    hidden.assert_not_called()
+    assert installer.call_args_list == [expected_install]
+    assert launcher.call_args_list == [expected_launch]
+    assert process.wait.call_count == (2 if interrupted else 1)
+    assert "Hikvision password is missing." in caplog.text
+    assert "HIKVISION_PASSWORD" not in launcher.call_args.kwargs["env"]
+    assert "Launching bot. Waiting for Telegram startup. Logs:" in caplog.text
+    assert _TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["no-settings", "bad-settings", "not-saved", "missing", "invalid", "unavailable"],
+)
+def test_start_option_reports_missing_configuration_without_input(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+) -> None:
+    module, _, installer, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    if failure != "no-settings":
+        save_settings(
+            directory,
+            DeploymentSettings(
+                recipients=(111111111, 222222222),
+                telegram_token_saved=failure != "not-saved",
+            ),
+        )
+    private_detail = "FICTIONAL_PRIVATE_CREDENTIAL_DETAIL"
+    if failure == "bad-settings":
+        (directory / "settings.json").write_text(private_detail, encoding="utf-8")
+    elif failure == "invalid":
+        save_token(directory, private_detail)
+    elif failure == "unavailable":
+        backend.get_password.side_effect = RuntimeError(private_detail)
+    menu = _enter(monkeypatch)
+    hidden = Mock(side_effect=AssertionError("Unexpected token prompt"))
+    monkeypatch.setattr("getpass.getpass", hidden)
+
+    assert module.main(["--start"]) == 1
+
+    menu.assert_not_called()
+    hidden.assert_not_called()
+    installer.assert_not_called()
+    launcher.assert_not_called()
+    assert "uv run --no-project scripts/deploy.py" in caplog.text
+    assert "without --start" in caplog.text
+    expected_reason = {
+        "no-settings": "First-time setup",
+        "bad-settings": "Unable to load saved settings",
+    }.get(failure, "Telegram token")
+    assert expected_reason in caplog.text
+    assert private_detail not in caplog.text
+
+
+def test_start_option_checks_the_token_again_after_installing_dependencies(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    module, _, installer, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    save_settings(
+        directory,
+        DeploymentSettings(recipients=(111111111,), telegram_token_saved=True),
+    )
+    save_token(directory, _TOKEN)
+
+    def _install(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        backend.get_password.side_effect = None
+        backend.get_password.return_value = None
+        return subprocess.CompletedProcess([], 0)
+
+    installer.side_effect = _install
+    menu = _enter(monkeypatch)
+    hidden = Mock(side_effect=AssertionError("Unexpected token prompt"))
+    monkeypatch.setattr("getpass.getpass", hidden)
+
+    assert module.main(["--start"]) == 1
+
+    menu.assert_not_called()
+    hidden.assert_not_called()
+    installer.assert_called_once()
+    launcher.assert_not_called()
+    assert "Unable to read a valid saved Telegram token." in caplog.text
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_start_option_does_not_request_credential_store_unlock(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    platform: str,
+) -> None:
+    module, _, installer, launcher, _ = deployment
+    directory, _, backend = settings_backend
+    save_settings(
+        directory,
+        DeploymentSettings(recipients=(111111111,), telegram_token_saved=True),
+    )
+    monkeypatch.setattr(sys, "platform", platform)
+    security = sys.modules["Security"]
+    collection = sys.modules["secretstorage"].__dict__["Collection"].return_value
+    collection.is_locked.return_value = True
+
+    def _locked_read(*args: str) -> str:
+        if platform == "darwin":
+            assert not security.__dict__["SecKeychainGetUserInteractionAllowed"](None)[
+                1
+            ]
+        raise RuntimeError("FICTIONAL_UNAVAILABLE_WITHOUT_UNLOCK")
+
+    backend.get_password.side_effect = Mock(side_effect=_locked_read)
+    menu = _enter(monkeypatch)
+    hidden = Mock(side_effect=AssertionError("Unexpected token prompt"))
+    monkeypatch.setattr("getpass.getpass", hidden)
+
+    assert module.main(["--start"]) == 1
+
+    if platform == "darwin":
+        assert security.__dict__["SecKeychainGetUserInteractionAllowed"](None)[1]
+        assert [
+            call.args
+            for call in security.__dict__[
+                "SecKeychainSetUserInteractionAllowed"
+            ].call_args_list
+        ] == [(False,), (True,)]
+    else:
+        backend.get_password.assert_not_called()
+        collection.unlock.assert_not_called()
+        collection.search_items.assert_not_called()
+    menu.assert_not_called()
+    hidden.assert_not_called()
+    installer.assert_not_called()
+    launcher.assert_not_called()
+    assert "Unable to read a valid saved Telegram token." in caplog.text
+
+
+@pytest.mark.parametrize("blocked", ["hikvision-recorder", _TURN_ACCOUNT, None])
+def test_start_option_skips_optional_credentials_that_require_approval(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    blocked: str | None,
+) -> None:
+    module, _, _, launcher, _ = deployment
+    monkeypatch.setattr(sys, "platform", "darwin")
+    directory, _, backend = settings_backend
+    recorder = HikvisionRecorder("recorder.example.invalid", "operator")
+    password = "FICTIONAL_RECORDER_PASSWORD"
+    turn = CloudflareTurnConfig("FICTIONAL_KEY", "FICTIONAL_TURN_TOKEN")
+    save_settings(
+        directory,
+        DeploymentSettings(
+            recipients=(111111111,),
+            telegram_token_saved=True,
+            hikvision=recorder,
+            hikvision_enabled=True,
+            hikvision_viewer_emails=("viewer@gmail.com",),
+            hikvision_turn_saved=True,
+        ),
+    )
+    save_token(directory, _TOKEN)
+    save_hikvision_password(directory, recorder, password)
+    save_hikvision_turn(directory, turn)
+    security = sys.modules["Security"]
+    lookup = backend.get_password.side_effect
+    approval = Mock()
+
+    def _read(service: str, account: str) -> str | None:
+        if account.split(":", 1)[0] == blocked:
+            if not security.__dict__["SecKeychainGetUserInteractionAllowed"](None)[1]:
+                raise RuntimeError("FICTIONAL_KEYCHAIN_ACCESS_DENIED")
+            approval()
+        result = lookup(service, account)
+        assert result is None or isinstance(result, str)
+        return result
+
+    backend.get_password.side_effect = _read
+    menu = _enter(monkeypatch)
+
+    assert module.main(["--start"]) == 0
+
+    approval.assert_not_called()
+    menu.assert_not_called()
+    env = launcher.call_args.kwargs["env"]
+    assert env["TELEGRAM_BOT_TOKEN"] == _TOKEN
+    if blocked == "hikvision-recorder":
+        assert "HIKVISION_PASSWORD" not in env
+        assert "Hikvision will be skipped." in caplog.text
+    else:
+        assert env["HIKVISION_PASSWORD"] == password
+    if blocked is None:
+        assert tuple(env[key] for key in _TURN_ENV) == (turn.key_id, turn.api_token)
+    else:
+        assert all(key not in env for key in _TURN_ENV)
+    if blocked == _TURN_ACCOUNT:
+        assert "Hikvision TURN is disabled" in caplog.text
+    assert "FICTIONAL_KEYCHAIN_ACCESS_DENIED" not in caplog.text
 
 
 @pytest.mark.parametrize(
