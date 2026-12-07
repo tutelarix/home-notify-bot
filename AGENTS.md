@@ -249,6 +249,29 @@ Local `.env` variants, `.venv`, logs, caches, and build outputs are ignored;
 - Amend or rewrite an earlier commit only when explicitly requested by the user.
 - The user performs all pushes. Do not run `git push`.
 
+### Privacy checks before publication
+
+The publication review covered the default branch, all release tags and source
+archives, release descriptions, and GitHub Actions history. Repeat these checks
+before making the repository public:
+
+- In a new clone, set the local Git email to the committer's own GitHub-provided
+  noreply address. Check author and committer addresses throughout the history
+  that will be published.
+- Run Gitleaks with redacted output on the working tree and on all branches and
+  tags. Search every published revision's tracked files and commit messages for
+  household addresses, personal emails, device identifiers, and chat IDs.
+  Include source code, documentation, test fixtures, and evidence files. Keep
+  the actual search values and private backups outside the repository.
+- After a rewrite, compare the remote branch and tag targets with the reviewed
+  copy. Verify the existing releases and their source archives. Use tag links
+  in release notes so links still open the intended version.
+- Check Actions metadata and GitHub Repository Activity for references to old
+  commits. Deleting a workflow run does not delete its Git commit. If GitHub
+  still serves sensitive content at a known revision, report that separately
+  before the owner decides whether to make the repository public. See
+  [GitHub's guidance on removing sensitive data](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository).
+
 ## Continuous integration
 
 [CI workflow](.github/workflows/ci.yml) runs the shared verification sequence on
