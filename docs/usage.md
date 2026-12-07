@@ -429,8 +429,9 @@ timestamp. If the snapshot is
 stale or the latest poll failed, the reply shows the warning and the time of
 the last successful measurement, when available. The button reads the cache.
 
-When the measurements support it, `/inverter` adds a rough time estimate to the
-battery row. It uses the locally configured bank capacity and the average
+When the measurements support it, `/inverter` and `/status` show the same rough
+time estimate alongside the battery charge. The estimate uses the locally
+configured bank capacity and the average
 magnitude of up to three valid current readings in the same direction. The
 discharge estimate ends at the inverter's configured shutdown SOC. The
 charging estimate uses 100% SOC as its calculation target. Changing load or
@@ -455,6 +456,18 @@ and ▪️ marks preceding unavailability. The interval starts with the first
 supported observation in that run or period. An interval that crosses midnight
 shows both dates on one line. A change of apartment connection alone does not
 include an interval.
+
+Apartment connection notices include the same battery row and time estimate as
+`/inverter` when the current reading shows charging after a connection or
+discharging after a disconnection. The notice is sent at confirmation, even if
+the estimate is unavailable. At the regular poll two cycles later, about 60
+seconds after confirmation, the bot checks once for a new or changed displayed
+time. It edits each original message independently once Telegram confirms its
+delivery. A gap in polling, an unknown or opposite relay position, or the loss
+of the estimate after the edit was prepared cancels pending edit attempts.
+An edit Telegram has already accepted may still appear. A new notice still
+requires two matching readings. An edit requires a supported estimate and
+must start within 90 seconds of confirmation.
 
 When the grid goes away or the apartment disconnects while the grid is still
 available, the notice includes active Deye fault codes read during either of the

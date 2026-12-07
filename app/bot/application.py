@@ -132,6 +132,7 @@ def build_application(
         application.bot_data["inverter_monitor"] = InverterMonitor(
             config.deye,
             send=application.bot.send_message,
+            edit=application.bot.edit_message_text,
             recipient_ids=config.allowed_telegram_user_ids,
             time_zone=time_zone,
         )

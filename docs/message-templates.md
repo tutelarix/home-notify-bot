@@ -57,11 +57,25 @@ Disconnection notices list distinct active Deye fault codes observed in either o
 > ⚠️ Код Deye: **F47**\
 > Зафіксовано: 03.12.2026 о 13:00
 
+##### Variant with a battery time estimate
+
+> ⚡ Електромережа доступна\
+> 🏠 **Квартира відключена від електромережі**\
+> 🔋 Батареї: заряд 68% · витрата 0,85 кВт · **6 год 20 хв** до повного розряду\
+> Зафіксовано: 07.12.2026 о 17:10
+
 #### 4. Apartment connected after the external grid signal returned
 
 > ⚡ Електромережа доступна\
 > 🏠 **Квартира підключена до електромережі**\
 > Зафіксовано: 02.12.2026 о 15:25
+
+##### Variant with a battery time estimate
+
+> ⚡ Електромережа доступна\
+> 🏠 **Квартира підключена до електромережі**\
+> 🔋 Батареї: заряд 62% · використання на заряджання 2,40 кВт · **1 год 40 хв** до повної зарядки\
+> Зафіксовано: 07.12.2026 о 14:32
 
 #### 5. Apartment disconnected and the external grid signal disappeared in the same poll
 
@@ -486,6 +500,12 @@ The `/status` examples in this section show its YASNO portion. When Deye is conf
 ## Status and startup replies
 
 A normal combined `/status` starts with Deye grid availability, apartment connection, and battery charge. The schedule portion shows current and next confirmed intervals where available. The two schedule intervals share a compact block. In #31, the last line represents the specific status supported by YASNO.
+
+When a fresh battery time estimate is available, it appears on the charge line in `/status`.
+
+> 🔋 Заряд батарей: 62% · **1 год 40 хв** до повної зарядки
+
+> 🔋 Заряд батарей: 68% · **6 год 20 хв** до повного розряду
 
 ### 29. `/status` with a current planned supply period
 

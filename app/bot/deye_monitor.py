@@ -6,18 +6,21 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from zoneinfo import ZoneInfo
 
+from telegram import Message
 from telegram.error import TelegramError
 
-from app.bot.delivery import deliver_many
+from app.bot.delivery import DeliveryPolicy, deliver, deliver_many
 from app.bot.deye_formatting import (
+    RelayBatteryEstimate,
     format_charge_complete_notice,
     format_consumption_notice,
     format_inverter_notice,
+    format_relay_battery_estimate,
 )
 from app.core.config import DeyeConfig
 from app.inverter.deye_charge import BatteryChargePlanner, ChargeCompleteNotice
@@ -30,12 +33,31 @@ from app.inverter.deye_planner import InverterNotice, InverterPlanner
 from app.utils.logging import LOGGER_NAME
 
 _POLL_SECONDS = 30
+_RELAY_REFRESH_SECONDS = 60
+_RELAY_REFRESH_LIMIT_SECONDS = 90
 _READ_BUDGET_SECONDS = 5
 _FRESHNESS_SECONDS = _POLL_SECONDS + _READ_BUDGET_SECONDS
 _CLOCK_STEP_TOLERANCE_SECONDS = 5
 _SHUTDOWN_SECONDS = 5
+_RELAY_EDIT_POLICY = DeliveryPolicy(
+    "Deye battery estimate edit", 5, retry_unconfirmed=False
+)
+
+
+@dataclass(slots=True)
+class _RelayNotice:
+    notice: InverterNotice
+    connected: bool
+    battery: RelayBatteryEstimate | None
+    refresh_at: float | None
+    expires_at: float
+    messages: dict[int, tuple[int, InverterNotice]] = field(default_factory=dict)
+    edit_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    refresh_line: str | None = None
+
 
 type _Notice = InverterNotice | ConsumptionNotice | ChargeCompleteNotice
+type _Delivery = _Notice | _RelayNotice
 
 
 def _observation_is_fresh(
@@ -59,6 +81,7 @@ class InverterMonitor:
         time_zone: ZoneInfo,
         client: DeyeClient | None = None,
         send: Callable[..., Awaitable[object]] | None = None,
+        edit: Callable[..., Awaitable[object]] | None = None,
         recipient_ids: tuple[int, ...] = (),
         grid_presence: Callable[[Reading], bool | None] | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -72,6 +95,7 @@ class InverterMonitor:
         :param time_zone: Zone used for the daily snapshot and visible timestamps.
         :param client: Optional injected reader.
         :param send: Optional Telegram send callable.
+        :param edit: Optional Telegram callable for editing the sent message.
         :param recipient_ids: Authorized recipients of automatic notices.
         :param grid_presence: Optional verified physical-grid signal. Leave unset
             until a signal has been validated on the installed equipment.
@@ -94,6 +118,7 @@ class InverterMonitor:
         self._monotonic = monotonic
         self._sleep = sleep
         self._send = send
+        self._edit = edit
         self._recipient_ids = recipient_ids
         self._grid_presence = grid_presence
         self._planner = InverterPlanner(
@@ -106,6 +131,7 @@ class InverterMonitor:
         self._task: asyncio.Task[None] | None = None
         self._snapshot = InverterSnapshot()
         self._last_success: float | None = None
+        self._relay_notice: _RelayNotice | None = None
 
     @property
     def status(self) -> InverterSnapshot:
@@ -161,6 +187,7 @@ class InverterMonitor:
         if self._task is None or self._task.done():
             self._snapshot = InverterSnapshot()
             self._last_success = None
+            self._relay_notice = None
             self._planner = InverterPlanner(
                 time_zone=self._time_zone,
                 physical_grid_configured=self._grid_presence is not None,
@@ -189,25 +216,30 @@ class InverterMonitor:
 
     async def _deliver(
         self,
-        queue: asyncio.Queue[_Notice],
+        queue: asyncio.Queue[_Delivery],
         send: Callable[..., Awaitable[object]],
+        edits: asyncio.TaskGroup,
     ) -> None:
         attempted: set[int] = set()
         while True:
-            notice = await queue.get()
-            if isinstance(notice, ConsumptionNotice):
-                await self._deliver_consumption(send, notice)
+            item = await queue.get()
+            if isinstance(item, ConsumptionNotice):
+                await self._deliver_consumption(send, item)
                 continue
-            if isinstance(notice, ChargeCompleteNotice):
+            if isinstance(item, ChargeCompleteNotice):
                 await deliver_many(
                     self._recipient_ids,
                     partial(
                         send,
-                        text=format_charge_complete_notice(notice),
+                        text=format_charge_complete_notice(item),
                         parse_mode="HTML",
                     ),
                 )
                 continue
+            relay = None
+            if isinstance(item, _RelayNotice):
+                relay, item = item, item.notice
+            notice = item
             recipients = self._recipient_ids
             if notice.kind == "recovered" and not notice.has_transition:
                 recipients = tuple(
@@ -215,10 +247,70 @@ class InverterMonitor:
                 )
             await deliver_many(
                 recipients,
-                partial(self._send_notice, send, notice, attempted),
+                partial(
+                    self._send_notice, send, notice, attempted, relay=relay, edits=edits
+                ),
             )
             if notice.kind == "recovered":
                 attempted.clear()
+
+    def _cancel_relay_refresh(self) -> None:
+        original = self._relay_notice
+        self._relay_notice = None
+        if original is not None:
+            for task in original.edit_tasks:
+                task.cancel()
+
+    def _schedule_relay_edit(
+        self,
+        edits: asyncio.TaskGroup,
+        original: _RelayNotice,
+        target: int,
+        message_id: int,
+        notice: InverterNotice,
+    ) -> None:
+        task = edits.create_task(
+            self._edit_relay_notice(original, target, message_id, notice)
+        )
+        original.edit_tasks.add(task)
+        task.add_done_callback(original.edit_tasks.discard)
+
+    async def _edit_relay_notice(
+        self,
+        original: _RelayNotice,
+        target: int,
+        message_id: int,
+        notice: InverterNotice,
+    ) -> None:
+        edit, battery_line = self._edit, original.refresh_line
+        if edit is None or battery_line is None:
+            return
+
+        def can_attempt() -> bool:
+            return (
+                self._relay_notice is original
+                and self._monotonic() < original.expires_at
+                and format_relay_battery_estimate(
+                    self.status, connected=original.connected
+                )
+                is not None
+            )
+
+        if not can_attempt():
+            return
+        await deliver(
+            partial(
+                edit,
+                chat_id=target,
+                message_id=message_id,
+                text=format_inverter_notice(
+                    notice, time_zone=self._time_zone, battery_line=battery_line
+                ),
+                parse_mode="HTML",
+            ),
+            policy=_RELAY_EDIT_POLICY,
+            can_attempt=can_attempt,
+        )
 
     async def _deliver_consumption(
         self, send: Callable[..., Awaitable[object]], notice: ConsumptionNotice
@@ -296,21 +388,41 @@ class InverterMonitor:
         notice: InverterNotice,
         attempted: set[int],
         target: int,
+        *,
+        relay: _RelayNotice | None,
+        edits: asyncio.TaskGroup,
     ) -> object:
         if notice.kind == "unavailable":
             attempted.add(target)
         elif notice.kind == "recovered" and target not in attempted:
             notice = replace(notice, kind="grid")
-        return await send(
+        battery = relay.battery if relay is not None else None
+        message = await send(
             target,
-            text=format_inverter_notice(notice, time_zone=self._time_zone),
+            text=format_inverter_notice(
+                notice,
+                time_zone=self._time_zone,
+                battery_line=battery.line if battery is not None else None,
+            ),
             parse_mode="HTML",
         )
+        if (
+            relay is not None
+            and self._relay_notice is relay
+            and isinstance(message, Message)
+        ):
+            if relay.refresh_line is None:
+                relay.messages[target] = (message.message_id, notice)
+            else:
+                self._schedule_relay_edit(
+                    edits, relay, target, message.message_id, notice
+                )
+        return message
 
     async def _wait_for_next_read(
         self,
         poll_at: float,
-        queue: asyncio.Queue[_Notice] | None,
+        queue: asyncio.Queue[_Delivery] | None,
     ) -> None:
         while True:
             elapsed = self._monotonic()
@@ -370,6 +482,7 @@ class InverterMonitor:
             or not 0 <= wall_elapsed < _FRESHNESS_SECONDS
             or abs(wall_elapsed - elapsed) > _CLOCK_STEP_TOLERANCE_SECONDS
         ):
+            self._cancel_relay_refresh()
             self._planner.gap(started_at)
             self._consumption.gap()
             self._charge.gap()
@@ -407,6 +520,16 @@ class InverterMonitor:
         else:
             self._charge.gap()
             self._battery_estimate.gap()
+        original = self._relay_notice
+        if (
+            original is not None
+            and original.refresh_line is not None
+            and (
+                battery_estimate is None
+                or reading.battery_charging is not original.connected
+            )
+        ):
+            self._cancel_relay_refresh()
         self._last_success = sample_at
         self._snapshot = InverterSnapshot(
             reading,
@@ -423,55 +546,108 @@ class InverterMonitor:
         )
         return notices if charge_notice is None else (*notices, charge_notice)
 
+    def _queue_notices(
+        self,
+        queue: asyncio.Queue[_Delivery],
+        notices: tuple[_Notice, ...],
+        started: float,
+        edits: asyncio.TaskGroup,
+    ) -> None:
+        snapshot = self.status
+        reading = snapshot.reading
+        if (
+            self._relay_notice is not None
+            and not snapshot.stale
+            and reading is not None
+            and reading.grid_relay_connected is not self._relay_notice.connected
+        ):
+            self._cancel_relay_refresh()
+
+        for notice in notices:
+            if (
+                isinstance(notice, InverterNotice)
+                and notice.relay_changed
+                and (connected := notice.relay_connected) is not None
+            ):
+                confirmed_at = self._monotonic()
+                self._cancel_relay_refresh()
+                self._relay_notice = _RelayNotice(
+                    notice=notice,
+                    connected=connected,
+                    battery=format_relay_battery_estimate(
+                        snapshot, connected=connected
+                    ),
+                    refresh_at=started + _RELAY_REFRESH_SECONDS
+                    if self._edit is not None
+                    else None,
+                    expires_at=confirmed_at + _RELAY_REFRESH_LIMIT_SECONDS,
+                )
+                queue.put_nowait(self._relay_notice)
+            else:
+                queue.put_nowait(notice)
+
+        original = self._relay_notice
+        if (
+            original is None
+            or original.refresh_at is None
+            or started < original.refresh_at
+        ):
+            return
+        original.refresh_at = None
+        if self._monotonic() >= original.expires_at:
+            return
+        battery = format_relay_battery_estimate(snapshot, connected=original.connected)
+        if battery is not None and (
+            original.battery is None or battery.time_text != original.battery.time_text
+        ):
+            original.refresh_line = battery.line
+            for target, (message_id, notice) in original.messages.items():
+                self._schedule_relay_edit(edits, original, target, message_id, notice)
+            original.messages.clear()
+
     async def _run(self) -> None:
         logger = logging.getLogger(LOGGER_NAME)
-        queue: asyncio.Queue[_Notice] = asyncio.Queue()
-        delivery = (
-            asyncio.create_task(self._deliver(queue, self._send))
-            if self._send is not None and self._recipient_ids
-            else None
-        )
+        queue: asyncio.Queue[_Delivery] | None = None
         try:
-            while True:
-                started = self._monotonic()
-                try:
-                    notices = await self._poll(started)
-                except Exception as error:  # noqa: BLE001 - isolate acquisition from other integrations
-                    self._consumption.gap()
-                    self._charge.gap()
-                    self._battery_estimate.gap()
-                    checked_at = self._clock()
-                    notices = self._planner.failure(
-                        checked_at, elapsed=self._monotonic()
-                    )
-                    failure = None
-                    if isinstance(error, DeyeReadError):
-                        failure = error.reason
-                    elif isinstance(error, TimeoutError):
-                        failure = DeyeFailure.TIMEOUT
-                    self._snapshot = replace(
-                        self._snapshot,
-                        checked_at=checked_at,
-                        failed=True,
-                        stale=True,
-                        grid_present=None,
-                        failure=failure,
-                        battery_estimate=None,
-                    )
-                    logger.warning(
-                        "Deye acquisition failed; current measurements are unavailable."
-                    )
-                if delivery is not None:
-                    for notice in notices:
-                        queue.put_nowait(notice)
-                await self._wait_for_next_read(
-                    started + _POLL_SECONDS, queue if delivery is not None else None
-                )
+            async with asyncio.TaskGroup() as edits:
+                if self._send is not None and self._recipient_ids:
+                    queue = asyncio.Queue()
+                    edits.create_task(self._deliver(queue, self._send, edits))
+                while True:
+                    started = self._monotonic()
+                    try:
+                        notices = await self._poll(started)
+                    except Exception as error:  # noqa: BLE001 - isolate acquisition from other integrations
+                        self._cancel_relay_refresh()
+                        self._consumption.gap()
+                        self._charge.gap()
+                        self._battery_estimate.gap()
+                        checked_at = self._clock()
+                        notices = self._planner.failure(
+                            checked_at, elapsed=self._monotonic()
+                        )
+                        failure = None
+                        if isinstance(error, DeyeReadError):
+                            failure = error.reason
+                        elif isinstance(error, TimeoutError):
+                            failure = DeyeFailure.TIMEOUT
+                        self._snapshot = replace(
+                            self._snapshot,
+                            checked_at=checked_at,
+                            failed=True,
+                            stale=True,
+                            grid_present=None,
+                            failure=failure,
+                            battery_estimate=None,
+                        )
+                        logger.warning(
+                            "Deye acquisition failed; current measurements are unavailable."
+                        )
+                    if queue is not None:
+                        self._queue_notices(queue, notices, started, edits)
+                    await self._wait_for_next_read(started + _POLL_SECONDS, queue)
         finally:
             try:
-                if delivery is not None:
-                    delivery.cancel()
-                    await asyncio.gather(delivery, return_exceptions=True)
                 await self._client.close()
             except Exception:  # noqa: BLE001 - preserve independent shutdown
                 logger.error("Deye transport cleanup failed.")
