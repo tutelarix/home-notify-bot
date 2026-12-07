@@ -457,10 +457,11 @@ shows both dates on one line. A change of apartment connection alone does not
 include an interval.
 
 When the grid goes away or the apartment disconnects while the grid is still
-available, the notice includes any active Deye fault codes from the poll that
-confirmed the change. The code row is omitted when the optional read fails or
-returns no active faults. The codes report what the inverter recorded at
-confirmation. The event time still comes from the first matching observation.
+available, the notice includes active Deye fault codes read during either of the
+two consecutive polls that confirm the change. Distinct codes appear in numeric
+order, separated by commas. If one fault read is unavailable, codes from the
+other still appear. The code row is omitted when neither read reports an active
+fault. The event time comes from the first matching observation.
 
 Changes confirmed in the same poll share one message. Changes confirmed in
 later polls arrive separately. A transition confirmed in the same poll as Deye recovery

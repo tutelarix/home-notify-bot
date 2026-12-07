@@ -1438,21 +1438,25 @@ async def test_deye_grid_and_relay_notifications_through_application(
         "display_codes",
     ),
     [
-        pytest.param(5000, 1, 0x0200, 0x4000, "F47", id="relay-disconnection"),
+        pytest.param(5000, 1, 0x4000, 0x0200, "F42, F47", id="relay-disconnection"),
         pytest.param(0, 0, 0, 0x4000, "F47", id="grid-disconnection-with-open-relay"),
-        pytest.param(0, 1, 0, 0x4200, "F42, F47", id="combined-disconnection"),
+        pytest.param(0, 1, 0x4000, 0x4200, "F42, F47", id="combined-disconnection"),
+        pytest.param(5000, 1, 0x4000, 0, "F47", id="relay-fault-only-on-first-read"),
         pytest.param(0, 1, 0, 0, "", id="no-active-fault"),
-        pytest.param(0, 1, 0x4000, None, "", id="fault-read-failed"),
-        pytest.param(0, 1, 0x4200, 0, "", id="fault-cleared-before-confirmation"),
+        pytest.param(0, 1, 0x4000, None, "F47", id="confirmation-fault-read-failed"),
+        pytest.param(0, 1, None, 0x4000, "F47", id="first-fault-read-failed"),
+        pytest.param(
+            0, 1, 0x4200, 0, "F42, F47", id="fault-cleared-before-confirmation"
+        ),
     ],
 )
-async def test_deye_disconnection_uses_faults_from_confirmation_poll(
+async def test_deye_disconnection_uses_faults_from_both_polls(
     kyiv_zone: ZoneInfo,
     bot_app: Any,
     monkeypatch: pytest.MonkeyPatch,
     frequency: int,
     initial_relay: int,
-    first_fault_word: int,
+    first_fault_word: int | None,
     confirmed_fault_word: int | None,
     display_codes: str,
 ) -> None:
@@ -1480,6 +1484,21 @@ async def test_deye_disconnection_uses_faults_from_confirmation_poll(
             2: first_fault_word,
             3: confirmed_fault_word,
         },
+    )
+
+
+@pytest.mark.asyncio
+async def test_deye_disconnection_ignores_fault_from_unconfirmed_transition(
+    kyiv_zone: ZoneInfo, bot_app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _assert_grid_notifications(
+        kyiv_zone,
+        bot_app,
+        monkeypatch,
+        ((5000, 1), (5000, 1), (5000, 0), (5000, 1), (5000, 0), (5000, 0)),
+        {5: (_GRID_AVAILABLE, _APARTMENT_DISCONNECTED_EVENT, _FIRST_OBSERVED)},
+        start=datetime(2026, 12, 3, 10, 59, 30, tzinfo=UTC),
+        fault_words={2: 0x4000},
     )
 
 

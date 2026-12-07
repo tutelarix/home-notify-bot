@@ -84,6 +84,21 @@ def test_baseline_and_transition_require_two_consecutive_observations(
     )
 
 
+def test_disconnection_normalizes_codes_when_first_fault_read_is_unavailable(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    planner = InverterPlanner(time_zone=kyiv_zone)
+    for seconds in (0, 30):
+        assert planner.reading(_at(seconds), grid_present=True) == ()
+    assert planner.reading(_at(60), grid_present=False) == ()
+
+    (notice,) = planner.reading(
+        _at(90), grid_present=False, active_fault_codes=(47, 42, 47)
+    )
+
+    assert notice.active_fault_codes == (42, 47)
+
+
 @pytest.mark.parametrize("frequency_visible", [None, False, True])
 def test_faults_are_omitted_for_relay_disconnection_without_continuous_grid(
     kyiv_zone: ZoneInfo, frequency_visible: bool | None

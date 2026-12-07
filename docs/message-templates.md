@@ -28,6 +28,8 @@ Grid availability and apartment connection use separate signals. A transition no
 
 When grid availability changes during continuous observation, show the preceding observed interval above the transition time. Use 💡 for the preceding available period and ▪️ for the preceding unavailable period. Show both dates when the interval crosses midnight.
 
+Disconnection notices list distinct active Deye fault codes observed in either of the two matching polls, even if a code clears before confirmation. This replaces the original rule that used the confirmation poll alone. The codes describe what Deye reported during the transition. See [Local Deye measurements](usage.md#local-deye-measurements).
+
 #### 1. External grid signal lost
 
 > ⚡ **Електромережа недоступна**\

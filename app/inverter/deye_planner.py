@@ -107,6 +107,7 @@ class InverterPlanner:
         self._grid_state: bool | None = None
         self._grid_period_start: datetime | None = None
         self._relay = _SignalConfirmation()
+        self._previous_fault_codes: tuple[int, ...] | None = None
         self._failure_since: float | None = None
         self._last_alert: float | None = None
         self._successes = 0
@@ -140,6 +141,7 @@ class InverterPlanner:
         self._successes = 0
         self._grid_gap(at)
         self._relay._observe(at, None)
+        self._previous_fault_codes = None
 
     def _grid_gap(self, at: datetime) -> None:
         first_candidate = self._candidate[1] if self._candidate else None
@@ -213,6 +215,9 @@ class InverterPlanner:
         """
         self._failure_since = None
         self._successes = min(self._successes + 1, _RECOVERY_SAMPLES)
+        # A confirmed transition uses this reading and the immediately preceding one.
+        first_fault_codes = self._previous_fault_codes
+        self._previous_fault_codes = active_fault_codes
         if grid_present is not None and not self._physical_grid_configured:
             # A caller introducing physical evidence starts a new grid baseline.
             self._grid_gap(at)
@@ -238,6 +243,12 @@ class InverterPlanner:
             if grid_event is not None
             else relay_state is False and grid_state is True
         )
+        faults = None
+        if disconnected and (
+            first_fault_codes is not None or active_fault_codes is not None
+        ):
+            codes = set(first_fault_codes or ()).union(active_fault_codes or ())
+            faults = tuple(sorted(codes))
         return (
             InverterNotice(
                 kind=(
@@ -255,7 +266,7 @@ class InverterPlanner:
                 relay_observed_at=relay_event[1] if relay_event is not None else None,
                 confirmed_at=at if recovering else None,
                 previous_grid_period=grid_event.previous_period if grid_event else None,
-                active_fault_codes=active_fault_codes if disconnected else None,
+                active_fault_codes=faults,
             ),
         )
 

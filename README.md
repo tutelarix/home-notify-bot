@@ -16,7 +16,7 @@ The application runs a private long-polling Telegram bot:
   relay connects or disconnects the home, extended read failures, sustained
   high grid import or battery discharge, and completion of a battery charging cycle.
   Grid transition alerts include the preceding interval when it was continuously observed.
-  Disconnection alerts include any active Deye fault codes read at confirmation.
+  Disconnection alerts include distinct Deye fault codes read in either confirmation poll.
 - Hikvision sends local intrusion, line-crossing, and camera obstruction alerts.
   When the recorder confirms that the view is clear again, the bot updates the
   original obstruction alert. For any camera, it can add three verified
