@@ -19,7 +19,7 @@ The application runs a private long-polling Telegram bot:
   Disconnection alerts include any active Deye fault codes read at confirmation.
 - Hikvision sends local intrusion, line-crossing, and camera obstruction alerts.
   When the recorder confirms that the view is clear again, the bot updates the
-  original obstruction alert. For the tested Hall camera, it can add three
+  original obstruction alert. For any camera, it can add three verified
   archive frames as one collage to the original message.
   The optional [remote viewer](docs/deployment.md#hikvision-remote-viewing-test-page)
   protects event recordings and live camera views with a Gmail account allowlist.
@@ -90,7 +90,7 @@ Automated checks run locally on macOS and in CI on Ubuntu and Windows.
 The user has confirmed that `/start` and `/status` work with Telegram.
 The archive decoding test requires FFmpeg in `PATH` and skips when it is absent.
 The complete recorder-to-phone flow requires a separate
-[manual Hall check](docs/usage.md#manual-hikvision-acceptance).
+[manual camera check](docs/usage.md#manual-hikvision-acceptance).
 
 ## Outage notifications
 

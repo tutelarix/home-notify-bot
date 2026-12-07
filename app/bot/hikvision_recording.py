@@ -39,6 +39,7 @@ from app.hikvision.hikvision_archive import (
     HikvisionArchive,
     RecordingEvidence,
     RecordingTimings,
+    main_archive_track,
     recording_end_at,
     recording_ffmpeg,
 )
@@ -64,7 +65,6 @@ _MEDIA_LINK_LOOKUP_ALLOWANCE_SECONDS = 10
 _MEDIA_PHASE_WAIT_SECONDS = (
     MAX_RECORDING_PREPARATION_SECONDS + _MEDIA_LINK_LOOKUP_ALLOWANCE_SECONDS
 )
-_ARCHIVE_MAIN_STREAM_SUFFIX = "01"
 _RECORDER_ZONE = ZoneInfo("Europe/Kyiv")
 _LOGGER = logging.getLogger(LOGGER_NAME)
 _LINKS_SCHEMA = (
@@ -524,7 +524,7 @@ class HikvisionRecordings:
                 recorder_zone=_RECORDER_ZONE,
                 ffmpeg_slots=self._ffmpeg_slots,
             )
-            track_id = int(f"{link.channel}{_ARCHIVE_MAIN_STREAM_SUFFIX}")
+            track_id = main_archive_track(link.channel)
 
             async def confirm_segment(
                 evidence: RecordingEvidence,

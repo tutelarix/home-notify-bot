@@ -19,7 +19,11 @@ from app.bot import hikvision_obstruction
 from app.bot.application import build_application
 from app.bot.hikvision_obstruction import HikvisionObstructions
 from app.core.config import Config, HikvisionConfig, HikvisionRecorder
-from app.hikvision.hikvision_archive import ArchiveCollage, HikvisionArchive
+from app.hikvision.hikvision_archive import (
+    ArchiveCollage,
+    ArchiveFailure,
+    HikvisionArchive,
+)
 from app.hikvision.hikvision_client import (
     HikvisionClient,
     HikvisionError,
@@ -71,7 +75,7 @@ async def test_obstruction_replay_survives_journal_outage_and_keeps_events_separ
     failure_sent = asyncio.Event()
     release_second_failure = asyncio.Event()
     second_failure_sent = asyncio.Event()
-    collage_requests: list[datetime] = []
+    collage_requests: list[tuple[datetime, int]] = []
     loop = asyncio.get_running_loop()
     real_time = loop.time
     elapsed = 0.0
@@ -165,10 +169,10 @@ async def test_obstruction_replay_survives_journal_outage_and_keeps_events_separ
         return httpx.Response(200, content=tostring(root))
 
     async def collage(
-        self: HikvisionArchive, occurred_at: datetime, **kwargs: Any
-    ) -> ArchiveCollage:
-        collage_requests.append(occurred_at)
-        return ArchiveCollage(b"fixture-jpeg", (occurred_at,))
+        self: HikvisionArchive, occurred_at: datetime, *, track_id: int
+    ) -> ArchiveFailure:
+        collage_requests.append((occurred_at, track_id))
+        return ArchiveFailure("search", "no confirmed frame", retryable=False)
 
     async def wait_for_calls(count: int) -> None:
         async with asyncio.timeout(3):
@@ -252,7 +256,12 @@ async def test_obstruction_replay_survives_journal_outage_and_keeps_events_separ
         elapsed = 31
         await wait_for_calls(12)
         check_recovery(10, next_opening, 28, 4, second_ids)
-        assert not collage_requests
+        assert collage_requests == [
+            (_seconds(0), 201),
+            (_seconds(3), 201),
+            (_seconds(4), 401),
+            (_seconds(24), 201),
+        ]
     finally:
         await app.stop()
 

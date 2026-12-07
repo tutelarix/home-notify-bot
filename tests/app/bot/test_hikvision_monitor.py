@@ -220,12 +220,21 @@ async def test_late_unnamed_channel_updates_each_original_message(
         return await refresh_results.get()
 
     names = AsyncMock(side_effect=camera_names)
-    hall_collage = AsyncMock(
-        return_value=ArchiveCollage(
+
+    async def prepare_collage(
+        opened_at: datetime, *, track_id: int
+    ) -> ArchiveCollage | ArchiveFailure:
+        if (opened_at, track_id) not in {
+            (_START, 301),
+            (_START + timedelta(seconds=12), 201),
+        }:
+            return _ARCHIVE_UNAVAILABLE
+        return ArchiveCollage(
             b"\xff\xd8fictional-jpeg\xff\xd9",
-            tuple(_START + timedelta(seconds=offset) for offset in (-1, 1, 6)),
+            tuple(opened_at + timedelta(seconds=offset) for offset in (-1, 1, 6)),
         )
-    )
+
+    collage = AsyncMock(side_effect=prepare_collage)
     sleep = asyncio.sleep
 
     async def delay(seconds: float) -> None:
@@ -275,8 +284,7 @@ async def test_late_unnamed_channel_updates_each_original_message(
     monkeypatch.setattr("app.bot.hikvision_monitor.which", lambda _: ffmpeg)
     monkeypatch.setattr(HikvisionClient, "watch", watch)
     monkeypatch.setattr(HikvisionClient, "camera_names", names)
-    if with_hall:
-        monkeypatch.setattr(HikvisionArchive, "collage", hall_collage)
+    monkeypatch.setattr(HikvisionArchive, "collage", collage)
     monkeypatch.setattr(HTTPXRequest, "do_request", request)
     app = build_application(
         Config(
@@ -301,6 +309,11 @@ async def test_late_unnamed_channel_updates_each_original_message(
     frames = translate("hikvision.frames").format(
         times="17:50:21 · 17:50:23 · 17:50:28"
     )
+    unnamed_frames = translate("hikvision.frames").format(
+        times="17:50:33 · 17:50:35 · 17:50:40"
+    )
+    first_edit = "editMessageCaption" if with_hall else "editMessageText"
+    first_suffix = f"\n{unnamed_frames}" if with_hall else ""
 
     async with app:
         await app.start()
@@ -314,6 +327,12 @@ async def test_late_unnamed_channel_updates_each_original_message(
                     f"{fallback}\n{intrusion}",
                 )
                 assert names.await_count == 1
+                if with_hall:
+                    assert await calls.get() == (
+                        "editMessageMedia",
+                        1,
+                        f"{fallback}\n{intrusion}{first_suffix}",
+                    )
 
                 cooldown_elapsed.set()
                 await refresh_started.get()
@@ -341,9 +360,9 @@ async def test_late_unnamed_channel_updates_each_original_message(
                     return
                 events.put_nowait(_event(channel, 13, EventKind.LINE_CROSSING))
                 assert await calls.get() == (
-                    "editMessageText",
+                    first_edit,
                     1,
-                    f"{fallback}\n{intrusion}\n{crossing}",
+                    f"{fallback}\n{intrusion}\n{crossing}{first_suffix}",
                 )
                 events.put_nowait(_event(channel, 23, EventKind.INTRUSION))
                 assert await calls.get() == (
@@ -388,7 +407,7 @@ async def test_late_unnamed_channel_updates_each_original_message(
 
                 refresh_results.put_nowait({3: _HALL, channel: _SECOND_CAMERA})
                 assert {await calls.get(), await calls.get()} == {
-                    ("editMessageText", 1, f"{named}\n{intrusion}\n{crossing}"),
+                    (first_edit, 1, f"{named}\n{intrusion}\n{crossing}{first_suffix}"),
                     ("editMessageText", 2, f"{named}\n{second_window_rows}"),
                 }
                 events.put_nowait(_event(channel, 33, EventKind.INTRUSION))
@@ -404,7 +423,10 @@ async def test_late_unnamed_channel_updates_each_original_message(
                         3,
                         f"{hall_heading}\n{hall_opening}\n{hall_crossing}\n{frames}",
                     )
-                    hall_collage.assert_awaited_once_with(_START, track_id=301)
+                    collage.assert_any_await(_START, track_id=301)
+                    collage.assert_any_await(
+                        _START + timedelta(seconds=12), track_id=201
+                    )
         finally:
             await app.stop()
 
@@ -515,8 +537,11 @@ async def test_reconnect_refreshes_camera_name_without_relabeling_old_alert(
     async def prepare_collage(
         opened_at: datetime, *, track_id: int
     ) -> ArchiveCollage | ArchiveFailure:
-        if after == 6:
-            return ArchiveFailure("decode", "no confirmed frame", retryable=False)
+        if track_id != 301 or not (
+            (after not in {0, 3, 4, 6} and opened_at == _START)
+            or (after == 12 and opened_at == new_hall_opening)
+        ):
+            return _ARCHIVE_UNAVAILABLE
         return ArchiveCollage(
             b"\xff\xd8fictional-jpeg\xff\xd9",
             tuple(opened_at + timedelta(seconds=offset) for offset in (-1, 1, 6)),
@@ -790,15 +815,9 @@ async def test_reconnect_refreshes_camera_name_without_relabeling_old_alert(
 
     assert calls.empty()
     assert names.await_count == 2
-    if after in {0, 3, 4}:
-        collage.assert_not_awaited()
-    elif after == 12:
-        assert [call.args[0] for call in collage.await_args_list] == [
-            _START,
-            new_hall_opening,
-        ]
-    else:
-        collage.assert_awaited_once_with(_START, track_id=301)
+    collage.assert_any_await(_START, track_id=301)
+    if after == 12:
+        collage.assert_any_await(new_hall_opening, track_id=301)
 
 
 @pytest.mark.asyncio
@@ -1625,6 +1644,7 @@ async def test_camera_name_returning_during_shutdown_cannot_start_an_edit(
         "name_changes_during_archive",
         "name_changes_after_archive",
         "late_name_in_older_window",
+        "late_name_after_collage",
         "historical_name_keeps_current_name",
         "expired_historical_name_keeps_current_name",
         "first_name_on_late_event",
@@ -1789,6 +1809,7 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
     elif when in {
         "name_changes",
         "late_name_in_older_window",
+        "late_name_after_collage",
         "historical_name_keeps_current_name",
         "expired_historical_name_keeps_current_name",
     }:
@@ -1833,6 +1854,7 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
                 }
                 from_list = when in {
                     "late_name_in_older_window",
+                    "late_name_after_collage",
                     "historical_name_keeps_current_name",
                     "expired_historical_name_keeps_current_name",
                 }
@@ -1848,6 +1870,7 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
                     in {
                         "name_changes",
                         "late_name_in_older_window",
+                        "late_name_after_collage",
                         "historical_name_keeps_current_name",
                         "expired_historical_name_keeps_current_name",
                     }
@@ -1938,14 +1961,25 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
                         message["text"].startswith(other_heading) for message in newer
                     )
                     return
-                if when in {"name_changes", "late_name_in_older_window"}:
+                if when in {
+                    "name_changes",
+                    "late_name_in_older_window",
+                    "late_name_after_collage",
+                }:
+                    after_collage = when == "late_name_after_collage"
+                    if after_collage:
+                        allow_frame.set()
+                        photos = await receive("editMessageMedia", 1)
+                        assert {data["media"]["caption"] for data in photos} == {
+                            f"{initial_heading}\n{intrusion}\n{stamp}"
+                        }
                     later = _START + timedelta(seconds=10)
                     events.put_nowait(CameraEvent(3, later, EventKind.INTRUSION, _HALL))
                     newer = await receive("sendMessage")
                     assert all(message["text"].startswith(heading) for message in newer)
                     await asyncio.sleep(0)
-                    assert downloads == [(later, 301)]
-                    if when == "late_name_in_older_window":
+                    assert downloads == [(_START, 301), (later, 301)]
+                    if when != "name_changes":
                         historical_name = "First floor"
                         events.put_nowait(
                             CameraEvent(
@@ -1955,13 +1989,20 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
                                 historical_name,
                             )
                         )
-                        renamed = await receive("editMessageText", 1)
+                        operation, field = (
+                            ("editMessageCaption", "caption")
+                            if after_collage
+                            else ("editMessageText", "text")
+                        )
+                        renamed = await receive(operation, 1)
                         historical_heading = translate("hikvision.heading").format(
                             camera=historical_name
                         )
-                        assert {message["text"] for message in renamed} == {
-                            f"{historical_heading}\n{intrusion}\n{crossing}"
-                        }
+                        expected = f"{historical_heading}\n{intrusion}\n{crossing}"
+                        if after_collage:
+                            expected += f"\n{stamp}"
+                        assert {message[field] for message in renamed} == {expected}
+                        assert calls.empty()
                     return
                 if when == "name_changes_during_archive":
                     events.put_nowait(
@@ -2040,7 +2081,7 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
                             edited.add(data["chat_id"])
                     assert downloads == [
                         (_START + timedelta(seconds=seconds), 301)
-                        for seconds in range(0, 100, 10)
+                        for seconds in range(-10, 100, 10)
                     ]
                     return
                 if when == "partial_names":
@@ -2260,6 +2301,7 @@ async def test_archive_photo_updates_only_its_own_message_through_application(
 
                 assert downloads == [
                     (_START, 301),
+                    (_START + timedelta(seconds=3), 201),
                     (_START + timedelta(seconds=10), 301),
                 ]
                 assert calls.empty()

@@ -33,6 +33,7 @@ from app.hikvision.hikvision_archive import (
     ArchiveFailure,
     ArchiveTimings,
     HikvisionArchive,
+    main_archive_track,
 )
 from app.hikvision.hikvision_client import (
     HikvisionClient,
@@ -45,9 +46,7 @@ from app.i18n.messages import translate
 from app.utils.logging import LOGGER_NAME
 
 _WINDOW_SECONDS = 10
-_HALL_CHANNEL_ID = 3
-_HALL_ARCHIVE_TRACK_ID = 301
-_HALL_RECORDER_ZONE = ZoneInfo("Europe/Kyiv")
+_RECORDER_ZONE = ZoneInfo("Europe/Kyiv")
 _NAME_REFRESH_ATTEMPTS = 2
 _NAME_RETRY_SECONDS = 10
 _LIVE_CATALOG_ATTEMPTS = 2
@@ -139,19 +138,11 @@ class _Window:
     def camera_label(self) -> str:
         return self.name or f"D{self.events[0].channel_id}"
 
-    @property
-    def is_hall(self) -> bool:
-        return (
-            self.events[0].channel_id == _HALL_CHANNEL_ID
-            and self.name is not None
-            and self.name.casefold() == "hall"
-        )
-
     def includes(self, event: CameraEvent) -> bool:
         if EventKind.OBSTRUCTION in (event.kind, self.events[0].kind):
             return False
         if (
-            (self.named_at is not None or self.frame_times is not None)
+            self.named_at is not None
             and event.channel_name is not None
             and event.channel_name.casefold() != self.camera_label.casefold()
         ):
@@ -239,7 +230,7 @@ class HikvisionMonitor:
                     HikvisionArchive(
                         archive_http,
                         ffmpeg,
-                        recorder_zone=_HALL_RECORDER_ZONE,
+                        recorder_zone=_RECORDER_ZONE,
                         ffmpeg_slots=self._ffmpeg_slots,
                     )
                     if ffmpeg
@@ -265,7 +256,7 @@ class HikvisionMonitor:
                         names_requested.clear()
 
                 names = asyncio.create_task(
-                    self._refresh_names(client, archive, names_requested)
+                    self._refresh_names(client, names_requested)
                 )
                 obstructions = HikvisionObstructions(
                     client, partial(self._open_obstruction, archive, names_requested)
@@ -283,7 +274,7 @@ class HikvisionMonitor:
                                 reconnecting = False
                                 names_requested.set()
                             if event.kind is EventKind.OBSTRUCTION:
-                                self._learn_obstruction_name(event, archive)
+                                self._learn_obstruction_name(event)
                                 self._retry_obstruction_live(event)
                                 obstructions.observe(event)
                             else:
@@ -317,10 +308,7 @@ class HikvisionMonitor:
             )
 
     async def _refresh_names(
-        self,
-        client: HikvisionClient,
-        archive: HikvisionArchive | None,
-        requested: asyncio.Event,
+        self, client: HikvisionClient, requested: asyncio.Event
     ) -> None:
         while not self._stopping:
             await requested.wait()
@@ -348,7 +336,7 @@ class HikvisionMonitor:
                 self._expire_windows(monotonic())
                 for channel, name in names.items():
                     if channel not in self._explicitly_named_channels:
-                        self._apply_name(channel, name, archive)
+                        self._apply_name(channel, name)
 
                 missing = self._missing_names()
                 # Keep demand that arrived mid-request for a newly observed channel.
@@ -378,9 +366,7 @@ class HikvisionMonitor:
             if not windows:
                 del self._windows[channel]
 
-    def _apply_name(
-        self, channel: int, name: str, archive: HikvisionArchive | None
-    ) -> None:
+    def _apply_name(self, channel: int, name: str) -> None:
         self._names[channel] = name
         for window in self._windows.get(channel, ()):
             if (
@@ -391,7 +377,6 @@ class HikvisionMonitor:
                 window.revision += 1
                 self._schedule_live_lookup(window, refresh=False)
                 self._schedule_deliveries(window)
-                self._schedule_collage(window, archive)
 
     def _observe(
         self,
@@ -486,7 +471,7 @@ class HikvisionMonitor:
             ):
                 self._name_changed_at[channel] = event_time
             self._explicitly_named_channels.add(channel)
-            self._apply_name(channel, event.channel_name, archive)
+            self._apply_name(channel, event.channel_name)
 
         def matches(entry: _Window) -> bool:
             if not entry.includes(event):
@@ -532,10 +517,8 @@ class HikvisionMonitor:
             recent.append(window)
         else:
             window.events.append(event)
-            if (
-                window.frame_times is None
-                and event.channel_name is not None
-                and (window.named_at is None or event_time >= window.named_at)
+            if event.channel_name is not None and (
+                window.named_at is None or event_time >= window.named_at
             ):
                 window.name = event.channel_name
                 window.named_at = event_time
@@ -562,9 +545,7 @@ class HikvisionMonitor:
 
         return recover
 
-    def _learn_obstruction_name(
-        self, event: CameraEvent, archive: HikvisionArchive | None
-    ) -> None:
+    def _learn_obstruction_name(self, event: CameraEvent) -> None:
         channel = event.channel_id
         if event.channel_name is None or channel in self._names:
             return
@@ -578,7 +559,7 @@ class HikvisionMonitor:
             for window in self._windows.get(channel, ())
         ):
             self._explicitly_named_channels.add(channel)
-            self._apply_name(channel, event.channel_name, archive)
+            self._apply_name(channel, event.channel_name)
 
     def _retry_obstruction_live(self, event: CameraEvent) -> None:
         if self._register_live is None and self._wait_for_live is None:
@@ -616,12 +597,7 @@ class HikvisionMonitor:
     def _schedule_collage(
         self, window: _Window, archive: HikvisionArchive | None
     ) -> None:
-        if (
-            not self._archive_enabled
-            or self._stopping
-            or window.archive_started
-            or not window.is_hall
-        ):
+        if not self._archive_enabled or self._stopping or window.archive_started:
             return
         window.archive_started = True
         if archive is None:
@@ -645,32 +621,27 @@ class HikvisionMonitor:
 
     async def _fetch_collage(self, window: _Window, archive: HikvisionArchive) -> None:
         event = window.events[0]
+        track_id = main_archive_track(event.channel_id)
         started_at = monotonic()
-        result = await archive.collage(
-            event.occurred_at, track_id=_HALL_ARCHIVE_TRACK_ID
-        )
+        result = await archive.collage(event.occurred_at, track_id=track_id)
         timings = [result.timings]
         retry_wait_seconds = 0.0
         if (
             not self._stopping
             and isinstance(result, ArchiveFailure)
             and result.retryable
-            and window.is_hall
         ):
             wait_started = monotonic()
             await asyncio.sleep(_ARCHIVE_RETRY_SECONDS)
             retry_wait_seconds = monotonic() - wait_started
-            if not self._stopping and window.is_hall:
+            if not self._stopping:
                 result = await archive.collage(
                     event.occurred_at,
-                    track_id=_HALL_ARCHIVE_TRACK_ID,
+                    track_id=track_id,
                     previous_failure=result,
                 )
                 timings.append(result.timings)
         if self._stopping:
-            return
-        if not window.is_hall:
-            window.archive_started = False
             return
         if isinstance(result, ArchiveFailure):
             self._archive_failed(event, result, len(timings))

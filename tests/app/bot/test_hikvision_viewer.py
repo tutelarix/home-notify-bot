@@ -16,7 +16,7 @@ from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Self
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -244,6 +244,19 @@ async def _wait_for_origin(viewer: HikvisionViewer) -> None:
         while viewer.public_url is None:
             await _SLEEP(0.005)
     assert viewer.public_url == _ORIGIN
+
+
+@pytest.fixture(autouse=True)
+def archive_collage(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        HikvisionArchive,
+        "collage",
+        AsyncMock(
+            return_value=ArchiveFailure(
+                "search", "fixture footage unavailable", retryable=False
+            )
+        ),
+    )
 
 
 @pytest.fixture
@@ -595,12 +608,18 @@ async def test_recording_link_for_journal_discovered_obstruction_keeps_recorder_
     "bot_app", [partial(_recording_config, turn=_TURN_CONFIG)], indirect=True
 )
 @pytest.mark.parametrize("recover_before_photo", [False, True])
+@pytest.mark.parametrize(
+    ("channel", "name", "track"), [(3, "Hall", 301), (12, "Lift", 1201)]
+)
 async def test_obstruction_recovery_and_collage_preserve_both_viewer_links(
     bot_app: _BotApp,
     agent: _Agent,
     camera_events: asyncio.Queue[CameraEvent],
     monkeypatch: pytest.MonkeyPatch,
     recover_before_photo: bool,
+    channel: int,
+    name: str,
+    track: int,
 ) -> None:
     app, calls, _ = bot_app
     opening: datetime
@@ -614,12 +633,12 @@ async def test_obstruction_recovery_and_collage_preserve_both_viewer_links(
     elapsed = 0.0
 
     async def sources(self: HikvisionClient) -> dict[int, CameraSource]:
-        return {3: CameraSource("fixture-camera", 1, "Hall")}
+        return {channel: CameraSource("fixture-camera", 1, name)}
 
     async def collage(
-        self: HikvisionArchive, occurred_at: datetime, **kwargs: Any
+        self: HikvisionArchive, occurred_at: datetime, *, track_id: int
     ) -> ArchiveCollage:
-        assert occurred_at == opening
+        assert (occurred_at, track_id) == (opening, track)
         await show_photo.wait()
         return ArchiveCollage(b"fixture-jpeg", frame_times)
 
@@ -628,7 +647,7 @@ async def test_obstruction_recovery_and_collage_preserve_both_viewer_links(
     ) -> ObstructionJournal:
         return ObstructionJournal(
             tuple(
-                ObstructionRecord(3, stamp, boundary)
+                ObstructionRecord(channel, stamp, boundary)
                 for stamp, boundary in (
                     (started_at, ObstructionBoundary.START),
                     (stopped_at, ObstructionBoundary.STOP),
@@ -684,7 +703,7 @@ async def test_obstruction_recovery_and_collage_preserve_both_viewer_links(
         frame_times = tuple(
             opening + timedelta(seconds=offset) for offset in (-1, 1, 6)
         )
-        event = CameraEvent(3, opening, EventKind.OBSTRUCTION, "Hall")
+        event = CameraEvent(channel, opening, EventKind.OBSTRUCTION, name)
         heading = translate("hikvision.heading").format(camera=event.channel_name)
         warning = translate("hikvision.obstruction").format(time=local_time(opening))
         recovery = translate("hikvision.obstruction_recovered").format(
@@ -3764,8 +3783,14 @@ async def test_recording_links_survive_grouped_events_media_and_restart(
         return ArchiveVideo(b"mp4-fixture-bytes")
 
     async def collage(
-        self: HikvisionArchive, occurred_at: datetime, **kwargs: Any
-    ) -> ArchiveCollage:
+        self: HikvisionArchive, occurred_at: datetime, *, track_id: int
+    ) -> ArchiveCollage | ArchiveFailure:
+        if (occurred_at, track_id) not in {
+            (opening, 301),
+            (opening + timedelta(seconds=10), 301),
+            (opening + timedelta(seconds=10), 201),
+        }:
+            return ArchiveFailure("search", "no confirmed frame", retryable=False)
         await show_collage.wait()
         return ArchiveCollage(b"fixture-jpeg", (occurred_at,))
 
@@ -3888,13 +3913,16 @@ async def test_recording_links_survive_grouped_events_media_and_restart(
         assert other not in {first, later} and url(calls[9]) == other
         assert not reads
         show_collage.set()
-        await wait_calls(14)
-        media = [call for call in calls if call.get("operation") == "editMessageMedia"]
-        assert len(media) == 4
-        assert {url(call) for call in media} == {first, later}
-        assert {live_url(call) for call in media} == {first_live, later_live}
-        send_event(3, 12, "Hall")
         await wait_calls(16)
+        media = [call for call in calls if call.get("operation") == "editMessageMedia"]
+        assert len(media) == 6
+        assert {(url(call), live_url(call)) for call in media} == {
+            (first, first_live),
+            (later, later_live),
+            (other, other_live),
+        }
+        send_event(3, 12, "Hall")
+        await wait_calls(18)
         assert {url(call) for call in calls[-2:]} == {later}
         assert {live_url(call) for call in calls[-2:]} == {later_live}
         assert all(call["operation"] == "editMessageCaption" for call in calls[-2:])
@@ -3956,12 +3984,12 @@ async def test_recording_links_survive_grouped_events_media_and_restart(
 
             # Same recorder channel, with a delayed alert from before the official catalogue.
             send_event(2, -30, "Prior camera")
-            await wait_calls(18)
+            await wait_calls(20)
             missing = await ready(client, url(calls[-1]).removeprefix(_ORIGIN), headers)
             assert missing.status_code == 404
             assert len(reads) == 4
             send_event(2, 33, "Prior camera")
-            await wait_calls(20)
+            await wait_calls(22)
             conflicting = await ready(
                 client, url(calls[-1]).removeprefix(_ORIGIN), headers
             )
@@ -3971,7 +3999,7 @@ async def test_recording_links_survive_grouped_events_media_and_restart(
             # The record timestamp may lead the host clock even for a fresh event.
             clock[0] = opening.timestamp() + 48
             camera_events.put_nowait(event(2, 49, "Entry"))
-            await wait_calls(22)
+            await wait_calls(24)
             ahead = await ready(client, url(calls[-1]).removeprefix(_ORIGIN), headers)
             assert ahead.status_code == 200
             assert reads[-1] == (opening + timedelta(seconds=49), 201)

@@ -89,6 +89,16 @@ _MAX_MP4_BYTES = 32 * 1024 * 1024
 _XML_CHUNK_BYTES = 64 * 1024
 
 
+def main_archive_track(channel_id: int) -> int:
+    """
+    Map a recorder channel to its main-stream archive track.
+
+    :param channel_id: Recorder channel number.
+    :return: Archive track ending in 01 for that channel.
+    """
+    return int(f"{channel_id}01")
+
+
 def recording_end_at(opened_at: datetime) -> datetime:
     """
     Calculate the instant at which the full event recording can exist.
@@ -892,7 +902,7 @@ class HikvisionArchive:
         previous_failure: ArchiveFailure | None = None,
     ) -> ArchiveCollage | ArchiveFailure:
         """
-        Assemble the three Hall archive frames around the opening event.
+        Assemble the three archive frames around the opening event.
 
         :param opened_at: Event timestamp carrying the recorder's wall-clock offset.
         :param track_id: Verified recorder archive track.
@@ -940,7 +950,7 @@ class HikvisionArchive:
                 (origin + timedelta(seconds=offset)).astimezone(zone)
                 for offset in _FRAME_OFFSETS_SECONDS
             )
-            # The tested recorder indexes Hall recordings by local clock digits
+            # The tested recorder indexes recordings by local clock digits
             # even when its archive XML labels that clock with a trailing Z.
             if any(
                 time.replace(fold=0).utcoffset() != time.replace(fold=1).utcoffset()
@@ -954,13 +964,23 @@ class HikvisionArchive:
                 tuple(time.replace(tzinfo=None) for time in group)
                 for _, group in groupby(times, datetime.utcoffset)
             )
-            progress.enter("queue")
             loop = asyncio.get_running_loop()
-            async with asyncio.timeout(_ARCHIVE_BUDGET_SECONDS) as budget:
-                async with self._slots:
-                    # Time spent waiting for a slot has its own deadline.
-                    budget.reschedule(loop.time() + _ARCHIVE_BUDGET_SECONDS)
-                    while True:
+            queue_remaining = float(_ARCHIVE_BUDGET_SECONDS)
+            archive_deadline = loop.time() + _ARCHIVE_BUDGET_SECONDS
+            async with asyncio.timeout(None) as budget:
+                while True:
+                    queued_at = loop.time()
+                    if queued_at >= archive_deadline:
+                        raise TimeoutError
+                    progress.enter("queue")
+                    budget.reschedule(queued_at + queue_remaining)
+                    async with self._slots:
+                        queue_wait = loop.time() - queued_at
+                        if queue_wait >= queue_remaining:
+                            raise TimeoutError
+                        queue_remaining -= queue_wait
+                        archive_deadline += queue_wait
+                        budget.reschedule(archive_deadline)
                         progress.enter("search")
                         for query in queries:
                             matches = await self._search(track_id, query)
@@ -1008,8 +1028,8 @@ class HikvisionArchive:
                                 last_failure = ArchiveFailure(
                                     "compose", "no usable JPEG"
                                 )
-                        progress.enter("wait")
-                        await asyncio.sleep(_RECHECK_SECONDS)
+                    progress.enter("wait")
+                    await asyncio.sleep(_RECHECK_SECONDS)
         except _FFmpegTimeout:
             return ArchiveFailure(progress.stage, "FFmpeg timeout", retryable=False)
         except TimeoutError:

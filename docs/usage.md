@@ -172,7 +172,7 @@ warnings identify the notification source. Hikvision delivery warnings identify
 the operation, camera channel, and opening event timestamp. A final collage
 acquisition warning identifies the event, failed stage, and reason.
 
-When Telegram confirms that a Hall collage was attached at least 30 seconds
+When Telegram confirms that a collage was attached at least 30 seconds
 after the bot received its opening event, the bot logs one INFO record for the
 event. It records time before archive work, the wait for an archive slot,
 search and polling time, downloads, FFmpeg, and any delay before retrying the
@@ -577,14 +577,14 @@ frames retain their own times. If the journal cannot confirm recovery, the
 opening alert stays in place. See the
 [obstruction message examples](message-templates.md#camera-obstruction).
 
-The archive collage requires channel D3, archive track 301, and a recorder
-camera name matching `Hall` regardless of letter case. With FFmpeg available,
-the bot looks for frames at −1, +1, and +6 seconds from the first event's
-`dateTime` in the recorder event stream. It uses the recorder's playback reference
-and the camera clock in the downloaded video to find the frames. Hall archive
-lookups use the recorder's Kyiv time zone independently of the Telegram display
-zone. During the autumn clock change, a target in the repeated hour can refer
-to two recordings. The bot keeps the text alert and logs the ambiguity for
+With FFmpeg available, the bot prepares a collage for any camera that sends a
+supported event. It uses the main archive track for the event's channel even
+when the camera has no name. It looks for frames at −1, +1, and +6 seconds from
+the first event's `dateTime` in the recorder event stream. It uses the recorder's
+playback reference and the camera clock in the downloaded video to find the
+frames. Archive lookups use the recorder's Kyiv time zone independently of the
+Telegram display zone. During the autumn clock change, a target in the repeated
+hour can refer to two recordings. The bot keeps the text alert and logs the ambiguity for
 those targets. It also keeps the text and logs the cause if the search result
 is incomplete or an overlapping recording cannot be verified. It attaches
 confirmed frames in chronological order as one image
@@ -594,15 +594,18 @@ event. For suitable recordings, FFmpeg seeks shortly before each confirmed
 frame window and extracts the frames in parallel. If a seek cannot supply a
 confirmed frame, the bot decodes the downloaded clip from the beginning.
 Collages and event recordings share a bot-wide limit of four FFmpeg processes.
-Up to two collage jobs can run at a time. Each FFmpeg process can run for up to
-24 seconds within the archive budget. If a deadline expires during
-FFmpeg processing, the bot logs the cause and keeps the text alert without
-downloading the recording again for that event.
+Up to two collage jobs can search and process archive data at a time. A job
+releases its slot while it waits for the next archive check. Each attempt allows
+60 seconds of total waiting for a slot and a separate 60 seconds for archive
+checks, polling delays, and processing. Each FFmpeg process can run for up to
+24 seconds within the archive budget. If a deadline expires during FFmpeg
+processing, the bot logs the cause and keeps the text alert without downloading
+the recording again for that event.
 Each download is capped at 96 MiB. If a recording needed to verify a
 target frame exceeds that limit, the bot keeps the text and logs the size
 failure without retrying. The original message stays as text until the collage
 is attached.
-Other cameras send text alerts. See [Hikvision setup](deployment.md#hikvision-setup).
+See [Hikvision setup](deployment.md#hikvision-setup).
 
 When remote viewing is ready, the camera alert can include an event recording
 link. It refers to that alert's first trigger and remains the same when the bot
@@ -1004,6 +1007,12 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
   **Live** from an alert for an event that occurred after the restart. See
   [live camera binding](../app/hikvision/hikvision_live.py#L139).
 
+  The same delayed event can show archived frames from the old camera under
+  the replacement's catalog name. The archive identifies the footage by channel
+  and event time. This limitation is accepted because it requires a camera
+  replacement and an unnamed event from before the restart arriving afterward.
+  See [collage preparation](../app/bot/hikvision_monitor.py#L625).
+
   Previously issued event recording links can stay active for their original
   24-hour lifetime. If a recording link captured only the channel number, the
   recorder can return footage from the replacement camera for that link even
@@ -1051,33 +1060,33 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
   because the interruption window is short, an ordinary settings write failure
   restores the old credential, and other integrations remain available. See
   [connection editing](../scripts/deploy.py).
-- **Late notice of a camera change on D3.** After D3 is reassigned or renamed,
-  an event with the new name can arrive out of order. Later events without a
-  name may still be labeled `Hall` and trigger a Hall archive lookup. This
-  limitation is accepted for the current release because D3 normally stays
-  assigned to Hall and the scenario also requires missing names and
-  out-of-order delivery. See [event handling](../app/bot/hikvision_monitor.py).
-- **Unknown time of a camera replacement on D3.** If the camera list is the
+- **Late notice of a camera change.** After a channel is reassigned or renamed,
+  an event with the new name can arrive out of order. Later unnamed events may
+  still use the old label and trigger a collage for that channel. This limitation
+  is accepted because channel changes require a restart and this case also
+  requires missing names and out-of-order delivery. See
+  [event handling](../app/bot/hikvision_monitor.py).
+- **Unknown time of a camera replacement.** If the camera list is the
   only source of the new name after reconnecting, it gives no replacement
   timestamp. A late event without a name whose timestamp falls between the
   last known event from the old camera and the first known event from the
-  replacement may be labeled `Hall` and receive a Hall collage even if the
-  event came from the old camera. This was reproduced offline. The limitation
-  is accepted because D3 normally stays assigned to Hall, and withholding
-  collages in this interval could suppress valid Hall collages. See
+  replacement may use the replacement's label even if the event came from
+  the old camera. This was reproduced offline. The limitation is accepted
+  because channel changes require a restart, and withholding collages in this
+  interval could suppress valid collages. See
   [event handling](../app/bot/hikvision_monitor.py#L335).
-- **Late unnamed event before the replacement name arrives.** After D3 is
+- **Late unnamed event before the replacement name arrives.** After a channel is
   reassigned and the stream reconnects, a delayed event without a camera name
-  may open an alert labeled `D3` even if its timestamp predates the last
-  known event from the old camera. If a newer event then names the replacement
-  `Hall`, the bot can rename the earlier alert to `Hall` and attach a collage
-  that may contain footage from the old camera. This was reproduced offline
-  and is accepted because D3 normally stays assigned to Hall and the sequence
-  requires both a replacement and out-of-order events. See
+  may open an alert labeled with the channel number even if its timestamp
+  predates the last known event from the old camera. If a newer event then
+  supplies the replacement's name, the earlier alert can use the new label
+  while its collage shows the old camera. This was reproduced offline and is
+  accepted because channel changes require a restart and the sequence requires
+  both a replacement and out-of-order events. See
   [camera name updates](../app/bot/hikvision_monitor.py#L321).
-- **Camera changed during a Hall collage window.** If another camera takes
-  over D3 between the first and last target frames, an archive response can
-  supply footage from both cameras for track 301. The original Hall alert can
+- **Camera changed during a collage window.** If another camera takes
+  over a channel between the first and last target frames, an archive response
+  can supply footage from both cameras for that track. The original alert can
   then show a collage containing a frame from the replacement camera. This was
   reproduced with simulated recordings. The fix is deferred because the
   change must occur within the seven-second frame window and the archive
@@ -1127,13 +1136,14 @@ See [WebRTC setup](deployment.md#webrtc-live-viewing).
    opened their private chats with the bot. Before any camera event, type
    `/cameras` in an authorized private chat and open each listed camera. Verify
    that the list matches the recorder's online cameras.
-2. Walk through Hall to trigger a zone entry and a line crossing in the same
+2. Trigger a zone entry and a line crossing on one camera in the same
    10-second window. Check that the phone receives the initial text alert
    immediately, before the photo is attached. Verify the recorder camera
    name and the separate times of the events.
 3. Wait for the collage in the original message for both recipients. Compare
    the camera clock on each frame with the times in the caption and the first
    event's time. Check one phone for additional notifications during the edit.
+   Repeat on a different channel and verify that its collage shows that camera.
 4. In a separate run, trigger a second event after 10 seconds while the first
    photo is still pending. Check that the second event opens its own message
    and the late photo updates the first message. If the archive responds

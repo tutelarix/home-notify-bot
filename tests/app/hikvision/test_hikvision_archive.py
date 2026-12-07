@@ -296,6 +296,93 @@ async def test_archive_search_has_a_fresh_deadline_after_waiting_for_a_slot(
 
 
 @pytest.mark.asyncio
+async def test_collages_waiting_for_footage_let_another_camera_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waiting: asyncio.Queue[None] = asyncio.Queue()
+    resume_polling = asyncio.Event()
+    sleep = asyncio.sleep
+    tracks: list[str] = []
+
+    async def delay(seconds: float) -> None:
+        if seconds == 2:
+            waiting.put_nowait(None)
+            await resume_polling.wait()
+        else:
+            await sleep(seconds)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == _SEARCH
+        track = ElementTree.fromstring(request.content).findtext(".//trackID", "")
+        tracks.append(track)
+        if track == "301" or tracks.count(track) > 1:
+            return httpx.Response(503)
+        return httpx.Response(
+            200, content=_search_response().content.replace(b">OK<", b">NO MATCHES<")
+        )
+
+    monkeypatch.setattr(asyncio, "sleep", delay)
+    async with (
+        httpx.AsyncClient(
+            base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+        ) as http,
+        asyncio.timeout(2),
+        asyncio.TaskGroup() as jobs,
+    ):
+        archive = HikvisionArchive(http, "unused-ffmpeg")
+        jobs.create_task(archive.collage(_OPENING, track_id=101))
+        jobs.create_task(archive.collage(_OPENING, track_id=201))
+        await waiting.get()
+        await waiting.get()
+        third = await archive.collage(_OPENING, track_id=301)
+        assert third == ArchiveFailure("search", "HTTP 503", 503)
+        assert tracks == ["101", "201", "301"]
+        resume_polling.set()
+
+    assert sorted(tracks[3:]) == ["101", "201"]
+
+
+@pytest.mark.asyncio
+async def test_collage_does_not_reenter_queue_after_archive_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    searches = 0
+
+    async def resume_late(seconds: float) -> None:
+        nonlocal elapsed
+        assert seconds == 2
+        # Resume the collage task before the overdue timer callback runs.
+        elapsed = 61
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal searches
+        assert request.url.path == _SEARCH
+        searches += 1
+        if searches > 1:
+            return httpx.Response(503)
+        return httpx.Response(
+            200, content=_search_response().content.replace(b">OK<", b">NO MATCHES<")
+        )
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    monkeypatch.setattr(asyncio, "sleep", resume_late)
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        result = await HikvisionArchive(http, "unused-ffmpeg").collage(
+            _OPENING, track_id=301
+        )
+
+    assert searches == 1
+    assert result == ArchiveFailure(
+        "search", "deadline: recordings do not cover target times"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stop", ["cancel", "deadline"])
 async def test_archive_closes_recording_before_cleanup_on_stop(
     monkeypatch: pytest.MonkeyPatch, stop: str
@@ -2584,6 +2671,89 @@ async def test_recording_larger_than_32_mib_can_produce_a_collage(
     )
     assert len(await _read_collage_pixels(_FFMPEG, collage.jpeg)) == 9
     assert downloads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(_FFMPEG is None, reason="FFmpeg is not installed")
+@pytest.mark.parametrize("release_at", [65, 80])
+async def test_collage_keeps_processing_time_across_archive_slot_waits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, release_at: int
+) -> None:
+    assert _FFMPEG is not None
+    clip = tmp_path / "fixture.mpg"
+    await _make_color_clip(_FFMPEG, clip)
+    recording = _stamp_camera_clock(clip.read_bytes(), _OPENING - timedelta(seconds=4))
+    waiting_for_footage = asyncio.Event()
+    resume_polling = asyncio.Event()
+    searches_in_slots: asyncio.Queue[str] = asyncio.Queue()
+    release_slots = asyncio.Event()
+    target_searches = 0
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0.0
+    sleep = asyncio.sleep
+
+    async def delay(seconds: float) -> None:
+        if seconds == 2:
+            waiting_for_footage.set()
+            await resume_polling.wait()
+        else:
+            await sleep(seconds)
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal target_searches
+        if request.url.path == _DOWNLOAD:
+            assert (
+                ElementTree.fromstring(request.content).findtext("playbackURI") == _URI
+            )
+            return httpx.Response(200, content=recording)
+        assert request.url.path == _SEARCH
+        track = ElementTree.fromstring(request.content).findtext(".//trackID", "")
+        if track != "301":
+            searches_in_slots.put_nowait(track)
+            await release_slots.wait()
+            return httpx.Response(503)
+        target_searches += 1
+        if target_searches == 1:
+            return _search_response(
+                _match(_URI.replace("175030Z", "175027Z"), end="17:50:27")
+            )
+        return _search_response(_match(_URI))
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    monkeypatch.setattr(asyncio, "sleep", delay)
+    async with httpx.AsyncClient(
+        base_url="http://recorder.invalid", transport=httpx.MockTransport(respond)
+    ) as http:
+        archive = HikvisionArchive(http, _FFMPEG)
+        async with asyncio.TaskGroup() as jobs:
+            target = jobs.create_task(archive.collage(_OPENING, track_id=301))
+            await asyncio.wait_for(waiting_for_footage.wait(), 2)
+            elapsed = 10
+            for track_id in (101, 201):
+                jobs.create_task(archive.collage(_OPENING, track_id=track_id))
+            async with asyncio.timeout(2):
+                assert {
+                    await searches_in_slots.get(),
+                    await searches_in_slots.get(),
+                } == {"101", "201"}
+            resume_polling.set()
+            await sleep(0)
+            elapsed = release_at
+            await sleep(0.001)
+            release_slots.set()
+
+    result = target.result()
+    if release_at == 65:
+        assert isinstance(result, ArchiveCollage)
+        assert result.times == tuple(
+            _OPENING + timedelta(seconds=offset) for offset in (-1, 1, 6)
+        )
+        assert target_searches == 2
+        assert result.timings.queue_seconds >= 54
+    else:
+        assert result == ArchiveFailure("queue", "deadline")
+        assert target_searches == 1
 
 
 @pytest.mark.asyncio
