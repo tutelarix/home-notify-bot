@@ -28,6 +28,9 @@ _ERROR_TEXT = re.compile(
     re.IGNORECASE,
 )
 _SUCCESS_LABELS = frozenset(("ok", "success", "successful"))
+_ACCEPTED_REQUEST = re.compile(
+    r"accepted\s+request\s+from\s+([^\W\d_]+)", re.IGNORECASE
+)
 _ASCTIME_DATE = re.compile(
     r"[A-Za-z]{3} [A-Za-z]{3} (?: [0-9]|[0-9]{2}) [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}"
 )
@@ -132,6 +135,8 @@ def _confirms_body(body: bytes, content_type: str) -> bool:
         if not isinstance(data, str):
             return data is True
         text = data
+    elif accepted := _ACCEPTED_REQUEST.fullmatch(text):
+        return not _failed_status(accepted[1])
     return _confirms_success(text)
 
 

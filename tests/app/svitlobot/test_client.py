@@ -124,6 +124,26 @@ async def test_malformed_redirect_is_a_failed_attempt() -> None:
             PingResult("success", 200),
         ),
         (
+            httpx.Response(
+                200,
+                text="Accepted request from Automation",
+                headers={"Content-Type": "text/html; charset=utf-8"},
+            ),
+            PingResult("success", 200),
+        ),
+        (
+            httpx.Response(202, text="Accepted request from Automation"),
+            PingResult("queued", 202),
+        ),
+        (
+            httpx.Response(200, text="Accepted request from Automation. Invalid key"),
+            PingResult("response", 200),
+        ),
+        (
+            httpx.Response(200, text="Accepted request from Error"),
+            PingResult("response", 200),
+        ),
+        (
             httpx.Response(200, text="Unrecognized service reply"),
             PingResult("response", 200),
         ),

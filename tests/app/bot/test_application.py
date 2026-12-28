@@ -2641,3 +2641,112 @@ async def test_svitlobot_holds_status_during_a_deye_read_outage(
     assert any(
         translate("inverter.notice.recovered") in item["text"] for item in messages
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("starts_with_failure", [False, True])
+async def test_svitlobot_accepted_ping_confirms_private_service_health(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch, starts_with_failure: bool
+) -> None:
+    from datetime import timedelta
+    from functools import partial
+
+    import httpx
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.bot.svitlobot_notices import SvitloBotNotices
+    from app.core.config import DeyeConfig, SvitloBotConfig
+    from app.inverter.deye_client import DeyeClient
+    from app.inverter.deye_models import Reading, decode_reading
+    from app.svitlobot.client import SvitloBotClient
+    from app.svitlobot.reporter import GridReporter
+
+    _, messages, _ = bot_app
+    origin = datetime(2026, 12, 28, 14, tzinfo=UTC)
+    elapsed = 0
+    poll_done: asyncio.Queue[float] = asyncio.Queue()
+    pings: asyncio.Queue[int] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+
+    def clock() -> datetime:
+        return origin + timedelta(seconds=elapsed)
+
+    async def sleep(delay: float) -> None:
+        poll_done.put_nowait(delay)
+        await resume.acquire()
+
+    async def read() -> Reading:
+        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+        registers.update({79: 5000, 150: 2300})
+        return decode_reading(registers, observed_at=clock())
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/channelPing"
+        pings.put_nowait(elapsed)
+        if starts_with_failure and elapsed <= 360:
+            return httpx.Response(500)
+        return httpx.Response(
+            200,
+            text="Accepted request from Automation",
+            headers={"Content-Type": "text/html; charset=utf-8"},
+        )
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(
+                config, clock=clock, monotonic=lambda: elapsed, sleep=sleep, **kwargs
+            )
+
+    class _ControlledReporter(GridReporter):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, clock=clock, monotonic=lambda: elapsed, **kwargs)
+
+    class _ControlledNotices(SvitloBotNotices):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, clock=clock, monotonic=lambda: elapsed, **kwargs)
+
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    monkeypatch.setattr("app.bot.application.GridReporter", _ControlledReporter)
+    monkeypatch.setattr("app.bot.application.SvitloBotNotices", _ControlledNotices)
+    monkeypatch.setattr(
+        "app.bot.application.SvitloBotClient",
+        partial(SvitloBotClient, transport=httpx.MockTransport(transport)),
+    )
+    monkeypatch.setattr(DeyeClient, "read", AsyncMock(side_effect=read))
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            deye=DeyeConfig("inverter.example.invalid"),
+            svitlobot=SvitloBotConfig("fictional-key"),
+        )
+    )
+    async with app:
+        await app.start()
+        try:
+            for elapsed in range(0, 511, 30):
+                if elapsed:
+                    resume.release()
+                await asyncio.wait_for(poll_done.get(), 1)
+                if elapsed and elapsed % 60 == 0:
+                    assert await asyncio.wait_for(pings.get(), 1) == elapsed
+                if starts_with_failure and elapsed in (360, 420):
+                    expected_count = 1 if elapsed == 360 else 2
+                    async with asyncio.timeout(1):
+                        while len(messages) < expected_count:
+                            await _REAL_SLEEP(0.001)
+        finally:
+            await app.stop()
+
+    assert pings.empty()
+    if starts_with_failure:
+        assert [message["text"] for message in messages] == [
+            translate("svitlobot.notice.unavailable")
+            + "\n"
+            + translate("svitlobot.notice.observed").format(time="28.12.2026 о 16:06"),
+            translate("svitlobot.notice.recovered")
+            + "\n"
+            + translate("svitlobot.notice.observed").format(time="28.12.2026 о 16:07"),
+        ]
+    else:
+        assert messages == []

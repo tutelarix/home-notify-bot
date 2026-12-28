@@ -642,10 +642,10 @@ clock can resume pings or reminders later than the wall time suggests.
 See [reporter timing](../app/svitlobot/reporter.py).
 
 An HTTP `200` confirms delivery only with an empty body or a recognized success
-value, such as `OK` or JSON `{"success": true}`. If the service accepts a ping but
-returns a different format, the bot may warn privately about a failure. Check
-the success format on the test channel during acceptance. The bot keeps response
-bodies out of logs.
+value, such as `OK`, JSON `{"success": true}`, or the plain-text `Accepted request
+from …` reply observed on a live ping. If the service accepts a ping but returns
+a different format, the bot may warn privately about a failure. The bot keeps
+response bodies out of logs.
 
 Loss of internet access or stopping the bot can also interrupt pings. The
 service may interpret that silence as a power outage. Subscribers see the
