@@ -601,6 +601,7 @@ def test_optional_deye_monitor_receives_independent_settings(
         edit=app.bot.edit_message_text,
         recipient_ids=(123,),
         time_zone=config.time_zone,
+        on_grid=None,
     )
     assert app.bot_data["inverter_monitor"] is factory.return_value
     assert "schedule_monitor" not in app.bot_data
@@ -2262,3 +2263,381 @@ async def test_deye_charge_completion_through_application(
             )
         finally:
             await app.stop()
+
+
+def test_polling_interrupt_stops_grid_requests_before_telegram_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+    from functools import partial
+
+    import httpx
+    from telegram.ext import Updater
+
+    from app.core.config import DeyeConfig, SvitloBotConfig
+    from app.inverter.deye_client import DeyeClient
+    from app.inverter.deye_models import Reading, decode_reading
+    from app.svitlobot.client import SvitloBotClient
+    from app.svitlobot.reporter import GridReporter
+
+    elapsed = 0
+    origin = datetime(2026, 12, 27, 14, tzinfo=UTC)
+    sent: list[str] = []
+    cleanup_started = False
+
+    def clock() -> datetime:
+        return origin + timedelta(seconds=elapsed)
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt
+
+    async def read(_: DeyeClient) -> Reading:
+        asyncio.get_running_loop().call_soon(interrupt)
+        registers = dict.fromkeys((70, 71, 76, 79, 84, 169, 178, 183, 184, 190, 194), 0)
+        return decode_reading(registers, observed_at=clock())
+
+    async def request(
+        _: HTTPXRequest, url: str, method: str, **kwargs: Any
+    ) -> tuple[int, bytes]:
+        result: object = True
+        if url.endswith("/getMe"):
+            result = {"id": 999, "is_bot": True, "first_name": "Test"}
+        elif url.endswith("/getUpdates"):
+            await _REAL_SLEEP(0)
+            result = []
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    def send(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(200)
+
+    class ControlledReporter(GridReporter):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, clock=clock, monotonic=lambda: elapsed, **kwargs)
+
+    stop_updater = Updater.stop
+
+    async def drain(updater: Updater) -> None:
+        nonlocal elapsed, cleanup_started
+        cleanup_started = True
+        elapsed = 60
+        reporter = app.bot_data["svitlobot_reporter"]
+        reporter.observe(False, clock(), clock() + timedelta(seconds=35), 95, True)
+        await _REAL_SLEEP(0)
+        await stop_updater(updater)
+
+    monkeypatch.setattr(DeyeClient, "read", read)
+    monkeypatch.setattr(HTTPXRequest, "do_request", request)
+    monkeypatch.setattr(Updater, "stop", drain)
+    monkeypatch.setattr("app.bot.application.GridReporter", ControlledReporter)
+    monkeypatch.setattr(
+        "app.bot.application.SvitloBotClient",
+        partial(SvitloBotClient, transport=httpx.MockTransport(send)),
+    )
+    with asyncio.Runner():
+        app = build_application(
+            Config(
+                "123456:FICTIONAL_TOKEN",
+                (123,),
+                deye=DeyeConfig("inverter.example.invalid"),
+                svitlobot=SvitloBotConfig("fictional-key"),
+            )
+        )
+        app.run_polling(stop_signals=None, close_loop=False)
+
+    assert cleanup_started
+    assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_svitlobot_uses_confirmed_grid_and_does_not_block_deye_or_commands(
+    bot_app: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+    from functools import partial
+
+    import httpx
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.core.config import DeyeConfig, SvitloBotConfig
+    from app.inverter.deye_client import DeyeClient
+    from app.inverter.deye_models import Reading, decode_reading
+    from app.svitlobot.client import SvitloBotClient
+    from app.svitlobot.reporter import GridReporter
+
+    _, messages, _ = bot_app
+    elapsed = 5.0
+    wall_adjustment = 0
+    origin = datetime(2026, 12, 27, 14, tzinfo=UTC)
+    poll_done: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+    request_started: asyncio.Queue[tuple[float, str]] = asyncio.Queue()
+    first_response = asyncio.Event()
+    request_closed = asyncio.Event()
+
+    def clock() -> datetime:
+        return origin + timedelta(seconds=elapsed + wall_adjustment)
+
+    async def sleep(delay: float) -> None:
+        poll_done.put_nowait(delay)
+        await resume.acquire()
+
+    async def read() -> Reading:
+        nonlocal wall_adjustment
+        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+        registers[79] = {
+            95.0: 4400,
+            125.0: 4400,
+            215.0: 4400,
+            245.0: 4400,
+            335.0: 0,
+            365.0: 0,
+            395.0: 0,
+        }.get(elapsed, 5000)
+        registers[150] = 0 if elapsed >= 335 else 2396
+        registers[194] = int(elapsed < 95)
+        reading = decode_reading(registers, observed_at=clock())
+        if elapsed == 335:
+            wall_adjustment = -2
+        return reading
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        request_started.put_nowait((elapsed, request.url.path))
+        if elapsed == 65:
+            await first_response.wait()
+            return httpx.Response(200)
+        try:
+            await asyncio.Future()
+        finally:
+            request_closed.set()
+        raise AssertionError("The mock transport must be cancelled.")
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(
+                config, clock=clock, monotonic=lambda: elapsed, sleep=sleep, **kwargs
+            )
+
+    class _ControlledReporter(GridReporter):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(
+                *args,
+                clock=clock,
+                monotonic=lambda: elapsed,
+                **kwargs,
+            )
+
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    monkeypatch.setattr("app.bot.application.GridReporter", _ControlledReporter)
+    monkeypatch.setattr(
+        "app.bot.application.SvitloBotClient",
+        partial(SvitloBotClient, transport=httpx.MockTransport(transport)),
+    )
+    reader = AsyncMock(side_effect=read)
+    monkeypatch.setattr(DeyeClient, "read", reader)
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            deye=DeyeConfig("inverter.example.invalid"),
+            svitlobot=SvitloBotConfig("fictional-key"),
+        )
+    )
+    async with app:
+        await app.start()
+        try:
+            assert await asyncio.wait_for(poll_done.get(), 1) == 30
+            assert request_started.empty()
+            elapsed = 35
+            resume.release()
+            assert await asyncio.wait_for(poll_done.get(), 1) == 30
+            assert app.bot_data["svitlobot_reporter"].grid_state is True
+            assert request_started.empty()
+            assert messages == []
+            elapsed = 65
+            resume.release()
+            assert await asyncio.wait_for(poll_done.get(), 1) == 30
+            assert await asyncio.wait_for(request_started.get(), 1) == (
+                65,
+                "/channelPing",
+            )
+            await app.process_update(make_update(app, "/status"))
+            assert len(messages) == 1
+            first_response.set()
+
+            elapsed = 95
+            resume.release()
+            assert await asyncio.wait_for(poll_done.get(), 1) == 30
+            assert app.bot_data["svitlobot_reporter"].grid_state is None
+            assert request_started.empty()
+            elapsed = 125
+            resume.release()
+            assert await asyncio.wait_for(poll_done.get(), 1) == 30
+            assert app.bot_data["svitlobot_reporter"].grid_state is None
+            async with asyncio.timeout(1):
+                while len(messages) < 2:
+                    await _REAL_SLEEP(0.001)
+            relay_message = messages[-1]["text"]
+            assert _APARTMENT_DISCONNECTED_EVENT in relay_message
+            assert _FIRST_OBSERVED.format(first="27.12.2026 о 16:01") in relay_message
+            elapsed = 155
+            resume.release()
+            assert await asyncio.wait_for(poll_done.get(), 1) == 30
+            assert app.bot_data["svitlobot_reporter"].grid_state is None
+            elapsed = 185
+            resume.release()
+            assert await asyncio.wait_for(poll_done.get(), 1) == 30
+            assert await asyncio.wait_for(request_started.get(), 1) == (
+                185,
+                "/channelPing",
+            )
+            for elapsed in (215, 245):
+                resume.release()
+                assert await asyncio.wait_for(poll_done.get(), 1) == 30
+                assert app.bot_data["svitlobot_reporter"].grid_state is None
+            for elapsed in (275, 305):
+                resume.release()
+                assert await asyncio.wait_for(poll_done.get(), 1) == 30
+            assert app.bot_data["svitlobot_reporter"].grid_state is True
+            # The clock adjustment invalidates the first absence observation.
+            for elapsed, expected_state in (
+                (335.0, None),
+                (365.0, None),
+                (395.0, False),
+            ):
+                resume.release()
+                assert await asyncio.wait_for(poll_done.get(), 1) == 30
+                assert app.bot_data["svitlobot_reporter"].grid_state is expected_state
+            async with asyncio.timeout(1):
+                while len(messages) < 3:
+                    await _REAL_SLEEP(0.001)
+            assert _GRID_LOST in messages[-1]["text"]
+            assert request_started.empty()
+        finally:
+            await app.stop()
+
+    assert reader.await_count == 14
+    assert request_closed.is_set()
+    assert request_started.empty()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial_frequency", "recovery_at", "recovered_frequency", "expected_off_at"),
+    [
+        (5000, 450, 5000, None),
+        (5000, 390, 0, 420),
+        (5000, 570, 0, 540),
+        (5000, 540, 0, 570),
+        (0, 570, 0, None),
+    ],
+    ids=[
+        "brief-reboot",
+        "measured-outage",
+        "long-reboot",
+        "recheck-before-off",
+        "initial-absence",
+    ],
+)
+async def test_svitlobot_holds_status_during_a_deye_read_outage(
+    bot_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_frequency: int,
+    recovery_at: int,
+    recovered_frequency: int,
+    expected_off_at: int | None,
+) -> None:
+    from datetime import timedelta
+    from functools import partial
+
+    import httpx
+
+    from app.bot.deye_monitor import InverterMonitor
+    from app.core.config import DeyeConfig, SvitloBotConfig
+    from app.inverter.deye_client import DeyeClient, DeyeReadError
+    from app.inverter.deye_models import DeyeFailure, Reading, decode_reading
+    from app.svitlobot.client import SvitloBotClient
+    from app.svitlobot.reporter import GridReporter
+
+    _, messages, _ = bot_app
+    elapsed = 0
+    origin = datetime(2026, 12, 27, 3, tzinfo=UTC)
+    poll_done: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+    commands: list[tuple[int, str]] = []
+
+    def clock() -> datetime:
+        return origin + timedelta(seconds=elapsed)
+
+    async def sleep(delay: float) -> None:
+        poll_done.put_nowait(delay)
+        await resume.acquire()
+
+    async def read() -> Reading:
+        if 90 <= elapsed < recovery_at:
+            reason = DeyeFailure.RESPONSE if elapsed == 180 else DeyeFailure.CONNECTION
+            raise DeyeReadError("Fictional reboot.", reason=reason)
+        frequency = initial_frequency
+        if elapsed >= recovery_at:
+            frequency = recovered_frequency if elapsed < 660 else 5000
+        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+        registers.update({79: frequency, 150: 2300 if frequency else 52})
+        return decode_reading(registers, observed_at=clock())
+
+    async def transport(request: httpx.Request) -> httpx.Response:
+        commands.append((elapsed, request.url.path))
+        return httpx.Response(200)
+
+    class _ControlledMonitor(InverterMonitor):
+        def __init__(self, config: DeyeConfig, **kwargs: Any) -> None:
+            super().__init__(
+                config, clock=clock, monotonic=lambda: elapsed, sleep=sleep, **kwargs
+            )
+
+    class _ControlledReporter(GridReporter):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, clock=clock, monotonic=lambda: elapsed, **kwargs)
+
+    monkeypatch.setattr("app.bot.application.InverterMonitor", _ControlledMonitor)
+    monkeypatch.setattr("app.bot.application.GridReporter", _ControlledReporter)
+    monkeypatch.setattr(
+        "app.bot.application.SvitloBotClient",
+        partial(SvitloBotClient, transport=httpx.MockTransport(transport)),
+    )
+    monkeypatch.setattr(DeyeClient, "read", AsyncMock(side_effect=read))
+    app = build_application(
+        Config(
+            "123456:FICTIONAL_TOKEN",
+            (123,),
+            deye=DeyeConfig("inverter.example.invalid"),
+            svitlobot=SvitloBotConfig("fictional-key"),
+        )
+    )
+    async with app:
+        await app.start()
+        try:
+            for elapsed in range(0, 721, 30):
+                if elapsed:
+                    resume.release()
+                await asyncio.wait_for(poll_done.get(), 1)
+                await _REAL_SLEEP(0.002)
+        finally:
+            await app.stop()
+
+    if initial_frequency == 0:
+        expected = [(690, "/channelPing")]
+    elif expected_off_at is None:
+        expected = [(at, "/channelPing") for at in range(60, 721, 60)]
+    else:
+        expected = [
+            *((at, "/channelPing") for at in range(60, min(510, recovery_at), 60)),
+            (expected_off_at, "/channelPingOff"),
+            (690, "/channelPing"),
+        ]
+    assert commands == expected
+    assert any(
+        translate("inverter.notice.unavailable") in item["text"] for item in messages
+    )
+    assert any(
+        translate("inverter.notice.recovered") in item["text"] for item in messages
+    )

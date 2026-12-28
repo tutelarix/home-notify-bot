@@ -3,9 +3,10 @@ Run the private Telegram bot.
 """
 
 import logging
+import os
 
 from app.bot.application import run_bot
-from app.core.config import ConfigError, load_config
+from app.core.config import SVITLOBOT_KEY_ENV, ConfigError, load_config
 from app.utils.diagnostics import log_runtime_error
 from app.utils.logging import LOGGER_NAME, configure_logging
 
@@ -26,6 +27,8 @@ def main() -> int:
     except ConfigError as error:
         logger.error("Configuration error: %s", error)
         return 1
+    finally:
+        os.environ.pop(SVITLOBOT_KEY_ENV, None)
     try:
         run_bot(config)
     except Exception as error:  # noqa: BLE001 - prevent unsafe library exception output

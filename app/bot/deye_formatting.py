@@ -8,6 +8,7 @@ from decimal import Decimal
 from html import escape
 from zoneinfo import ZoneInfo
 
+from app.bot.formatting import format_observation_time
 from app.bot.icons import OUTAGE_PERIOD_ICON, SUPPLY_PERIOD_ICON
 from app.i18n.messages import translate
 from app.inverter.deye_charge import ChargeCompleteNotice
@@ -150,8 +151,9 @@ def _state_lines(
 def _transition_time(observed_at: datetime | None, time_zone: ZoneInfo) -> str:
     if observed_at is None:
         return translate("inverter.notice.time_unknown")
-    stamp = observed_at.astimezone(time_zone).strftime("%d.%m.%Y о %H:%M")
-    return translate("inverter.notice.observed").format(time=escape(stamp))
+    return format_observation_time(
+        observed_at, time_zone, key="inverter.notice.observed"
+    )
 
 
 def _previous_grid_period(period: GridPeriod, time_zone: ZoneInfo) -> str:

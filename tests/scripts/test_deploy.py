@@ -186,7 +186,12 @@ def settings_backend(
         winerror = 1168
 
     def _read_windows_credential(TargetName: str, Type: int) -> dict[str, str | bytes]:
-        for account in (_TOKEN_ACCOUNT, "hikvision-recorder", _TURN_ACCOUNT):
+        for account in (
+            _TOKEN_ACCOUNT,
+            "hikvision-recorder",
+            _TURN_ACCOUNT,
+            "svitlobot-channel-key",
+        ):
             token = backend.get_password(TargetName, account)
             if token is not None:
                 return {
@@ -2114,6 +2119,8 @@ def test_setup_saves_settings_and_token_outside_release(
         "hikvision_username": None,
         "hikvision_viewer_emails": [],
         "hikvision_turn_saved": False,
+        "svitlobot_enabled": False,
+        "svitlobot_key_saved": False,
     }
     assert _TOKEN not in content + caplog.text
     if os.name != "nt":
@@ -3338,3 +3345,253 @@ def test_deye_prompt_configures_only_the_bot_launch(
             1502,
             7,
         )
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_svitlobot_channel_key_settings_and_start(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    platform: str,
+) -> None:
+    from app.core.config import SVITLOBOT_KEY_ENV, DeyeConfig
+    from app.core.deployment_settings import load_svitlobot_key
+
+    monkeypatch.setattr(sys, "platform", platform)
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    initial = DeploymentSettings(
+        (123,),
+        deye=DeyeConfig("logger.example.invalid"),
+        deye_enabled=True,
+        telegram_token_saved=True,
+    )
+    save_settings(directory, initial)
+    save_token(directory, _TOKEN)
+    path = directory / "settings.json"
+    old = json.loads(path.read_text(encoding="utf-8"))
+    old.pop("svitlobot_enabled")
+    old.pop("svitlobot_key_saved")
+    path.write_text(json.dumps(old), encoding="utf-8")
+    key = "fictional-channel-key"
+    replaced = "fictional-replacement-key"
+    monkeypatch.setenv(SVITLOBOT_KEY_ENV, "inherited-must-not-be-used")
+    hidden = Mock(side_effect=[key, replaced, replaced])
+    monkeypatch.setattr(getpass, "getpass", hidden)
+
+    _enter(monkeypatch, "2", "16", "y", "0", "1")
+    assert module.main() == 0
+    assert load_svitlobot_key(directory) == key
+    assert SVITLOBOT_KEY_ENV not in launcher.call_args.kwargs["env"]
+    assert key not in path.read_text(encoding="utf-8")
+
+    _enter(monkeypatch, "2", "16", "n", "16", "y", "15", "y", "y", "0", "0")
+    assert module.main() == 0
+    assert load_settings(directory) == replace(
+        initial, svitlobot_enabled=True, svitlobot_key_saved=True
+    )
+    assert load_svitlobot_key(directory) == replaced
+
+    menu = _enter(monkeypatch)
+    hidden.reset_mock()
+    assert module.main(["--start"]) == 0
+    menu.assert_not_called()
+    hidden.assert_not_called()
+    child = launcher.call_args.kwargs["env"]
+    assert child[SVITLOBOT_KEY_ENV] == replaced
+    assert not (directory / "svitlobot").exists()
+    assert load_config(child).svitlobot is not None
+    assert replaced not in repr(load_config(child))
+    assert replaced not in repr(launcher.call_args.args)
+
+    _enter(monkeypatch, "2", "15", "n", "y", "0", "0")
+    assert module.main() == 0
+    assert load_settings(directory) == replace(initial, svitlobot_key_saved=True)
+    assert load_svitlobot_key(directory) == replaced
+    _enter(monkeypatch, "2", "15", "y", "y", "17", "n", "17", "y", "0", "0")
+    assert module.main() == 0
+    assert load_settings(directory) == initial
+    assert load_svitlobot_key(directory) is None
+    assert key not in caplog.text and replaced not in caplog.text
+
+
+def test_svitlobot_unavailable_key_keeps_autostart_and_reset_working(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.core.config import SVITLOBOT_KEY_ENV, DeyeConfig
+    from app.core.deployment_settings import (
+        CredentialStoreUnavailable,
+        load_svitlobot_key,
+        save_svitlobot_key,
+    )
+
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    initial = DeploymentSettings(
+        (123,),
+        deye=DeyeConfig("logger.example.invalid"),
+        deye_enabled=True,
+        telegram_token_saved=True,
+        svitlobot_enabled=True,
+        svitlobot_key_saved=True,
+    )
+    save_settings(directory, initial)
+    save_token(directory, _TOKEN)
+    save_svitlobot_key(directory, "fictional-channel-key")
+    monkeypatch.setattr(
+        module,
+        "load_svitlobot_key",
+        Mock(side_effect=CredentialStoreUnavailable("unavailable")),
+    )
+    menu = _enter(monkeypatch)
+    assert module.main(["--start"]) == 0
+    menu.assert_not_called()
+    assert "SvitloBot: Disabled. The credential store is unavailable." in caplog.text
+    assert SVITLOBOT_KEY_ENV not in launcher.call_args.kwargs["env"]
+    _enter(monkeypatch, "2", "9", "y", "0", "0")
+    assert module.main() == 0
+    assert load_settings(directory) is None
+    assert load_svitlobot_key(directory) is None
+
+
+def test_manual_start_may_request_access_to_svitlobot_key(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import SVITLOBOT_KEY_ENV, DeyeConfig
+    from app.core.deployment_settings import CredentialStoreUnavailable
+
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    save_settings(
+        directory,
+        DeploymentSettings(
+            (123,),
+            deye=DeyeConfig("logger.example.invalid"),
+            deye_enabled=True,
+            telegram_token_saved=True,
+            svitlobot_enabled=True,
+            svitlobot_key_saved=True,
+        ),
+    )
+    save_token(directory, _TOKEN)
+
+    def read_key(path: Path, *, allow_prompt: bool) -> str:
+        if not allow_prompt:
+            raise CredentialStoreUnavailable("The fictional key requires confirmation.")
+        return "fictional-channel-key"
+
+    load_key = Mock(side_effect=read_key)
+    monkeypatch.setattr(module, "load_svitlobot_key", load_key)
+
+    _enter(monkeypatch, "1")
+    assert module.main() == 0
+    load_key.assert_called_once_with(directory, allow_prompt=True)
+    assert (
+        launcher.call_args.kwargs["env"][SVITLOBOT_KEY_ENV] == "fictional-channel-key"
+    )
+
+    load_key.reset_mock()
+    menu = _enter(monkeypatch)
+    assert module.main(["--start"]) == 0
+    menu.assert_not_called()
+    load_key.assert_called_once_with(directory, allow_prompt=False)
+    assert SVITLOBOT_KEY_ENV not in launcher.call_args.kwargs["env"]
+
+
+def test_svitlobot_reset_cannot_reactivate_an_old_key(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.config import SVITLOBOT_KEY_ENV, DeyeConfig
+    from app.core.deployment_settings import (
+        CredentialStoreUnavailable,
+        load_svitlobot_key,
+    )
+
+    module, _, _, launcher, _ = deployment
+    directory, _, _ = settings_backend
+    initial = DeploymentSettings(
+        (123,),
+        deye=DeyeConfig("logger.example.invalid"),
+        deye_enabled=True,
+        telegram_token_saved=True,
+    )
+    save_settings(directory, initial)
+    old_key = "fictional-old-channel-key"
+    monkeypatch.setattr(getpass, "getpass", Mock(return_value=old_key))
+    _enter(monkeypatch, "2", "16", "y", "15", "y", "y", "0", "0")
+    assert module.main() == 0
+    monkeypatch.setattr(
+        module,
+        "delete_svitlobot_key",
+        Mock(side_effect=CredentialStoreUnavailable("unavailable")),
+    )
+
+    _enter(monkeypatch, "2", "9", "y", "0", "0")
+    assert module.main() == 0
+    assert load_settings(directory) is None
+    assert load_svitlobot_key(directory) == old_key
+
+    save_settings(directory, initial)
+    save_token(directory, _TOKEN)
+    _enter(monkeypatch, "2", "15", "y", "y", "0", "0")
+    assert module.main() == 0
+    _enter(monkeypatch)
+    assert module.main(["--start"]) == 0
+    assert SVITLOBOT_KEY_ENV not in launcher.call_args.kwargs["env"]
+
+    new_key = "fictional-new-channel-key"
+    monkeypatch.setattr(getpass, "getpass", Mock(return_value=new_key))
+    _enter(monkeypatch, "2", "16", "y", "0", "0")
+    assert module.main() == 0
+    _enter(monkeypatch)
+    assert module.main(["--start"]) == 0
+    assert launcher.call_args.kwargs["env"][SVITLOBOT_KEY_ENV] == new_key
+
+
+def test_svitlobot_forget_explains_a_credential_removal_failure(
+    deployment: _Deployment,
+    settings_backend: tuple[Path, Mock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.core.deployment_settings import (
+        CredentialStoreUnavailable,
+        load_svitlobot_key,
+        save_svitlobot_key,
+    )
+
+    module, _, _, _, _ = deployment
+    directory, _, _ = settings_backend
+    initial = DeploymentSettings(
+        (123,), svitlobot_enabled=True, svitlobot_key_saved=True
+    )
+    save_settings(directory, initial)
+    save_svitlobot_key(directory, "fictional-channel-key")
+    monkeypatch.setattr(
+        module,
+        "delete_svitlobot_key",
+        Mock(
+            side_effect=CredentialStoreUnavailable(
+                "The fictional store is unavailable."
+            )
+        ),
+    )
+    _enter(monkeypatch, "2", "17", "y", "0", "0")
+
+    assert module.main() == 0
+    assert load_settings(directory) == replace(
+        initial, svitlobot_enabled=False, svitlobot_key_saved=False
+    )
+    assert load_svitlobot_key(directory) == "fictional-channel-key"
+    assert "SvitloBot is disabled on the next Start." in caplog.text
+    assert "The channel key could not be removed." in caplog.text
+    assert "retry Forget channel key" in caplog.text
+    assert "fictional-channel-key" not in caplog.text

@@ -275,6 +275,52 @@ port and unit ID unless `DEYE_PORT` or `DEYE_UNIT_ID` is already set in the term
 Deye statistics start fresh with each process. See
 [Local Deye measurements](usage.md#local-deye-measurements) for details.
 
+### SvitloBot setup
+
+1. Enable Deye and verify a local reading with `/inverter`.
+2. Run `uv run --no-project scripts/deploy.py` and choose
+   **Settings → SvitloBot → Set or replace channel key**. Paste the channel key
+   at the hidden prompt and confirm. This saves it in a separate entry in the
+   platform credential store.
+3. Choose **Enable or disable SvitloBot** and enable transmission. Start the bot
+   or restart it if it was running. The manual **Start** can ask for access to
+   the saved key. `--start` uses the saved setting and skips SvitloBot if the
+   credential is missing or cannot be read without a prompt.
+
+Disabling SvitloBot keeps the channel key. **Forget channel key** disables
+transmission and removes the entry. **Reset settings** also removes the entry.
+If credential removal fails, follow the prompt to unlock the store and retry.
+After the settings have been reset, save the intended channel key in the new
+setup before enabling transmission.
+These changes apply on the next Start. To stop transmission immediately, press
+Ctrl+C in the running bot's window and wait for it to exit.
+Run one copy of the bot per channel key. When switching releases, wait for the
+old copy to exit before starting the new one. The sender waits at least one
+minute at each start while Deye confirms the grid state.
+The expanded channel status may mark this sender as anonymous and show its
+model and app label. See [SvitloBot FAQ 44](https://svitlobot.in.ua/faq#faq-44).
+If you save settings in a release older than SvitloBot support, use **Set or
+replace channel key** to save the key again after returning to a supported
+release. Then enable the integration.
+
+The application label comes from installed package metadata. Before creating a
+release, set `project.version` in `pyproject.toml` to the approved release version,
+refresh `uv.lock`, and check that the version in a built wheel matches the tag.
+
+#### Check Deye decisions without sending to the channel
+
+In a terminal with `DEYE_HOST` set to the local logger, run
+`uv run --locked python scripts/check_svitlobot.py`. Set `DEYE_PORT` and
+`DEYE_UNIT_ID` if the installation uses non-default values. Set `TIME_ZONE` to
+the same value as on the bot if it uses a custom time zone. The script reads
+GRID and logs the command it would send. It needs no channel key or Telegram
+credentials. Stop it with Ctrl+C.
+
+For a deployed acceptance check, use the single Windows instance configured
+for the channel. Verify the application label and ping time in the channel's
+expanded status. Compare a natural loss and return of GRID with the inverter
+display and check that the return is reported independently of the relay.
+
 ### Hikvision setup
 
 Enter the recorder's local IP address, hostname, or HTTP(S) origin, followed by

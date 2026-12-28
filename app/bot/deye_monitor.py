@@ -7,7 +7,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from zoneinfo import ZoneInfo
 
@@ -29,7 +29,10 @@ from app.inverter.deye_consumption import ConsumptionNotice, ConsumptionPlanner
 from app.inverter.deye_estimate import BatteryEstimatePlanner
 from app.inverter.deye_history import DailyHistory, DailyStatistics, GridPeriod
 from app.inverter.deye_models import DeyeFailure, InverterSnapshot, Reading
-from app.inverter.deye_planner import InverterNotice, InverterPlanner
+from app.inverter.deye_planner import (
+    InverterNotice,
+    InverterPlanner,
+)
 from app.utils.logging import LOGGER_NAME
 
 _POLL_SECONDS = 30
@@ -37,6 +40,7 @@ _RELAY_REFRESH_SECONDS = 60
 _RELAY_REFRESH_LIMIT_SECONDS = 90
 _READ_BUDGET_SECONDS = 5
 _FRESHNESS_SECONDS = _POLL_SECONDS + _READ_BUDGET_SECONDS
+_SVITLOBOT_GRACE_AFTER_UNAVAILABLE_SECONDS = 300
 _CLOCK_STEP_TOLERANCE_SECONDS = 5
 _SHUTDOWN_SECONDS = 5
 _RELAY_EDIT_POLICY = DeliveryPolicy(
@@ -84,6 +88,19 @@ class InverterMonitor:
         edit: Callable[..., Awaitable[object]] | None = None,
         recipient_ids: tuple[int, ...] = (),
         grid_presence: Callable[[Reading], bool | None] | None = None,
+        on_grid: Callable[
+            [
+                bool | None,
+                datetime,
+                datetime,
+                float,
+                bool,
+                bool,
+                bool,
+            ],
+            None,
+        ]
+        | None = None,
         clock: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -99,6 +116,9 @@ class InverterMonitor:
         :param recipient_ids: Authorized recipients of automatic notices.
         :param grid_presence: Optional verified physical-grid signal. Leave unset
             until a signal has been validated on the installed equipment.
+        :param on_grid: Observer for confirmed GRID frequency, sample time,
+            wall and monotonic expiry, a confirmed transition to absence, and
+            flags for disagreement and an estimated state during read failures.
         :param clock: Aware observation clock, defaulting to UTC.
         :param monotonic: Elapsed-time source for cadence and freshness.
         :param sleep: Cancellable scheduler wait.
@@ -121,6 +141,8 @@ class InverterMonitor:
         self._edit = edit
         self._recipient_ids = recipient_ids
         self._grid_presence = grid_presence
+        self._on_grid = on_grid
+        self._grid_grace_until: float | None = None
         self._planner = InverterPlanner(
             time_zone=time_zone, physical_grid_configured=grid_presence is not None
         )
@@ -187,6 +209,7 @@ class InverterMonitor:
         if self._task is None or self._task.done():
             self._snapshot = InverterSnapshot()
             self._last_success = None
+            self._grid_grace_until = None
             self._relay_notice = None
             self._planner = InverterPlanner(
                 time_zone=self._time_zone,
@@ -488,6 +511,106 @@ class InverterMonitor:
             self._charge.gap()
             self._battery_estimate.gap()
 
+    def _publish_grid(
+        self,
+        reading: Reading,
+        sample_at: float,
+        state_notices: tuple[InverterNotice, ...],
+    ) -> None:
+        self._grid_grace_until = None
+        can_report = self._grid_presence is None
+        present = self._planner.confirmed_grid_available if can_report else None
+        self._notify_grid(
+            present,
+            reading.observed_at,
+            reading.observed_at.astimezone(UTC) + timedelta(seconds=_FRESHNESS_SECONDS),
+            sample_at + _FRESHNESS_SECONDS,
+            present is False and any(notice.grid_changed for notice in state_notices),
+            can_report and self._planner.grid_disputed,
+        )
+
+    def _publish_grid_read_failure(
+        self,
+        error: Exception,
+        checked_at: datetime,
+        failed_at: float,
+        started: float,
+        previously_available: bool,
+    ) -> None:
+        if self._on_grid is None:
+            return
+        unavailable_at = self._planner.first_unavailable_deadline()
+        if (
+            unavailable_at is None
+            or self._grid_presence is not None
+            or not isinstance(error, (DeyeReadError, TimeoutError))
+        ):
+            self._grid_grace_until = None
+        elif (
+            self._grid_grace_until is None
+            and previously_available
+            and (reading := self._snapshot.reading) is not None
+            and self._last_success is not None
+            and started >= self._last_success
+        ):
+            # Check both clocks at the start of the failed poll so a full read
+            # timeout does not age out the previous sample before grace can start.
+            started_at = checked_at.astimezone(UTC) - timedelta(
+                seconds=failed_at - started
+            )
+            if _observation_is_fresh(
+                reading, now=started_at, elapsed_seconds=started - self._last_success
+            ):
+                self._grid_grace_until = (
+                    unavailable_at + _SVITLOBOT_GRACE_AFTER_UNAVAILABLE_SECONDS
+                )
+
+        if self._grid_grace_until is None:
+            self._notify_grid(None, checked_at, checked_at, failed_at)
+            return
+        present = failed_at < self._grid_grace_until
+        expires_elapsed = failed_at + _FRESHNESS_SECONDS
+        if present:
+            expires_elapsed = min(expires_elapsed, self._grid_grace_until)
+        expires_at = checked_at.astimezone(UTC) + timedelta(
+            seconds=expires_elapsed - failed_at
+        )
+        self._notify_grid(
+            present,
+            checked_at,
+            expires_at,
+            expires_elapsed,
+            not present,
+            estimated=True,
+        )
+
+    def _notify_grid(
+        self,
+        present: bool | None,
+        observed_at: datetime,
+        expires_at: datetime,
+        expires_elapsed: float,
+        outage: bool = False,
+        disputed: bool = False,
+        estimated: bool = False,
+    ) -> None:
+        if self._on_grid is None:
+            return
+        try:
+            self._on_grid(
+                present,
+                observed_at,
+                expires_at,
+                expires_elapsed,
+                outage,
+                disputed,
+                estimated,
+            )
+        except Exception:  # noqa: BLE001 - an optional grid consumer must not stop Deye
+            logging.getLogger(LOGGER_NAME).error(
+                "SvitloBot could not receive a Deye observation."
+            )
+
     async def _poll(self, started: float) -> tuple[_Notice, ...]:
         started_at = self._clock().astimezone(UTC)
         final_sample = self._daily.begin_check(started_at)
@@ -498,21 +621,22 @@ class InverterMonitor:
         if not self._daily.record(reading, started_at=started_at, final=final_sample):
             raise DeyeReadError("Deye read crossed the daily counter boundary.")
         self._break_discontinuous_coverage(reading, started_at, sample_at)
+        fresh = _observation_is_fresh(
+            reading, now=checked_at, elapsed_seconds=reading.post_observation_seconds
+        )
         # A pending read can finish after the unavailability deadline.
         unavailable = self._planner.due_unavailable(sample_at, at=reading.observed_at)
         state_notices = self._planner.reading(
             reading.observed_at,
-            grid_present=grid_present,
+            grid_present=grid_present if fresh else None,
             relay_connected=reading.grid_relay_connected,
-            frequency_visible=reading.grid_frequency_visible,
+            frequency_visible=reading.grid_frequency_visible if fresh else None,
             active_fault_codes=reading.active_fault_codes,
         )
         consumption_notices = self._consumption.observe(reading, elapsed=sample_at)
         charge_notice = None
         battery_estimate = None
-        if _observation_is_fresh(
-            reading, now=checked_at, elapsed_seconds=reading.post_observation_seconds
-        ):
+        if fresh:
             charge_notice = self._charge.observe(reading, elapsed=sample_at)
             battery_estimate = self._battery_estimate.observe(
                 reading, allow_charge=self._charge.allows_charge_estimate(reading)
@@ -539,6 +663,7 @@ class InverterMonitor:
             physical_grid_configured=self._grid_presence is not None,
             battery_estimate=battery_estimate,
         )
+        self._publish_grid(reading, sample_at, state_notices)
         notices: tuple[_Notice, ...] = (
             *unavailable,
             *state_notices,
@@ -623,9 +748,11 @@ class InverterMonitor:
                         self._charge.gap()
                         self._battery_estimate.gap()
                         checked_at = self._clock()
-                        notices = self._planner.failure(
-                            checked_at, elapsed=self._monotonic()
+                        failed_at = self._monotonic()
+                        previously_available = (
+                            self._planner.confirmed_grid_available is True
                         )
+                        notices = self._planner.failure(checked_at, elapsed=failed_at)
                         failure = None
                         if isinstance(error, DeyeReadError):
                             failure = error.reason
@@ -639,6 +766,9 @@ class InverterMonitor:
                             grid_present=None,
                             failure=failure,
                             battery_estimate=None,
+                        )
+                        self._publish_grid_read_failure(
+                            error, checked_at, failed_at, started, previously_available
                         )
                         logger.warning(
                             "Deye acquisition failed; current measurements are unavailable."

@@ -16,6 +16,7 @@ _YASNO_SOURCE_TIME_ZONE = "Europe/Kyiv"
 _DEFAULT_TIME_ZONE = _YASNO_SOURCE_TIME_ZONE
 HIKVISION_RECORDING_LINKS_FILENAME = "hikvision-recording-links.sqlite"
 HIKVISION_RECORDING_SIDECAR_SUFFIXES = ("-journal", "-shm", "-wal")
+SVITLOBOT_KEY_ENV = "SVITLOBOT_CHANNEL_KEY"
 _TURN_CREDENTIAL = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -263,15 +264,46 @@ class HikvisionConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class SvitloBotConfig:
+    """
+    Hold the optional channel credential.
+    """
+
+    channel_key: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        """
+        Validate the configuration without querying the service.
+
+        :raises ConfigError: If the channel key is invalid.
+        """
+        validate_svitlobot_key(self.channel_key)
+
+
+def validate_svitlobot_key(key: str) -> None:
+    """
+    Check basic channel key syntax without exposing or testing the key.
+
+    :param key: The value entered in the hidden prompt or read from storage.
+    :raises ConfigError: If the key is empty or contains non-printable characters.
+    """
+    if not key.strip() or not key.isprintable():
+        raise ConfigError(
+            "Enter a non-empty SvitloBot channel key without control characters."
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class Config:
     telegram_bot_token: str = field(repr=False)
-    allowed_telegram_user_ids: tuple[int, ...]
+    allowed_telegram_user_ids: tuple[int, ...] = field(repr=False)
     yasno_street: str = field(default="", repr=False)
     yasno_house: str = field(default="", repr=False)
     notification_history_path: Path | None = field(default=None, repr=False)
     deye: DeyeConfig | None = field(default=None, repr=False)
     time_zone: ZoneInfo = field(default_factory=_default_time_zone, repr=False)
     hikvision: HikvisionConfig | None = field(default=None, repr=False)
+    svitlobot: SvitloBotConfig | None = field(default=None, repr=False)
 
     @property
     def yasno(self) -> YasnoConfig | None:
@@ -341,6 +373,20 @@ def parse_hikvision_viewers(raw_emails: str) -> tuple[str, ...]:
     return emails
 
 
+def parse_time_zone(value: str | None) -> ZoneInfo:
+    """
+    Resolve the configured IANA time zone or use the application default.
+
+    :param value: Value of TIME_ZONE, or None when it is unset.
+    :return: The application's time zone.
+    :raises ConfigError: If the supplied value is invalid.
+    """
+    try:
+        return _default_time_zone() if value is None else ZoneInfo(value.strip())
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ConfigError("TIME_ZONE: a valid IANA time zone is required.") from None
+
+
 def load_config(environ: Mapping[str, str] | None = None) -> Config:
     """
     Load and validate application configuration.
@@ -354,19 +400,24 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
     if not token.strip():
         raise ConfigError("TELEGRAM_BOT_TOKEN: a non-empty value is required.")
     ids = parse_telegram_user_ids(env.get("ALLOWED_TELEGRAM_USER_IDS", ""))
-    try:
-        time_zone = ZoneInfo(env.get("TIME_ZONE", _DEFAULT_TIME_ZONE).strip())
-    except (ZoneInfoNotFoundError, ValueError):
-        raise ConfigError("TIME_ZONE: a valid IANA time zone is required.") from None
+    time_zone = parse_time_zone(env.get("TIME_ZONE"))
     deye = _load_deye(env)
     hikvision = _load_hikvision(env)
+    svitlobot = _load_svitlobot(env) if deye is not None else None
     street = env.get("YASNO_STREET", "").strip()
     house = env.get("YASNO_HOUSE", "").strip()
     if not any(
         env.get(key, "").strip()
         for key in ("YASNO_STREET", "YASNO_HOUSE", "NOTIFICATION_HISTORY_PATH")
     ):
-        return Config(token, ids, deye=deye, time_zone=time_zone, hikvision=hikvision)
+        return Config(
+            token,
+            ids,
+            deye=deye,
+            time_zone=time_zone,
+            hikvision=hikvision,
+            svitlobot=svitlobot,
+        )
     if not street or not house:
         raise ConfigError("YASNO_STREET and YASNO_HOUSE are required.")
     history = Path(env.get("NOTIFICATION_HISTORY_PATH", ""))
@@ -383,7 +434,21 @@ def load_config(environ: Mapping[str, str] | None = None) -> Config:
         deye=deye,
         time_zone=time_zone,
         hikvision=hikvision,
+        svitlobot=svitlobot,
     )
+
+
+def _load_svitlobot(env: Mapping[str, str]) -> SvitloBotConfig | None:
+    key = env.get(SVITLOBOT_KEY_ENV)
+    if key is None:
+        return None
+    try:
+        return SvitloBotConfig(key)
+    except ConfigError:
+        logging.getLogger("home_notify_bot").warning(
+            "SvitloBot: Disabled. Its channel key is invalid."
+        )
+        return None
 
 
 def _load_deye(env: Mapping[str, str]) -> DeyeConfig | None:

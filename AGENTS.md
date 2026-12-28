@@ -53,6 +53,14 @@ for BotFather and recipient setup. Normal shutdown returns exit code 0.
 
 ## Implementation and review
 
+- Before implementation, trace the current behavior and agree on what to reuse.
+  Identify the source, interpretation, and confirmation rule for each relevant
+  state. Use the same rule when another integration reports the same state.
+  Agree on any intentional difference and its user-visible effect in the plan.
+- Keep runtime state in memory by default. Before adding persistence, agree on
+  the requirement that spans runs, the minimum data needed, and the behavior on
+  startup, restart, and shutdown. Include a representative acceptance scenario
+  for each decision.
 - If a technical or platform limitation requires a change to the requested
   behavior or a user-visible trade-off, explain the limitation. Present the
   feasible options, describe what the user would experience with each one,

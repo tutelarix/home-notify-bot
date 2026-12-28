@@ -4,8 +4,10 @@ Construct and run the private Telegram application.
 
 import logging
 import time
+from collections.abc import Callable, Coroutine
 from contextlib import ExitStack, suppress
 from functools import partial
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     TypeHandler,
+    Updater,
 )
 
 from app.bot.access import is_allowed
@@ -32,6 +35,7 @@ from app.bot.handlers import (
 from app.bot.hikvision_monitor import HikvisionMonitor
 from app.bot.hikvision_recording import HikvisionRecordings
 from app.bot.hikvision_viewer import HikvisionViewer
+from app.bot.svitlobot_notices import SvitloBotNotices
 from app.bot.yasno_handlers import ScheduleHandlers
 from app.bot.yasno_monitor import Monitor
 from app.core.config import Config, recording_links_conflict, yasno_source_zone
@@ -39,14 +43,44 @@ from app.hikvision.hikvision_archive import ffmpeg_process_slots
 from app.hikvision.hikvision_turn import CloudflareTurn
 from app.hikvision.hikvision_webrtc import HikvisionWebRTC
 from app.i18n.messages import translate
+from app.svitlobot.client import SvitloBotClient
+from app.svitlobot.reporter import GridReporter
 from app.utils.logging import LOGGER_NAME
 from app.utils.runtime_temp import release_temp_directory
 
 _ACCESS_ALERT_COOLDOWN_SECONDS = 300
 _YASNO_RESPONSE_TIMEOUT_SECONDS = 10
+_SVITLOBOT_APP_MAX_LENGTH = 32
+
+
+class _SvitloBotUpdater(Updater):
+    def __init__(self, updater: Updater, stop_reporter: Callable[[], None]) -> None:
+        super().__init__(updater.bot, updater.update_queue)
+        self._stop_reporter = stop_reporter
+
+    def stop(self) -> Coroutine[Any, Any, None]:
+        """
+        Stop new GRID requests before the event loop resumes to drain polling.
+
+        :return: The normal Telegram polling shutdown coroutine.
+        """
+        self._stop_reporter()
+        return super().stop()
 
 
 class _Application(Application[Any, Any, Any, Any, Any, Any]):
+    def __init__(
+        self, *, updater: Updater | None, svitlobot_enabled: bool, **kwargs: Any
+    ) -> None:
+        if svitlobot_enabled and updater is not None:
+            updater = _SvitloBotUpdater(updater, self._request_reporter_stop)
+        super().__init__(updater=updater, **kwargs)
+
+    def _request_reporter_stop(self) -> None:
+        reporter = self.bot_data.get("svitlobot_reporter")
+        if isinstance(reporter, GridReporter):
+            reporter.request_stop()
+
     async def start(self) -> None:
         """
         Start processing updates and report successful startup.
@@ -54,6 +88,12 @@ class _Application(Application[Any, Any, Any, Any, Any, Any]):
         :raises RuntimeError: If the application cannot be started.
         """
         await super().start()
+        svitlo_notices = self.bot_data.get("svitlobot_notices")
+        if isinstance(svitlo_notices, SvitloBotNotices):
+            svitlo_notices.start()
+        reporter = self.bot_data.get("svitlobot_reporter")
+        if isinstance(reporter, GridReporter):
+            reporter.start()
         monitor = self.bot_data.get("schedule_monitor")
         if isinstance(monitor, Monitor):
             monitor.start()
@@ -76,6 +116,12 @@ class _Application(Application[Any, Any, Any, Any, Any, Any]):
 
         :raises RuntimeError: If the application is not running.
         """
+        reporter = self.bot_data.get("svitlobot_reporter")
+        if isinstance(reporter, GridReporter):
+            await reporter.stop()
+        svitlo_notices = self.bot_data.get("svitlobot_notices")
+        if isinstance(svitlo_notices, SvitloBotNotices):
+            await svitlo_notices.stop()
         viewer = self.bot_data.get("hikvision_viewer")
         if isinstance(viewer, HikvisionViewer):
             await viewer.stop()
@@ -109,7 +155,9 @@ def build_application(
     """
     application = (
         Application.builder()
-        .application_class(_Application)
+        .application_class(
+            _Application, {"svitlobot_enabled": config.svitlobot is not None}
+        )
         .token(config.telegram_bot_token)
         .build()
     )
@@ -129,12 +177,14 @@ def build_application(
             time_zone=time_zone,
         )
     if config.deye is not None:
+        reporter = _configure_svitlobot(application, config)
         application.bot_data["inverter_monitor"] = InverterMonitor(
             config.deye,
             send=application.bot.send_message,
             edit=application.bot.edit_message_text,
             recipient_ids=config.allowed_telegram_user_ids,
             time_zone=time_zone,
+            on_grid=reporter.observe if reporter is not None else None,
         )
     if config.hikvision is not None:
         ffmpeg_slots = ffmpeg_process_slots()
@@ -245,6 +295,37 @@ def build_application(
     )
     application.add_error_handler(_error)
     return application
+
+
+def _configure_svitlobot(
+    application: Application[Any, Any, Any, Any, Any, Any], config: Config
+) -> GridReporter | None:
+    if config.svitlobot is None:
+        return None
+    try:
+        label = f"Home Notify Bot {version('home-notify-bot')}"
+    except PackageNotFoundError:
+        label = ""
+    if not label or len(label) > _SVITLOBOT_APP_MAX_LENGTH:
+        logging.getLogger(LOGGER_NAME).warning(
+            "SvitloBot is disabled: application version is unavailable or unsupported."
+        )
+        return None
+    client = SvitloBotClient(config.svitlobot.channel_key, label)
+    notices = SvitloBotNotices(
+        config.allowed_telegram_user_ids,
+        application.bot.send_message,
+        time_zone=config.time_zone,
+        grid_available=lambda: reporter.confirmed_presence,
+    )
+    reporter = GridReporter(
+        client.send,
+        on_result=notices.observe_result,
+        on_grid=notices.observe_grid,
+    )
+    application.bot_data["svitlobot_notices"] = notices
+    application.bot_data["svitlobot_reporter"] = reporter
+    return reporter
 
 
 def run_bot(config: Config) -> None:

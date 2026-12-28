@@ -23,6 +23,7 @@ from app.core.config import (
     YasnoConfig,
     parse_hikvision_viewers,
     parse_telegram_user_ids,
+    validate_svitlobot_key,
 )
 from app.core.windows_credentials import WindowsCredentials
 
@@ -30,6 +31,7 @@ _APPLICATION_ID = "home-notify-bot"
 _TOKEN_ACCOUNT = "telegram-bot-token"
 _HIKVISION_ACCOUNT = "hikvision-recorder"
 _HIKVISION_TURN_ACCOUNT = "hikvision-cloudflare-turn"
+_SVITLOBOT_ACCOUNT = "svitlobot-channel-key"
 _SETTINGS_FILENAME = "settings.json"
 _SETTINGS_LOCK_FILENAME = "settings.lock"
 _SCHEMA_VERSION = 1
@@ -57,6 +59,8 @@ class DeploymentSettings:
     hikvision_enabled: bool = False
     hikvision_viewer_emails: tuple[str, ...] = field(default=(), repr=False)
     hikvision_turn_saved: bool = False
+    svitlobot_enabled: bool = False
+    svitlobot_key_saved: bool = False
 
 
 class CredentialStoreUnavailable(RuntimeError):
@@ -236,6 +240,8 @@ def _decode_settings(data: object) -> DeploymentSettings:
             data.get("hikvision_viewer_emails", [])
         ),
         hikvision_turn_saved=data.get("hikvision_turn_saved") is True,
+        svitlobot_enabled=data.get("svitlobot_enabled") is True,
+        svitlobot_key_saved=data.get("svitlobot_key_saved") is True,
     )
 
 
@@ -300,6 +306,8 @@ def save_settings(directory: Path, configuration: DeploymentSettings) -> None:
         "hikvision_username": hikvision.username if hikvision is not None else None,
         "hikvision_viewer_emails": configuration.hikvision_viewer_emails,
         "hikvision_turn_saved": configuration.hikvision_turn_saved,
+        "svitlobot_enabled": configuration.svitlobot_enabled,
+        "svitlobot_key_saved": configuration.svitlobot_key_saved,
     }
     directory.mkdir(mode=_PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True)
     temporary = None
@@ -552,3 +560,39 @@ def delete_hikvision_turn(directory: Path) -> bool:
     :raises CredentialStoreUnavailable: If the protected store cannot remove the pair.
     """
     return _delete_secret(directory, _HIKVISION_TURN_ACCOUNT)
+
+
+def load_svitlobot_key(directory: Path, *, allow_prompt: bool = False) -> str | None:
+    """
+    Read the channel key from the protected credential store.
+
+    :param directory: Stable per-user data directory.
+    :param allow_prompt: Whether an interactive launch may request access.
+    :return: The channel key or None if no entry is saved.
+    :raises CredentialStoreUnavailable: If protected storage cannot be read.
+    """
+    return _load_secret(directory, _SVITLOBOT_ACCOUNT, allow_prompt=allow_prompt)
+
+
+def save_svitlobot_key(directory: Path, key: str) -> None:
+    """
+    Store or replace the channel key separately from other credentials.
+
+    :param directory: Stable per-user data directory.
+    :param key: The channel key from the hidden prompt.
+    :raises ConfigError: If the key is empty or has control characters.
+    :raises CredentialStoreUnavailable: If protected storage cannot be written.
+    """
+    validate_svitlobot_key(key)
+    _save_secret(directory, _SVITLOBOT_ACCOUNT, key)
+
+
+def delete_svitlobot_key(directory: Path) -> bool:
+    """
+    Forget the channel key.
+
+    :param directory: Stable per-user data directory.
+    :return: Whether the entry existed and was removed.
+    :raises CredentialStoreUnavailable: If the saved entry cannot be removed.
+    """
+    return _delete_secret(directory, _SVITLOBOT_ACCOUNT)

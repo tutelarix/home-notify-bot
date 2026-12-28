@@ -560,6 +560,114 @@ history, so yesterday becomes unavailable. A read crossing midnight is discarded
 - During a natural outage and recovery, compare the frequency and relay notices
   with the inverter screen.
 
+## SvitloBot channel reporting
+
+The [optional integration](deployment.md#svitlobot-setup) reports the external
+grid as observed at the Deye GRID input. It uses the same 30-second observations
+as the private bot. Two consecutive observations confirm initial presence or
+a change. The first ping requires confirmed presence and at least 60 seconds
+since the sender started. Grid confirmation runs during that minute. Subsequent
+pings repeat at 60-second intervals while the evidence stays fresh.
+Grid availability uses the same GRID frequency as Deye notifications. On the
+supported 50 Hz grid, 0 Hz means absent and 45–55 Hz means present. Other
+frequencies or a missing reading leave the signal unknown. Displayed voltage
+and relay position do not affect this decision.
+
+Deye's confirmed transition from presence to absence allows one outage signal,
+including when two fresh readings after a gap confirm the change and the exact
+time of the transition is unknown.
+
+If an interrupted or rejected Deye read follows fresh confirmation of GRID
+presence, SvitloBot keeps sending presence pings for five minutes past the
+two-minute Deye unavailability threshold. The timer starts with the first
+failed read and runs independently of Telegram delivery. If reads still fail
+at the end of the interval, SvitloBot stops presence pings and attempts one
+outage signal under its normal rate limit. A successful read ends the grace period.
+Two fresh readings then confirm the actual status. An outage signal already
+attempted during the interruption is not repeated for the same absence.
+
+Reported absence and unknown frequencies do not start the grace period.
+Outside the grace period, unknown measurements pause transmissions and clear
+pending commands. An estimated state affects channel reporting only. Deye
+notices and private SvitloBot failure warnings continue to use measured data.
+
+Presence and outage commands share the same 60-second minimum between attempts.
+The startup wait preserves this minimum across sequential runs. If an outage
+signal is waiting and GRID returns, the
+wait is cancelled. One valid observation that disagrees with confirmed absence
+pauses sending until the next observation resolves the disagreement. The channel
+stays quiet at startup when GRID is absent and during shutdown.
+After an observation gap, the bot resumes with fresh GRID confirmation.
+Missed pings are skipped.
+
+After a `400` or `403`, presence attempts continue every five minutes while GRID
+remains present. A `429` preserves the current retry interval and can extend
+the shared wait using `Retry-After`. Other
+failures can be retried on the next eligible presence cycle. HTTP `202` means
+the request was queued, regardless of the body format. It preserves the current
+retry interval and does not confirm success.
+Outage signals are never retried. Request timing and outcomes are kept in memory.
+
+Five minutes of unsuccessful transmission with confirmed GRID triggers a
+private warning, followed by hourly reminders while the failure continues.
+A confirmed success sends one recovery to each recipient whose warning
+Telegram confirmed.
+No reminders go out during expected silence without fresh GRID presence.
+The hourly schedule resumes after GRID confirmation. Reminders that fell
+during the gap are skipped.
+If Telegram may already have accepted a notice, the bot skips retries for
+that notice to avoid duplicates.
+
+### Known SvitloBot limitations
+
+Settings changes apply on the next Start. Stop the running bot with Ctrl+C to
+stop transmission immediately. See [SvitloBot setup](deployment.md#svitlobot-setup).
+
+Each start waits at least one minute. A longer pause from a previous run,
+such as a `Retry-After` delay or a five-minute refusal interval, ends with that
+run. The new sender honors the next response it receives. This avoids saving
+request state. Run one copy of the bot per channel key so the limit applies
+across the installation. See [reporter timing](../app/svitlobot/reporter.py).
+
+Private warning delivery is tracked for the current run. If the bot restarts
+after a warning, it does not send a recovery for that earlier warning.
+GRID reporting resumes normally. Keeping this tracking in memory avoids a
+separate persistent delivery record for each recipient.
+See [private SvitloBot notices](../app/bot/svitlobot_notices.py).
+
+SvitloBot reporting is intended for a computer that stays awake. The sender
+uses the same observation freshness rules as Deye and the monotonic clock for
+request spacing. After system sleep, a platform that pauses its monotonic
+clock can resume pings or reminders later than the wall time suggests.
+See [reporter timing](../app/svitlobot/reporter.py).
+
+An HTTP `200` confirms delivery only with an empty body or a recognized success
+value, such as `OK` or JSON `{"success": true}`. If the service accepts a ping but
+returns a different format, the bot may warn privately about a failure. Check
+the success format on the test channel during acceptance. The bot keeps response
+bodies out of logs.
+
+Loss of internet access or stopping the bot can also interrupt pings. The
+service may interpret that silence as a power outage. Subscribers see the
+notification produced by SvitloBot based on the channel and its signal rules.
+The bot reports only the GRID input of the configured inverter.
+
+If the inverter remains unreachable beyond the grace period, the channel can
+show an outage while power is still available. The grace period covers short
+inverter restarts. A longer interruption is reported as absence until live
+measurements confirm presence again. See [Deye monitoring](../app/bot/deye_monitor.py).
+
+#### Backward system clock adjustment
+
+During an active Deye grace period, the system clock can be set back between
+the timestamping of a reading and its freshness check. The reading then appears
+to be from the future and is excluded from GRID confirmation. The grace period
+can end early, interrupting presence pings. If further reads fail, the channel
+may show an outage while power is still available. Pings resume after two fresh
+readings confirm presence. This limitation is accepted because it requires a
+clock adjustment during that specific part of a read. It was reproduced with a
+controlled clock. See [Deye GRID publishing](../app/bot/deye_monitor.py#L514).
+
 ## Hikvision recorder alerts
 
 For zone intrusion and line crossing events from the local Hikvision recorder,

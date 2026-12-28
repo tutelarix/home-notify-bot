@@ -33,6 +33,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.core.config import (
+    SVITLOBOT_KEY_ENV,
     CloudflareTurnConfig,
     ConfigError,
     DeyeConfig,
@@ -43,6 +44,7 @@ from app.core.config import (
     parse_telegram_user_ids,
     recording_links_conflict,
     sqlite_file_uri,
+    validate_svitlobot_key,
 )
 from app.core.deployment_settings import (
     CredentialStoreUnavailable,
@@ -50,14 +52,17 @@ from app.core.deployment_settings import (
     delete_hikvision_password,
     delete_hikvision_turn,
     delete_settings,
+    delete_svitlobot_key,
     delete_token,
     load_hikvision_password,
     load_hikvision_turn,
     load_settings,
+    load_svitlobot_key,
     load_token,
     save_hikvision_password,
     save_hikvision_turn,
     save_settings,
+    save_svitlobot_key,
     save_token,
     settings_lock,
     settings_lock_path,
@@ -112,6 +117,9 @@ class _SettingsAction(Enum):
     FORGET_HIKVISION_PASSWORD = "12"
     EDIT_HIKVISION_CONNECTION = "13"
     HIKVISION_REMOTE_VIEWING = "14"
+    TOGGLE_SVITLOBOT = "15"
+    SET_SVITLOBOT_KEY = "16"
+    FORGET_SVITLOBOT_KEY = "17"
 
 
 class _RemoteViewingAction(Enum):
@@ -148,6 +156,10 @@ _SETTINGS_MENU = (
     "Deye\n"
     f"{_SettingsAction.TOGGLE_DEYE.value}) Enable or disable Deye\n"
     f"{_SettingsAction.EDIT_DEYE_ADDRESS.value}) Edit Deye logger address\n\n"
+    "SvitloBot\n"
+    f"{_SettingsAction.TOGGLE_SVITLOBOT.value}) Enable or disable SvitloBot\n"
+    f"{_SettingsAction.SET_SVITLOBOT_KEY.value}) Set or replace channel key\n"
+    f"{_SettingsAction.FORGET_SVITLOBOT_KEY.value}) Forget channel key\n\n"
     "Hikvision\n"
     f"{_SettingsAction.TOGGLE_HIKVISION.value}) Enable or disable Hikvision\n"
     f"{_SettingsAction.REPLACE_HIKVISION_PASSWORD.value}) Replace Hikvision password\n"
@@ -174,6 +186,7 @@ _ENVIRONMENT_KEYS_TO_CLEAR = (
     "UV_ENV_FILE",
     "UV_PROJECT",
     "UV_WORKING_DIR",
+    SVITLOBOT_KEY_ENV,
     *_HIKVISION_ENVIRONMENT_KEYS,
 )
 
@@ -739,6 +752,12 @@ def _launch(
         runtime_environment,
         allow_credential_prompt=allow_credential_prompt,
     )
+    _configure_svitlobot_environment(
+        deployment.data_directory,
+        settings,
+        runtime_environment,
+        allow_credential_prompt=allow_credential_prompt,
+    )
     _LOGGER.info(
         "Telegram token: %s.", "configured" if token_saved else "this launch only"
     )
@@ -762,6 +781,41 @@ def _launch(
         cwd=deployment.directory,
         env=runtime_environment,
     )
+
+
+def _configure_svitlobot_environment(
+    directory: Path,
+    settings: DeploymentSettings,
+    environment: dict[str, str],
+    *,
+    allow_credential_prompt: bool,
+) -> None:
+    if not settings.svitlobot_enabled:
+        _LOGGER.info("SvitloBot: Disabled.")
+        return
+    if not settings.deye_enabled or settings.deye is None:
+        _LOGGER.warning("SvitloBot: Disabled. Enable Deye to report GRID state.")
+        return
+    if not settings.svitlobot_key_saved:
+        _LOGGER.warning("SvitloBot: Disabled. Set the channel key in Settings.")
+        return
+    try:
+        key = load_svitlobot_key(directory, allow_prompt=allow_credential_prompt)
+        if key is not None:
+            validate_svitlobot_key(key)
+    except CredentialStoreUnavailable:
+        _LOGGER.warning("SvitloBot: Disabled. The credential store is unavailable.")
+        return
+    except ConfigError:
+        _LOGGER.warning(
+            "SvitloBot: Disabled. Replace the invalid channel key in Settings."
+        )
+        return
+    if key is None:
+        _LOGGER.warning("SvitloBot: Disabled. Set the channel key in Settings.")
+        return
+    environment[SVITLOBOT_KEY_ENV] = key
+    _LOGGER.info("SvitloBot: Enabled.")
 
 
 def _configure_hikvision_environment(
@@ -949,6 +1003,13 @@ def _reset_settings(data_directory: Path) -> None:
         else:
             if unreadable or current != settings:
                 raise _DeploymentError(_SETTINGS_CHANGED)
+        try:
+            delete_svitlobot_key(data_directory)
+        except CredentialStoreUnavailable:
+            _LOGGER.error(
+                "The SvitloBot channel key could not be removed. "
+                "Unlock the credential store and retry Reset settings."
+            )
         try:
             delete_hikvision_turn(data_directory)
         except CredentialStoreUnavailable:
@@ -1190,6 +1251,69 @@ def _manage_remote_viewing(directory: Path, settings: DeploymentSettings) -> Non
         _LOGGER.info("Settings saved. The viewer list applies on the next Start.")
 
 
+def _edit_svitlobot(
+    directory: Path, settings: DeploymentSettings, action: _SettingsAction
+) -> None:
+    if action is _SettingsAction.TOGGLE_SVITLOBOT:
+        default = settings.svitlobot_enabled
+        prompt = "Enable SvitloBot? [Y/n]: " if default else "Enable SvitloBot? [y/N]: "
+        enabled = _choose_enabled(prompt, default=default)
+        if enabled != default and _choose_enabled(_SAVE_CHANGE_PROMPT, default=True):
+            with _unchanged_settings(directory, settings):
+                save_settings(directory, replace(settings, svitlobot_enabled=enabled))
+            _LOGGER.info("Settings saved. The change applies on the next Start.")
+        else:
+            _LOGGER.info("Settings unchanged.")
+        return
+    if action is _SettingsAction.SET_SVITLOBOT_KEY:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                key = getpass.getpass(
+                    "SvitloBot channel key (hidden, Enter to cancel): "
+                )
+            except getpass.GetPassWarning:
+                raise _DeploymentError(
+                    "Hidden channel key entry needs an interactive terminal."
+                ) from None
+        if not key or not _choose_enabled(
+            "Save this SvitloBot channel key? [y/N]: ", default=False
+        ):
+            _LOGGER.info("Channel key entry cancelled.")
+            return
+        with _unchanged_settings(directory, settings):
+            save_svitlobot_key(directory, key.strip())
+            if not settings.svitlobot_key_saved:
+                save_settings(directory, replace(settings, svitlobot_key_saved=True))
+        _LOGGER.info(
+            "SvitloBot channel key saved. The change applies on the next Start."
+        )
+        return
+    if not _choose_enabled(
+        "Forget the SvitloBot channel key and disable transmission? [y/N]: ",
+        default=False,
+    ):
+        _LOGGER.info("Channel key removal cancelled.")
+        return
+    with _unchanged_settings(directory, settings):
+        if settings.svitlobot_enabled or settings.svitlobot_key_saved:
+            save_settings(
+                directory,
+                replace(settings, svitlobot_enabled=False, svitlobot_key_saved=False),
+            )
+        try:
+            delete_svitlobot_key(directory)
+        except CredentialStoreUnavailable:
+            _LOGGER.error(
+                "SvitloBot is disabled on the next Start. The channel key could not be "
+                "removed. Unlock the credential store and retry Forget channel key."
+            )
+            return
+    _LOGGER.info(
+        "SvitloBot channel key forgotten. The change applies on the next Start."
+    )
+
+
 def _settings(deployment: _Deployment) -> None:
     while True:
         choice = input(_SETTINGS_MENU).strip()
@@ -1217,6 +1341,13 @@ def _settings(deployment: _Deployment) -> None:
                 )
             if action is None:
                 raise _DeploymentError("Unknown action.")
+            if action in (
+                _SettingsAction.TOGGLE_SVITLOBOT,
+                _SettingsAction.SET_SVITLOBOT_KEY,
+                _SettingsAction.FORGET_SVITLOBOT_KEY,
+            ):
+                _edit_svitlobot(deployment.data_directory, settings, action)
+                continue
             if action is _SettingsAction.HIKVISION_REMOTE_VIEWING:
                 _manage_remote_viewing(deployment.data_directory, settings)
                 continue

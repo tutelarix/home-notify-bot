@@ -25,6 +25,162 @@ _NOW = datetime(2026, 11, 17, 10, tzinfo=UTC)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("gap", "outage_sample"),
+    [
+        (None, 3),
+        ("read-failure", 4),
+        ("midnight", 4),
+        ("clock-adjustment", 5),
+        ("clock-adjustment-during-failure", 4),
+    ],
+)
+async def test_grid_reporting_uses_the_same_frequency_as_deye_notices(
+    kyiv_zone: ZoneInfo,
+    gap: str | None,
+    outage_sample: int,
+) -> None:
+    elapsed = 0
+    wall_adjustment = 0
+    poll_finished: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+    present, absent, invalid = (5000, 2300), (0, 52), (4400, 2300)
+    samples = (
+        present,
+        present,
+        absent,
+        absent,
+        absent,
+        absent,
+        present,
+        present,
+        invalid,
+        invalid,
+    )
+    origin = (
+        datetime(2026, 11, 17, 23, 58, 58, tzinfo=UTC) if gap == "midnight" else _NOW
+    )
+
+    def clock() -> datetime:
+        return origin + timedelta(seconds=elapsed + wall_adjustment)
+
+    async def read() -> Reading:
+        nonlocal elapsed, wall_adjustment
+        frequency, voltage = samples[elapsed // 30]
+        if elapsed == 60:
+            if gap == "read-failure":
+                raise DeyeReadError("Fictional Deye outage.")
+            if gap == "clock-adjustment-during-failure":
+                wall_adjustment = 120
+                raise DeyeReadError("Fictional Deye outage.")
+            if gap == "midnight":
+                elapsed += 3
+        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+        registers.update({79: frequency, 150: voltage})
+        reading = decode_reading(registers, observed_at=clock())
+        if gap == "clock-adjustment" and elapsed == 90:
+            wall_adjustment = -2
+        return reading
+
+    async def sleep(seconds: float) -> None:
+        poll_finished.put_nowait(seconds)
+        await resume.acquire()
+
+    client = AsyncMock(spec=DeyeClient)
+    client.read.side_effect = read
+    observe = Mock()
+    send = AsyncMock()
+    monitor = InverterMonitor(
+        DeyeConfig("inverter.example.invalid"),
+        time_zone=ZoneInfo("UTC") if gap == "midnight" else kyiv_zone,
+        client=client,
+        send=send,
+        recipient_ids=(123,),
+        sleep=sleep,
+        clock=clock,
+        monotonic=lambda: elapsed,
+        on_grid=observe,
+    )
+    monitor.start()
+    try:
+        for elapsed in range(0, len(samples) * 30, 30):
+            if elapsed:
+                resume.release()
+            await asyncio.wait_for(poll_finished.get(), 1)
+        async with asyncio.timeout(1):
+            while send.await_count < 2:
+                await asyncio.sleep(0)
+        assert [call.args[0] for call in observe.call_args_list] == [
+            None,
+            True,
+            True if gap in ("read-failure", "midnight") else None,
+            *(False if index >= outage_sample else None for index in range(3, 6)),
+            None,
+            True,
+            None,
+            None,
+        ]
+        assert [
+            index for index, call in enumerate(observe.call_args_list) if call.args[4]
+        ] == [outage_sample]
+        unavailable, available = [call.kwargs["text"] for call in send.await_args_list]
+        assert translate("inverter.grid_unavailable") in unavailable
+        assert (translate("inverter.notice.time_unknown") in unavailable) is (
+            gap is not None
+        )
+        assert translate("inverter.grid_available") in available
+    finally:
+        await monitor.stop()
+
+
+@pytest.mark.asyncio
+async def test_grid_observer_failure_does_not_stop_deye_polling(
+    kyiv_zone: ZoneInfo,
+) -> None:
+    elapsed = 0
+    poll_finished: asyncio.Queue[float] = asyncio.Queue()
+    resume = asyncio.Semaphore(0)
+
+    def clock() -> datetime:
+        return _NOW + timedelta(seconds=elapsed)
+
+    async def read() -> Reading:
+        if elapsed == 30:
+            raise DeyeReadError("Fictional Deye outage.")
+        registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+        registers[79] = 5000
+        return decode_reading(registers, observed_at=clock())
+
+    async def sleep(seconds: float) -> None:
+        poll_finished.put_nowait(seconds)
+        await resume.acquire()
+
+    client = AsyncMock(spec=DeyeClient)
+    client.read.side_effect = read
+    observe = Mock(side_effect=RuntimeError("Fictional SvitloBot observer failure."))
+    monitor = InverterMonitor(
+        DeyeConfig("inverter.example.invalid"),
+        time_zone=kyiv_zone,
+        client=client,
+        sleep=sleep,
+        clock=clock,
+        monotonic=lambda: elapsed,
+        on_grid=observe,
+    )
+    monitor.start()
+    try:
+        for elapsed in (0, 30, 60):
+            if elapsed:
+                resume.release()
+            assert await asyncio.wait_for(poll_finished.get(), 1) == 30
+            assert monitor.status.failed is (elapsed == 30)
+        assert client.read.await_count == 3
+        assert observe.call_count == 3
+    finally:
+        await monitor.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("channel", "register", "high"), [("grid", 169, 4600), ("battery", 190, 1100)]
 )
 @pytest.mark.parametrize(

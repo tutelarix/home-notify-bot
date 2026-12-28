@@ -45,6 +45,10 @@ class InverterNotice:
 
 
 class _SignalConfirmation:
+    """
+    Confirm a boolean signal with consecutive observations.
+    """
+
     def __init__(self) -> None:
         self._candidate: tuple[bool, datetime] | None = None
         self._confirmed: bool | None = None
@@ -59,9 +63,16 @@ class _SignalConfirmation:
         """
         return self._confirmed if self._candidate is None else None
 
-    def _observe(
+    def observe(
         self, at: datetime, value: bool | None
     ) -> tuple[bool, datetime | None] | None:
+        """
+        Record a sample or interrupt the current confirmation.
+
+        :param at: Observation time.
+        :param value: Sampled state or None when unavailable.
+        :return: Confirmed transition and its known time, if one occurred.
+        """
         if value is None or self._confirmed is value:
             self._candidate = None
             self._confirmed = value
@@ -119,9 +130,25 @@ class InverterPlanner:
 
         :return: Confirmed physical grid presence, or None if unknown or disputed.
         """
-        if self._physical_grid_configured and self._candidate is None:
-            return self._grid_state
-        return None
+        return self.confirmed_grid_available if self._physical_grid_configured else None
+
+    @property
+    def confirmed_grid_available(self) -> bool | None:
+        """
+        Return the grid state supported by the source used for Deye notices.
+
+        :return: Confirmed availability or None during a gap or disagreement.
+        """
+        return self._grid_state if self._candidate is None else None
+
+    @property
+    def grid_disputed(self) -> bool:
+        """
+        Identify a sample that disagrees with the established grid state.
+
+        :return: Whether a differing sample is waiting for confirmation.
+        """
+        return self._grid_state is not None and self._candidate is not None
 
     @property
     def periods(self) -> tuple[GridPeriod, ...]:
@@ -140,7 +167,7 @@ class InverterPlanner:
         """
         self._successes = 0
         self._grid_gap(at)
-        self._relay._observe(at, None)
+        self._relay.observe(at, None)
         self._previous_fault_codes = None
 
     def _grid_gap(self, at: datetime) -> None:
@@ -165,15 +192,25 @@ class InverterPlanner:
             self._failure_since = elapsed
         return self.due_unavailable(elapsed, at=at)
 
+    def first_unavailable_deadline(self) -> float | None:
+        """
+        Find when the current interruption first warrants an unavailable notice.
+
+        :return: Monotonic deadline, or None when readings are available.
+        """
+        if self._failure_since is None:
+            return None
+        return self._failure_since + _UNAVAILABLE_AFTER_SECONDS
+
     def unavailable_deadline(self) -> float | None:
         """
         Find the next deadline for the current run of failed reads.
 
         :return: Monotonic deadline, or None when there is no ongoing failure.
         """
-        if self._failure_since is None:
+        deadline = self.first_unavailable_deadline()
+        if deadline is None:
             return None
-        deadline = self._failure_since + _UNAVAILABLE_AFTER_SECONDS
         if self._last_alert is not None:
             deadline = max(deadline, self._last_alert + _UNAVAILABLE_REPEAT_SECONDS)
         return deadline
@@ -228,7 +265,7 @@ class InverterPlanner:
         )
         observed_at = at.astimezone(UTC)
         grid_event = self._observe_grid(observed_at, selected_grid)
-        relay_event = self._relay._observe(observed_at, relay_connected)
+        relay_event = self._relay.observe(observed_at, relay_connected)
         recovering = (
             self._last_alert is not None and self._successes >= _RECOVERY_SAMPLES
         )
@@ -236,7 +273,7 @@ class InverterPlanner:
             self._last_alert = None
         if relay_event is None and grid_event is None:
             return (InverterNotice("recovered", confirmed_at=at),) if recovering else ()
-        grid_state = self._grid_state if self._candidate is None else None
+        grid_state = self.confirmed_grid_available
         relay_state = self._relay.supported_state
         disconnected = (
             grid_state is False

@@ -17,6 +17,9 @@ The application runs a private long-polling Telegram bot:
   high grid import or battery discharge, and completion of a battery charging cycle.
   Grid transition alerts include the preceding interval when it was continuously observed.
   Disconnection alerts include distinct Deye fault codes read in either confirmation poll.
+- The optional [SvitloBot integration](docs/deployment.md#svitlobot-setup) reports
+  confirmed Deye GRID state to one channel and sends service-health notices
+  only to the private bot recipients.
 - Hikvision sends local intrusion, line-crossing, and camera obstruction alerts.
   When the recorder confirms that the view is clear again, the bot updates the
   original obstruction alert. For any camera, it can add three verified
@@ -64,6 +67,7 @@ See [Manual deployment](docs/deployment.md).
 - `app/core/`: configuration.
 - `app/schedules/`: YASNO acquisition, schedule models, and planning.
 - `app/inverter/`: Deye acquisition, data models, and statistics.
+- `app/svitlobot/`: Channel API client and grid reporting.
 - `app/hikvision/`: local camera event acquisition and archive frame extraction.
 - `app/utils/`: shared utilities, including logging.
 - `app/i18n/`: message lookup and translation catalogs.
