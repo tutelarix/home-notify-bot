@@ -213,7 +213,11 @@ console routing, JSONL format, file location, rotation, and initialization error
 
 Use type annotations compatible with strict mypy. Keep configuration parsing,
 logging, and message lookup in their existing modules.
-Keep README.md aligned with implemented functionality as capabilities change.
+Review the root README and any README files that cover an area you change.
+Update affected README sections in the same change when functionality, setup,
+commands, or user workflows change. Periodically check the project's README
+files against the current implementation and detailed guides, and fix outdated
+instructions, descriptions, and links.
 Describe only implemented capabilities in bot messages and usage instructions.
 Do not list unsupported or planned features there as disconnected or unavailable.
 Report an integration failure or disconnected state only after that integration
