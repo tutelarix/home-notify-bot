@@ -314,7 +314,7 @@ class InverterMonitor:
                 self._relay_notice is original
                 and self._monotonic() < original.expires_at
                 and format_relay_battery_estimate(
-                    self.status, connected=original.connected
+                    self.status, original.notice, time_zone=self._time_zone
                 )
                 is not None
             )
@@ -700,7 +700,7 @@ class InverterMonitor:
                     notice=notice,
                     connected=connected,
                     battery=format_relay_battery_estimate(
-                        snapshot, connected=connected
+                        snapshot, notice, time_zone=self._time_zone
                     ),
                     refresh_at=started + _RELAY_REFRESH_SECONDS
                     if self._edit is not None
@@ -721,7 +721,9 @@ class InverterMonitor:
         original.refresh_at = None
         if self._monotonic() >= original.expires_at:
             return
-        battery = format_relay_battery_estimate(snapshot, connected=original.connected)
+        battery = format_relay_battery_estimate(
+            snapshot, original.notice, time_zone=self._time_zone
+        )
         if battery is not None and (
             original.battery is None or battery.time_text != original.battery.time_text
         ):

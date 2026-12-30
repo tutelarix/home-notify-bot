@@ -430,19 +430,21 @@ stale or the latest poll failed, the reply shows the warning and the time of
 the last successful measurement, when available. The button reads the cache.
 
 When the measurements support it, `/inverter` and `/status` show the same rough
-time estimate alongside the battery charge. The estimate uses the locally
-configured bank capacity and the average
-magnitude of up to three valid current readings in the same direction. The
-discharge estimate ends at the inverter's configured shutdown SOC. The
-charging estimate uses 100% SOC as its calculation target. Changing load or
-tapering charge current can change the estimate.
+forecast below the battery charge, with the expected clock time first and the
+remaining duration second. The clock time is based on the measurement timestamp
+in `TIME_ZONE` and includes the day and month if it falls on a later local date.
+The estimate uses the locally configured bank capacity and the average magnitude
+of up to three valid current readings in the same direction. The discharge
+estimate ends at the inverter's configured shutdown SOC. The charging estimate
+uses 100% SOC as its calculation target. Changing load or tapering charge current
+can change the estimate.
 
 The charging estimate disappears when the bot confirms the end of a cycle,
 even if reported SOC remains below 100%. It can return after a new confirmed
 charging cycle or when charging at 100 W or more resumes after discharge.
 At startup, residual charging below 100 W has no estimate until active
 charging is confirmed. Estimates under one minute or with unavailable inputs
-are omitted from the battery row.
+are omitted.
 
 Automatic notices require two matching readings per signal. The first confirmed
 state sets the baseline. Later notices list grid availability and apartment
@@ -457,14 +459,17 @@ supported observation in that run or period. An interval that crosses midnight
 shows both dates on one line. A change of apartment connection alone does not
 include an interval.
 
-Apartment connection notices include the same battery row and time estimate as
+Apartment connection notices include the same battery row and forecast as
 `/inverter` when the current reading shows charging after a connection or
-discharging after a disconnection. The notice is sent at confirmation, even if
-the estimate is unavailable. At the regular poll two cycles later, about 60
-seconds after confirmation, the bot checks once for a new or changed displayed
-time. It edits each original message independently once Telegram confirms its
-delivery. A gap in polling, an unknown or opposite relay position, or the loss
-of the estimate after the edit was prepared cancels pending edit attempts.
+discharging after a disconnection. If the forecast falls on a different local
+date from the timestamp in the notice, it includes the day and month, even
+when the notice is updated after midnight. The notice is sent at confirmation,
+even if the estimate is unavailable. At the regular poll two cycles later, about 60
+seconds after confirmation, the bot checks once for a new forecast or a change to
+the displayed clock time or duration. It edits each original message independently
+once Telegram confirms its delivery. A gap in polling, an unknown or opposite relay
+position, or the loss of the estimate after the edit was prepared cancels pending
+edit attempts.
 An edit Telegram has already accepted may still appear. A new notice still
 requires two matching readings. An edit requires a supported estimate and
 must start within 90 seconds of confirmation.
@@ -536,6 +541,27 @@ history, so yesterday becomes unavailable. A read crossing midnight is discarded
 
 ### Known Deye limitations
 
+- **Discharge forecast while connected to the grid.** The supported home setup
+  draws power from the grid while the apartment is connected. If a different
+  installation reports both a connected relay and battery discharge, the
+  [forecast](../app/bot/deye_formatting.py#L177) in `/inverter` and `/status`
+  still says “Вимкнення”. The forecast describes when the battery reaches the
+  configured shutdown charge level, and the apartment can remain powered by
+  the grid. The single label is used for the supported setup.
+- **Battery forecast during the autumn clock rollback.** The
+  [forecast](../app/bot/deye_formatting.py#L177) uses the local clock time after
+  the rollback. For example, `03:05 · ще 10 хв` can follow a measurement at
+  `03:55` in the first occurrence of that hour. The elapsed time remains
+  correct. The forecast omits the UTC offset to keep the display compact during
+  this brief transition.
+- **Overnight forecast refresh when the relay transition time is unknown.**
+  After a gap in Deye readings, a relay notice may have no dated timestamp to
+  use as a reference. The [forecast](../app/bot/deye_formatting.py#L177) then
+  uses the latest measurement date. If the refresh arrives after midnight and
+  the forecast ends on that new date, `04.12 о 01:47` can become `о 01:48` in a
+  notice sent on `03.12`. The time still refers to `04.12`. This display
+  limitation is accepted because it requires both a notice with no dated
+  timestamp and a refresh across local midnight.
 - When an observed interval crosses the autumn clock rollback in the configured
   time zone, its notice can show local times such as `03:59–03:00 (1 хв)`.
   The end can look earlier than the start because the

@@ -3,7 +3,7 @@ Render cached Deye evidence without acquisition or state decisions.
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from html import escape
 from zoneinfo import ZoneInfo
@@ -174,16 +174,31 @@ def _previous_grid_period(period: GridPeriod, time_zone: ZoneInfo) -> str:
     )
 
 
-def _battery_estimate_suffix(reading: Reading, estimate: timedelta | None) -> str:
+def _battery_forecast(
+    reading: Reading,
+    estimate: timedelta | None,
+    time_zone: ZoneInfo,
+    *,
+    event_at: datetime | None = None,
+) -> str:
     if estimate is None or (charging := reading.battery_charging) is None:
         return ""
+    reference = (event_at or reading.observed_at).astimezone(time_zone)
+    end = (reading.observed_at.astimezone(UTC) + estimate).astimezone(time_zone)
+    time = end.strftime("%H:%M")
+    if end.date() == reference.date():
+        deadline = translate("inverter.battery.estimate.same_day").format(time=time)
+    else:
+        deadline = translate("inverter.battery.estimate.later_day").format(
+            date=end.strftime("%d.%m"), time=time
+        )
     direction = "charge" if charging else "discharge"
     return translate(f"inverter.battery.estimate.{direction}").format(
-        duration=format_elapsed_duration(estimate)
+        deadline=deadline, duration=format_elapsed_duration(estimate)
     )
 
 
-def _battery_line(reading: Reading, estimate_suffix: str) -> str:
+def _battery_line(reading: Reading) -> str:
     detail = ""
     if reading.battery_power_w:
         direction = "charge" if reading.battery_power_w < 0 else "discharge"
@@ -192,14 +207,14 @@ def _battery_line(reading: Reading, estimate_suffix: str) -> str:
         )
     return translate("inverter.battery").format(
         soc=escape(str(reading.battery_soc_percent)),
-        detail=detail + estimate_suffix,
+        detail=detail,
     )
 
 
 @dataclass(frozen=True, slots=True)
 class RelayBatteryEstimate:
     """
-    Retain the displayed time separately from the full battery row.
+    Retain the forecast separately from the full battery block.
     """
 
     time_text: str
@@ -207,27 +222,35 @@ class RelayBatteryEstimate:
 
 
 def format_relay_battery_estimate(
-    snapshot: InverterSnapshot, *, connected: bool
+    snapshot: InverterSnapshot, notice: InverterNotice, *, time_zone: ZoneInfo
 ) -> RelayBatteryEstimate | None:
     """
     Render the current inverter battery row when it supports the relay transition.
 
     :param snapshot: Latest inverter observation with its cached estimate.
-    :param connected: Relay state confirmed for the notice.
-    :return: The displayed time and full row when a fresh estimate matches the relay.
+    :param notice: Confirmed relay notice with the timestamps shown in the message.
+    :param time_zone: Zone used for the forecast deadline.
+    :return: The forecast and battery block when a fresh estimate matches the relay.
     """
     reading = snapshot.reading
+    connected = notice.relay_connected
     if (
         snapshot.stale
         or snapshot.failed
         or reading is None
         or snapshot.battery_estimate is None
+        or connected is None
         or reading.grid_relay_connected is not connected
         or reading.battery_charging is not connected
     ):
         return None
-    time_text = _battery_estimate_suffix(reading, snapshot.battery_estimate)
-    return RelayBatteryEstimate(time_text, _battery_line(reading, time_text))
+    event_at = (
+        notice.relay_observed_at or notice.grid_observed_at or notice.confirmed_at
+    )
+    time_text = _battery_forecast(
+        reading, snapshot.battery_estimate, time_zone, event_at=event_at
+    )
+    return RelayBatteryEstimate(time_text, f"{_battery_line(reading)}\n{time_text}")
 
 
 def format_inverter_notice(
@@ -238,7 +261,7 @@ def format_inverter_notice(
 
     :param notice: Evidence-backed notification decision.
     :param time_zone: Zone used for visible timestamps.
-    :param battery_line: Optional formatted battery estimate for a relay transition.
+    :param battery_line: Optional battery measurements and forecast for a relay transition.
     :return: Telegram HTML for the event.
     """
     if notice.kind == "unavailable":
@@ -309,9 +332,9 @@ def format_inverter_overview(snapshot: InverterSnapshot, *, time_zone: ZoneInfo)
     reading = snapshot.reading
     if reading is not None and not (snapshot.stale or snapshot.failed):
         lines = _state_lines(snapshot.grid_available, reading.grid_relay_connected)
-        lines.append(
-            _soc(reading) + _battery_estimate_suffix(reading, snapshot.battery_estimate)
-        )
+        lines.append(_soc(reading))
+        if forecast := _battery_forecast(reading, snapshot.battery_estimate, time_zone):
+            lines.append(forecast)
         return "\n".join(lines)
     lines = [translate("inverter.grid_unknown")]
     if reading is None:
@@ -358,8 +381,9 @@ def format_inverter(snapshot: InverterSnapshot, *, time_zone: ZoneInfo) -> str:
         lines.append(
             _ac_line("inverter.load_output", reading.load_power_w, reading.load_output)
         )
-        estimate_suffix = _battery_estimate_suffix(reading, snapshot.battery_estimate)
-        lines.append(_battery_line(reading, estimate_suffix))
+        lines.append(_battery_line(reading))
+        if forecast := _battery_forecast(reading, snapshot.battery_estimate, time_zone):
+            lines.append(forecast)
     stamp = snapshot.checked_at or (
         reading.observed_at if reading is not None else None
     )

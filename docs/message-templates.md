@@ -61,7 +61,8 @@ Disconnection notices list distinct active Deye fault codes observed in either o
 
 > ⚡ Електромережа доступна\
 > 🏠 **Квартира відключена від електромережі**\
-> 🔋 Батареї: заряд 68% · витрата 0,85 кВт · **6 год 20 хв** до повного розряду\
+> 🔋 Батареї: заряд 68% · витрата 0,85 кВт\
+> 🕒 Вимкнення о **23:30** · ще **6 год 20 хв**\
 > Зафіксовано: 07.12.2026 о 17:10
 
 #### 4. Apartment connected after the external grid signal returned
@@ -74,8 +75,18 @@ Disconnection notices list distinct active Deye fault codes observed in either o
 
 > ⚡ Електромережа доступна\
 > 🏠 **Квартира підключена до електромережі**\
-> 🔋 Батареї: заряд 62% · використання на заряджання 2,40 кВт · **1 год 40 хв** до повної зарядки\
+> 🔋 Батареї: заряд 62% · використання на заряджання 2,40 кВт\
+> 🕒 Повна зарядка о **16:12** · ще **1 год 40 хв**\
 > Зафіксовано: 07.12.2026 о 14:32
+
+After midnight, an updated forecast still shows its date if it differs from
+the apartment transition date in the notice.
+
+> ⚡ Електромережа доступна\
+> 🏠 **Квартира підключена до електромережі**\
+> 🔋 Батареї: заряд 70% · використання на заряджання 2,00 кВт\
+> 🕒 Повна зарядка **04.12 о 01:48** · ще **1 год 48 хв**\
+> Зафіксовано: 03.12.2026 о 23:59
 
 #### 5. Apartment disconnected and the external grid signal disappeared in the same poll
 
@@ -501,11 +512,13 @@ The `/status` examples in this section show its YASNO portion. When Deye is conf
 
 A normal combined `/status` starts with Deye grid availability, apartment connection, and battery charge. The schedule portion shows current and next confirmed intervals where available. The two schedule intervals share a compact block. In #31, the last line represents the specific status supported by YASNO.
 
-When a fresh battery time estimate is available, it appears on the charge line in `/status`.
+When a fresh battery time estimate is available, it appears below the charge line in `/status`.
 
-> 🔋 Заряд батарей: 62% · **1 год 40 хв** до повної зарядки
+> 🔋 Заряд батарей: 62%\
+> 🕒 Повна зарядка о **16:12** · ще **1 год 40 хв**
 
-> 🔋 Заряд батарей: 68% · **6 год 20 хв** до повного розряду
+> 🔋 Заряд батарей: 71%\
+> 🕒 Вимкнення **30.12 о 13:47** · ще **18 год 36 хв**
 
 ### 29. `/status` with a current planned supply period
 
@@ -577,7 +590,7 @@ When a fresh battery time estimate is available, it appears on the charge line i
 
 ## Inverter readings
 
-The `/inverter` reply shows power, voltage, and frequency in that order. Its battery row shows the reported charge level and power direction. When a battery time estimate is available, append it to that row and bold only the duration. A failed check shows the time of the latest attempt and a short reason when available, such as a connection failure, timeout, or invalid response. Use a generic read-failure message when the error category is unknown. Showing specific reasons requires preserving the failure category with the check time.
+The `/inverter` reply shows power, voltage, and frequency in that order. Its battery row shows the reported charge level and power direction. When an estimate is available, the next line shows the local finish time first and the remaining duration second, both in bold. If the finish falls on a different local date from the measurement, include its day and month. A failed check shows the time of the latest attempt and a short reason when available, such as a connection failure, timeout, or invalid response. Use a generic read-failure message when the error category is unknown. Showing specific reasons requires preserving the failure category with the check time.
 
 ### 35. The grid is available, the apartment is connected, and batteries are charging
 
@@ -586,7 +599,8 @@ The `/inverter` reply shows power, voltage, and frequency in that order. Its bat
 > 🏠 Квартира підключена до електромережі\
 > ⚡ Електромережа — витрата 1,85 кВт · 231,2 В · 50,00 Гц\
 > 🏠 Квартира — використання 0,43 кВт · 231,2 В · 50,00 Гц\
-> 🔋 Батареї: заряд 70% · використання на заряджання 1,37 кВт · **2 год 17 хв** до повної зарядки\
+> 🔋 Батареї: заряд 70% · використання на заряджання 1,37 кВт\
+> 🕒 Повна зарядка о **14:17** · ще **2 год 17 хв**\
 > 🔄 Перевірено: 03.12.2026 о 12:00
 
 #### After charging completion or at startup with only residual charging
@@ -616,7 +630,8 @@ The `/inverter` reply shows power, voltage, and frequency in that order. Its bat
 > 🏠 Квартира відключена від електромережі\
 > ⚡ Електромережа — витрата 0,00 кВт · 0,0 В · 0,00 Гц\
 > 🏠 Квартира — використання 0,94 кВт · 231,2 В · 50,00 Гц\
-> 🔋 Батареї: заряд 72% · витрата 1,00 кВт · **6 год 15 хв** до повного розряду\
+> 🔋 Батареї: заряд 72% · витрата 1,00 кВт\
+> 🕒 Вимкнення о **16:15** · ще **6 год 15 хв**\
 > 🔄 Перевірено: 03.12.2026 о 10:00
 
 ### 38. The latest attempt failed to connect

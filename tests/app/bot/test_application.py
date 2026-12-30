@@ -909,6 +909,13 @@ _DEYE_UNAVAILABLE = (translate("inverter.notice.unavailable"), _CHECK_OBSERVED)
 _DEYE_RECOVERED = translate("inverter.notice.recovered")
 
 
+def _same_day_battery_forecast(direction: str, time: str, duration: str) -> str:
+    return translate(f"inverter.battery.estimate.{direction}").format(
+        deadline=translate("inverter.battery.estimate.same_day").format(time=time),
+        duration=duration,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scenario", "initial_duration", "updated_duration"),
@@ -922,7 +929,9 @@ _DEYE_RECOVERED = translate("inverter.notice.recovered")
         ("read-timeout-before-refresh", None, None),
         ("missed-poll-before-refresh", None, None),
         ("unknown-relay-before-refresh", None, None),
-        ("unchanged", (3, 0), None),
+        ("end-time-changed", (3, 0), (3, 0)),
+        ("refresh-after-midnight", (3, 0), (1, 48)),
+        ("confirmation-after-midnight", (3, 0), (1, 48)),
         ("power-changed-same-duration", (3, 0), None),
         ("relay-reversed-for-one-poll", None, None),
         ("reversed", None, None),
@@ -956,7 +965,14 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
     from app.inverter.deye_models import Reading, decode_reading
 
     _, calls, outcomes = bot_app
-    start = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    overnight = scenario.endswith("-after-midnight")
+    start = (
+        datetime(2026, 12, 3, 21, 58, tzinfo=UTC)
+        if overnight
+        else datetime(2026, 12, 3, 12, tzinfo=UTC)
+    )
+    if scenario == "confirmation-after-midnight":
+        start += timedelta(seconds=30)
     sleeping: asyncio.Queue[float] = asyncio.Queue()
     resume = asyncio.Semaphore(0)
     elapsed = 0
@@ -1047,8 +1063,8 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
                 217: 12,
             }
         )
-        if scenario == "power-changed-same-duration" and watts == -1100:
-            registers[191] = -1999 % 65536
+        if scenario == "power-changed-same-duration" and watts < 0:
+            registers[191] = (-2005 if watts == -1100 else -1990) % 65536
         reading = decode_reading(registers, observed_at=clock())
         return replace(
             reading, active_fault_codes=(47,) if not connected and elapsed == 60 else ()
@@ -1068,7 +1084,7 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
             "123456:FICTIONAL_TOKEN",
             recipients,
             deye=DeyeConfig("inverter.example.invalid"),
-            time_zone=ZoneInfo("UTC"),
+            time_zone=ZoneInfo("Europe/Kyiv" if overnight else "UTC"),
         )
     )
 
@@ -1082,7 +1098,9 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
         for _ in range(12):
             await _REAL_SLEEP(0)
 
-    def expected_lines(duration: tuple[int, int] | None, power: str) -> list[str]:
+    def expected_lines(
+        duration: tuple[int, int] | None, power: str, deadline: str
+    ) -> list[str]:
         lines = [
             _GRID_AVAILABLE,
             _APARTMENT_CONNECTED_EVENT if connected else _APARTMENT_DISCONNECTED_EVENT,
@@ -1096,16 +1114,46 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
                 parts.append(translate("schedule.minutes").format(count=minutes))
             direction = "charge" if connected else "discharge"
             detail = translate(f"inverter.battery.{direction}").format(power=power)
-            detail += translate(f"inverter.battery.estimate.{direction}").format(
-                duration=" ".join(parts)
-            )
             lines.append(translate("inverter.battery").format(soc=70, detail=detail))
+            duration_text = " ".join(parts)
+            if overnight:
+                lines.append(
+                    translate(f"inverter.battery.estimate.{direction}").format(
+                        deadline=translate(
+                            "inverter.battery.estimate.later_day"
+                        ).format(date="04.12", time=deadline),
+                        duration=duration_text,
+                    )
+                )
+            else:
+                lines.append(
+                    _same_day_battery_forecast(direction, deadline, duration_text)
+                )
+        time = "23:59" if overnight else "12:01"
         lines.append(
-            translate("inverter.notice.observed").format(time="03.12.2026 о 12:01")
+            translate("inverter.notice.observed").format(time=f"03.12.2026 о {time}")
         )
         return lines
 
-    message = expected_lines(initial_duration, "1,00")
+    initial_deadline = {
+        "discharge": "17:49",
+        "power-changed-same-duration": "15:02",
+        "refresh-after-midnight": "02:59",
+        "confirmation-after-midnight": "03:00",
+    }.get(scenario, "15:01")
+    updated_deadline = {
+        "charge": "13:50",
+        "discharge": "15:31",
+        "end-time-changed": "15:02",
+        "refresh-after-midnight": "01:48",
+        "confirmation-after-midnight": "01:49",
+    }.get(scenario, "13:32")
+    message = expected_lines(initial_duration, "1,00", initial_deadline)
+    updated = expected_lines(
+        updated_duration,
+        "1,00" if scenario == "end-time-changed" else "2,00",
+        updated_deadline,
+    )
     gap_before_refresh = scenario in (
         "read-timeout-before-refresh",
         "missed-poll-before-refresh",
@@ -1151,7 +1199,7 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
             assert [entry["text"].splitlines() for entry in calls] == [message] * 2
 
             if (
-                updated_duration is not None
+                (updated_duration is not None and scenario != "end-time-changed")
                 or gap_before_refresh
                 or scenario == "missed-refresh"
             ):
@@ -1164,7 +1212,7 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
                 frequency = 0
             if retry_at is not None:
                 assert updated_duration is not None
-                text = "\n".join(expected_lines(updated_duration, "2,00"))
+                text = "\n".join(updated)
                 outcomes[123, text] = [RetryAfter(28)]
                 caplog.set_level(logging.INFO, logger=LOGGER_NAME)
             if scenario != "missed-poll-before-refresh":
@@ -1202,9 +1250,7 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
                         + " "
                         + translate("schedule.minutes").format(count=30)
                     )
-                    estimate = translate("inverter.battery.estimate.charge").format(
-                        duration=duration
-                    )
+                    estimate = _same_day_battery_forecast("charge", "13:32", duration)
                     assert estimate in calls[-1]["text"]
                 if scenario in (
                     "relay-reversed-for-one-poll",
@@ -1212,7 +1258,6 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
                 ):
                     assert len(calls) == 2
             else:
-                updated = expected_lines(updated_duration, "2,00")
                 assert {entry["chat_id"]: entry["message_id"] for entry in edits()} == {
                     recipient: original_ids[recipient]
                     for recipient in editable_recipients
@@ -1229,8 +1274,16 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
                     )
                     assert len(calls) == original_attempts + len(editable_recipients)
                 await app.process_update(make_update(app, "/inverter"))
-                battery_line = next(line for line in updated if line.startswith("🔋"))
-                assert battery_line in calls[-1]["text"].splitlines()
+                expected_battery = updated[-3:-1]
+                if overnight:
+                    expected_battery[-1] = _same_day_battery_forecast(
+                        "charge",
+                        updated_deadline,
+                        translate("schedule.hours").format(count=1)
+                        + " "
+                        + translate("schedule.minutes").format(count=48),
+                    )
+                assert calls[-1]["text"].splitlines()[-3:-1] == expected_battery
             if hold_edit_in_transport:
                 assert retry_scheduled.is_set()
                 assert retry_at is not None
@@ -1286,7 +1339,18 @@ async def test_deye_relay_notice_refreshes_inverter_battery_line(
                 watts, amps = (-3000, -60) if connected else (3000, 60)
             await poll()
             await poll()
-            assert len(edits()) == count
+            if scenario == "reversed":
+                new_notice_ids = {
+                    entry["chat_id"]: index
+                    for index, entry in enumerate(calls[2:4], start=3)
+                }
+                assert set(new_notice_ids) == set(recipients)
+                assert len(edits()) == 2
+                assert {
+                    entry["chat_id"]: entry["message_id"] for entry in edits()
+                } == new_notice_ids
+            else:
+                assert len(edits()) == count
         finally:
             await app.stop()
 
@@ -1362,8 +1426,8 @@ async def test_inverter_battery_estimates_through_application(
         assert reader.await_count == requests
         return str(calls[-1]["text"]).splitlines()
 
-    def battery_row(lines: list[str]) -> str:
-        return lines[-2]
+    def battery_rows(lines: list[str]) -> list[str]:
+        return lines[5:-1]
 
     completion_title = translate("inverter.charge_complete.title")
     async with app:
@@ -1376,44 +1440,57 @@ async def test_inverter_battery_estimates_through_application(
                 "🏠 Квартира відключена від електромережі",
                 "⚡ Електромережа — витрата 0,00 кВт · 0,0 В · 0,00 Гц",
                 "🏠 Квартира — використання 0,94 кВт · 231,2 В · 50,00 Гц",
-                "🔋 Батареї: заряд 72% · витрата 1,00 кВт · <b>6 год 15 хв</b> до повного розряду",
+                "🔋 Батареї: заряд 72% · витрата 1,00 кВт",
+                "🕒 Вимкнення о <b>16:15</b> · ще <b>6 год 15 хв</b>",
                 "🔄 Перевірено: 03.12.2026 о 10:00",
             ]
             assert await reply("/status") == [
                 _GRID_UNAVAILABLE,
                 _APARTMENT_DISCONNECTED,
-                translate("inverter.soc").format(soc=72)
-                + translate("inverter.battery.estimate.discharge").format(
-                    duration=(
+                translate("inverter.soc").format(soc=72),
+                _same_day_battery_forecast(
+                    "discharge",
+                    "16:15",
+                    (
                         translate("schedule.hours").format(count=6)
                         + " "
                         + translate("schedule.minutes").format(count=15)
-                    )
+                    ),
                 ),
             ]
             registers.update({190: 0, 191: 0})
             await poll()
-            assert battery_row(await reply()) == "🔋 Батареї: заряд 72%"
-            assert (await reply("/status"))[2] == translate("inverter.soc").format(
-                soc=72
-            )
+            assert battery_rows(await reply()) == ["🔋 Батареї: заряд 72%"]
+            assert (await reply("/status"))[2:] == [
+                translate("inverter.soc").format(soc=72)
+            ]
             registers.update({190: 1000, 191: 2880})
             await poll()
-            assert "<b>5 год</b> до повного розряду" in battery_row(await reply())
+            assert battery_rows(await reply())[-1] == _same_day_battery_forecast(
+                "discharge", "15:01", translate("schedule.hours").format(count=5)
+            )
             elapsed += 36
             assert translate("inverter.stale") in await reply()
             assert (await reply("/status"))[1] == translate(
                 "overview.soc_stale"
             ).format(soc=72)
             await poll(seconds=0)
-            assert "<b>4 год 10 хв</b> до повного розряду" in battery_row(await reply())
+            assert battery_rows(await reply())[-1] == _same_day_battery_forecast(
+                "discharge",
+                "14:11",
+                translate("schedule.hours").format(count=4)
+                + " "
+                + translate("schedule.minutes").format(count=10),
+            )
 
             registers.update({190: -150 % 65536, 191: 0})
             await poll()
-            assert "до повної зарядки" not in battery_row(await reply())
+            assert len(battery_rows(await reply())) == 1
             registers.update({190: 1000, 191: 1000})
             await poll()
-            assert "<b>12 год</b> до повного розряду" in battery_row(await reply())
+            assert battery_rows(await reply())[-1] == _same_day_battery_forecast(
+                "discharge", "22:02", translate("schedule.hours").format(count=12)
+            )
 
             registers.update(
                 {
@@ -1434,29 +1511,32 @@ async def test_inverter_battery_estimates_through_application(
                 "🏠 Квартира підключена до електромережі",
                 "⚡ Електромережа — витрата 1,85 кВт · 231,2 В · 50,00 Гц",
                 "🏠 Квартира — використання 0,43 кВт · 231,2 В · 50,00 Гц",
-                "🔋 Батареї: заряд 70% · використання на заряджання 1,37 кВт · <b>2 год 17 хв</b> до повної зарядки",
+                "🔋 Батареї: заряд 70% · використання на заряджання 1,37 кВт",
+                "🕒 Повна зарядка о <b>14:17</b> · ще <b>2 год 17 хв</b>",
                 "🔄 Перевірено: 03.12.2026 о 12:00",
             ]
             assert await reply("/status") == [
                 _GRID_AVAILABLE,
                 _APARTMENT_CONNECTED,
-                translate("inverter.soc").format(soc=70)
-                + translate("inverter.battery.estimate.charge").format(
-                    duration=(
+                translate("inverter.soc").format(soc=70),
+                _same_day_battery_forecast(
+                    "charge",
+                    "14:17",
+                    (
                         translate("schedule.hours").format(count=2)
                         + " "
                         + translate("schedule.minutes").format(count=17)
-                    )
+                    ),
                 ),
             ]
             registers[184] = 100
             await poll()
-            assert battery_row(await reply()) == (
+            assert battery_rows(await reply()) == [
                 "🔋 Батареї: заряд 100% · використання на заряджання 1,37 кВт"
-            )
-            assert (await reply("/status"))[2] == translate("inverter.soc").format(
-                soc=100
-            )
+            ]
+            assert (await reply("/status"))[2:] == [
+                translate("inverter.soc").format(soc=100)
+            ]
             assert not any(
                 entry["text"].startswith(completion_title) for entry in calls
             )
@@ -1466,7 +1546,7 @@ async def test_inverter_battery_estimates_through_application(
             registers.update({169: 500, 184: 95, 190: -20 % 65536, 191: -40 % 65536})
             await poll()
             await poll()
-            assert "до повної зарядки" in battery_row(await reply())
+            assert len(battery_rows(await reply())) == 2
             await poll()
             async with asyncio.timeout(1):
                 while not any(
@@ -1493,14 +1573,16 @@ async def test_inverter_battery_estimates_through_application(
             await poll()
             registers.update({190: -150 % 65536, 191: -300 % 65536})
             await poll()
-            assert battery_row(await reply()) == (
-                "🔋 Батареї: заряд 94% · використання на заряджання 0,15 кВт"
-                " · <b>4 год</b> до повної зарядки"
-            )
+            assert battery_rows(await reply()) == [
+                "🔋 Батареї: заряд 94% · використання на заряджання 0,15 кВт",
+                _same_day_battery_forecast(
+                    "charge", "18:17", translate("schedule.hours").format(count=4)
+                ),
+            ]
             registers.update({184: 95, 190: -20 % 65536, 191: -40 % 65536})
             for _ in range(3):
                 await poll()
-            assert battery_row(await reply()) == battery_row(completed)
+            assert battery_rows(await reply()) == battery_rows(completed)
             assert (
                 sum(entry["text"].startswith(completion_title) for entry in calls) == 1
             )
@@ -1510,7 +1592,7 @@ async def test_inverter_battery_estimates_through_application(
         await app.start()
         try:
             assert await asyncio.wait_for(sleeping.get(), 1) == 30
-            assert battery_row(await reply()) == battery_row(completed)
+            assert battery_rows(await reply()) == battery_rows(completed)
         finally:
             await app.stop()
 

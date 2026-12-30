@@ -18,9 +18,9 @@ Ukrainian and operational logs are in English.
   connection of the home to that grid as separate states. Alerts cover
   confirmed transitions, available fault codes on disconnection, sustained
   high grid import or battery discharge, battery charge completion, and loss
-  and recovery of inverter readings. Relay alerts can include the estimated
-  time to charge after reconnection or to discharge after disconnection when
-  the battery is operating in that direction.
+  and recovery of inverter readings. `/inverter`, `/status`, and relay alerts
+  can show the estimated clock time and remaining duration until full charge
+  or inverter shutdown on battery.
 - [**SvitloBot**](docs/usage.md#svitlobot-channel-reporting) can report the
   confirmed Deye GRID state to one channel with periodic presence pings and
   a single outage signal on confirmed loss. After confirmed grid presence, it

@@ -75,6 +75,34 @@ def test_failed_inverter_check_shows_reason_and_attempt_time(
     ]
 
 
+@pytest.mark.parametrize(
+    ("observed_at", "expected"),
+    [
+        (datetime(2026, 12, 29, 21, 55, tzinfo=UTC), "<b>30.12 о 00:05</b>"),
+        (datetime(2026, 3, 29, 0, 55, tzinfo=UTC), "о <b>04:05</b>"),
+    ],
+    ids=["local-midnight", "spring-clock-change"],
+)
+def test_forecast_adds_elapsed_time_to_the_measurement_in_the_configured_zone(
+    kyiv_zone: ZoneInfo, observed_at: datetime, expected: str
+) -> None:
+    registers = dict.fromkeys((70, 71, 76, 84, 169, 178, 183, 184, 190, 194), 0)
+    registers[190] = 1000
+    reading = decode_reading(registers, observed_at=observed_at.astimezone(kyiv_zone))
+    snapshot = InverterSnapshot(
+        reading,
+        checked_at=observed_at + timedelta(minutes=1),
+        stale=False,
+        battery_estimate=timedelta(minutes=10),
+    )
+    forecast = f"🕒 Вимкнення {expected} · ще <b>10 хв</b>"
+    assert format_inverter(snapshot, time_zone=kyiv_zone).splitlines()[-2] == forecast
+    assert (
+        format_inverter_overview(snapshot, time_zone=kyiv_zone).splitlines()[-1]
+        == forecast
+    )
+
+
 def test_startup_has_no_fabricated_values(kyiv_zone: ZoneInfo) -> None:
     text = format_inverter(InverterSnapshot(), time_zone=kyiv_zone)
     assert translate("inverter.waiting") in text
